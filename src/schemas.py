@@ -85,6 +85,9 @@ class RunRead(BaseModel):
     source_failures: list[dict]
     error_count: int
     dispatch_count: int
+    dispatch_attempts: int
+    pending_since: datetime | None
+    next_dispatch_at: datetime | None
     dispatch_error: str | None
 
 class NewsRead(BaseModel):

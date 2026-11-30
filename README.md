@@ -259,6 +259,14 @@ TASK_QUEUE_NAME=interetread
 TASK_WORKER_CONCURRENCY=1
 TASK_POLL_INTERVAL=2
 TASK_REDISPATCH_SECONDS=30
+TASK_REDISPATCH_MAX_SECONDS=600
+TASK_MAX_DISPATCH_ATTEMPTS=10
+TASK_PENDING_TIMEOUT_SECONDS=3600
+TASK_RECONCILE_INTERVAL=10
+TASK_RECONCILE_BATCH_SIZE=100
+TASK_DISPATCH_RATE_PER_SECOND=5
+TASK_QUEUE_HIGH_WATERMARK=1000
+TASK_QUEUE_LOW_WATERMARK=500
 ```
 
 `TASK_WORKER_CONCURRENCY` 控制每个 Celery worker 同时执行的任务数，默认 1。修改后要重启 worker。
@@ -269,12 +277,17 @@ TASK_REDISPATCH_SECONDS=30
 
 ## 任务与持久化
 
-新增 task_outbox 是后台任务投递表，不存资讯：与 processing_runs 在同一事务中登记。
+新增 task_outbox 是后台任务投递表，不存资讯：与 processing_runs 在同一事务中登记。迁移 `20261130_11` 增加本轮等待起点与尝试次数，保留既有等待时间和投递计数；部署时先执行 `uv run alembic upgrade head`（API 启动也会自动迁移），再启动新版 Dispatcher。
 API 返回成功仅表示任务已持久化，并非已完成采集；不依赖 API 进程的后台函数维持任务生命。
 只有 API 启动时任务会保持 queued，需要同时运行 worker 和 dispatcher。
 
 投递进程每隔 TASK_POLL_INTERVAL 秒检查数据库，Redis 暂不可用时保留任务和脱敏错误类型，稍后重试。
-投递后没有执行者领取的 queued 任务会在 TASK_REDISPATCH_SECONDS 后再次唤醒。
+投递后没有执行者领取的 queued 任务按指数退避再次唤醒，初始间隔为 TASK_REDISPATCH_SECONDS，上限为 TASK_REDISPATCH_MAX_SECONDS；发送失败使用相同规则。TASK_MAX_DISPATCH_ATTEMPTS 包含首次发送，默认最多 10 次；最后一次发送仍保留完整退避间隔供 worker 领取。投递计数与下一次允许时间保存在 PostgreSQL，Dispatcher 重启不会重置。
+TASK_PENDING_TIMEOUT_SECONDS 限制本轮排队等待时间，重复发送不延长时限。任务成功领取后的执行时限由业务流程控制；过期租约回收后开始新一轮等待，但不重置投递尝试次数。
+每 TASK_RECONCILE_INTERVAL 秒分批巡检，最多处理 TASK_RECONCILE_BATCH_SIZE 条异常任务：补齐缺失发件箱、回收过期执行权，并将排队超时或次数耗尽的任务标为 failed、记录原因。有效租约与终态任务不受影响。显式 resume 重新开始等待与尝试计数，累计 dispatch_count 保留。
+TASK_DISPATCH_RATE_PER_SECOND 限制同一队列所有 Dispatcher 的总投递速率，首次投递和重投共用上限。Redis Lua 原子检查 Kombu 四级优先队列的待消费消息总量：达到 TASK_QUEUE_HIGH_WATERMARK 暂停投递，降至 TASK_QUEUE_LOW_WATERMARK 后恢复。积压统计不包含已经被 worker 预取的消息；预取倍数保持 1。Redis 检查失败时暂停投递，数据库巡检继续；背压不暂停排队超时计时。
+上述 TASK_ 参数从 `.env` / 环境变量读取（环境变量优先），变更后重启 Dispatcher；修改队列名或 worker 并发时同时重启 worker。
+任务状态接口同时返回累计 `dispatch_count`、本轮 `dispatch_attempts`、等待起点 `pending_since` 与下次允许发送时间 `next_dispatch_at`；终态任务不会因该时间到达而重新发送。超时及次数耗尽的原因通过任务错误接口查询。
 执行权失效的 running 任务也可以重新投递；状态、版本和心跳以 PostgreSQL 为准，不读取 Celery 结果作为业务结果。
 重复投递只允许一个执行者持有有效执行权，已经提交结果的任务不会再次采集或入库。
 

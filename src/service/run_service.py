@@ -4,7 +4,8 @@ from contextlib import asynccontextmanager, suppress
 from datetime import timedelta
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, or_, select, update, text
+from pydantic import BaseModel
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from src.db.database import fetch_page, guard, now
@@ -34,7 +35,8 @@ async def begin_run(sessions, run_id, snapshot):
         created = (await session.execute(statement)).scalar_one_or_none() is not None
         row = (await session.execute(select(processing_runs).where(
             processing_runs.c.id == run_id).with_for_update())).mappings().one()
-        if row["status"] in ("success", "partial", "cancelled") or (row["status"] == "failed" and row["collected_at"] is not None):
+        # 失败任务只能先由 resume 恢复为 queued，防止旧消息越过巡检终态重新领取。
+        if row["status"] in ("success", "partial", "cancelled", "failed"):
             return None, row["config_snapshot"]
         if created:
             return 1, row["config_snapshot"]
@@ -142,7 +144,7 @@ async def submit_run(sessions, snapshot, run_id=None):
         ).on_conflict_do_nothing().returning(processing_runs.c.id))).scalar_one_or_none()
         if created is not None:
             await session.execute(pg_insert(task_outbox).values(
-                run_id=run_id, available_at=timestamp, dispatch_count=0))
+                run_id=run_id, available_at=timestamp, pending_since=timestamp, dispatch_count=0))
     return run_id
 
 async def resume_run(sessions, run_id):
@@ -170,9 +172,10 @@ async def resume_run(sessions, run_id):
             status="queued", finished_at=None, lease_expires_at=timestamp,
             execution_version=row["execution_version"] + 1))
         await session.execute(pg_insert(task_outbox).values(
-            run_id=run_id, available_at=timestamp, dispatch_count=0
+            run_id=run_id, available_at=timestamp, pending_since=timestamp, dispatch_count=0
         ).on_conflict_do_update(index_elements=[task_outbox.c.run_id], set_={
-            "available_at": timestamp, "last_error": None}))
+            "available_at": timestamp, "pending_since": timestamp,
+            "dispatch_attempts": 0, "last_error": None}))
         return "queued"
 
 async def fail_unclaimed(sessions, run_id, error_type):
@@ -200,6 +203,9 @@ def _run_query():
         func.coalesce(processing_runs.c.config_snapshot["execution"]["resolved_mode"].astext,
                       "workflow").label("resolved_mode"),
         func.coalesce(task_outbox.c.dispatch_count, 0).label("dispatch_count"),
+        func.coalesce(task_outbox.c.dispatch_attempts, 0).label("dispatch_attempts"),
+        task_outbox.c.pending_since,
+        task_outbox.c.available_at.label("next_dispatch_at"),
         task_outbox.c.last_error.label("dispatch_error")
     ).outerjoin(task_outbox)
 
@@ -232,24 +238,100 @@ async def list_run_records(sessions, *, status, limit, offset):
     return await fetch_page(sessions, query, count, limit=limit, offset=offset)
 
 
-async def next_dispatch(session, timestamp):
+async def next_dispatch(session, timestamp, settings):
     """在本次投递尝试期间，锁住一条待处理的发件箱记录。"""
     query = select(task_outbox.c.run_id).join(processing_runs).where(
         task_outbox.c.available_at <= timestamp,
+        task_outbox.c.dispatch_attempts < settings.max_dispatch_attempts,
+        or_(processing_runs.c.status != "queued",
+            task_outbox.c.pending_since > timestamp - timedelta(seconds=settings.pending_timeout_seconds)),
         or_(processing_runs.c.status == "queued",
             (processing_runs.c.status == "running") & (processing_runs.c.lease_expires_at <= timestamp)),
     ).order_by(task_outbox.c.available_at, task_outbox.c.run_id)
-    query = query.with_for_update(of=task_outbox, skip_locked=True).limit(1)
+    query = query.with_for_update(of=(processing_runs, task_outbox), skip_locked=True).limit(1)
     return (await session.execute(query)).scalar_one_or_none()
 
 
-async def record_dispatch(session, run_id, *, timestamp, redispatch_seconds, failure):
+async def record_dispatch(session, run_id, *, timestamp, redispatch_seconds, failure,
+                          redispatch_max_seconds=600):
+    attempts = (await session.execute(select(task_outbox.c.dispatch_attempts).where(
+        task_outbox.c.run_id == run_id))).scalar_one()
+    delay = min(redispatch_max_seconds, redispatch_seconds * 2 ** min(attempts, 30))
     await session.execute(update(task_outbox).where(task_outbox.c.run_id == run_id).values(
         dispatch_count=task_outbox.c.dispatch_count + 1,
+        dispatch_attempts=task_outbox.c.dispatch_attempts + 1,
         last_dispatched_at=timestamp,
-        available_at=timestamp + timedelta(seconds=redispatch_seconds),
+        available_at=timestamp + timedelta(seconds=delay),
         last_error=failure,
     ))
+
+
+async def lock_dispatcher(session):
+    """跨进程串行化巡检与投递，事务结束自动释放；不阻塞其他领取者。"""
+    return (await session.execute(text("SELECT pg_try_advisory_xact_lock(784257110358302)"))).scalar_one()
+
+
+class ReconcileResult(BaseModel):
+    repaired: int = 0
+    recovered: int = 0
+    failed: int = 0
+
+
+async def reconcile_runs(sessions, settings):
+    """分批修复待处理任务；只回收过期执行权，不干预持有有效租约的 worker。"""
+    result = ReconcileResult()
+    async with sessions.begin() as session:
+        if not await lock_dispatcher(session):
+            return result
+        timestamp = now()
+        deadline = timestamp - timedelta(seconds=settings.pending_timeout_seconds)
+        query = select(processing_runs, task_outbox.c.run_id.label("outbox_id"),
+            task_outbox.c.pending_since, task_outbox.c.dispatch_attempts,
+            task_outbox.c.available_at).outerjoin(task_outbox).where(
+                or_(processing_runs.c.status == "queued",
+                    (processing_runs.c.status == "running") & (processing_runs.c.lease_expires_at <= timestamp)),
+                or_(task_outbox.c.run_id.is_(None), processing_runs.c.status == "running",
+                    task_outbox.c.pending_since <= deadline,
+                    (task_outbox.c.dispatch_attempts >= settings.max_dispatch_attempts) &
+                    (task_outbox.c.available_at <= timestamp)),
+            ).order_by(processing_runs.c.started_at, processing_runs.c.id).with_for_update(
+                of=processing_runs, skip_locked=True).limit(settings.reconcile_batch_size)
+        for row in (await session.execute(query)).mappings():
+            if row["outbox_id"] is None:
+                await session.execute(pg_insert(task_outbox).values(run_id=row["id"],
+                    available_at=timestamp, pending_since=row["started_at"], dispatch_count=0))
+                result.repaired += 1
+            pending_since = row["pending_since"] or row["started_at"]
+            exhausted = ((row["dispatch_attempts"] or 0) >= settings.max_dispatch_attempts
+                         and row["available_at"] <= timestamp)
+            timed_out = row["status"] == "queued" and pending_since <= deadline
+            if exhausted or timed_out:
+                error_type = "PendingTimeout" if timed_out else "DispatchAttemptsExhausted"
+                error = ProcessingError(stage="run", error_type=error_type,
+                    reason="等待领取超时" if timed_out else "任务投递尝试次数已耗尽",
+                    attempts=row["dispatch_attempts"] or 0, key="dispatch_policy")
+                await insert_failure(session, row["id"], error, occurred_at=timestamp)
+                await session.execute(update(processing_runs).where(processing_runs.c.id == row["id"]).values(
+                    status="failed", finished_at=timestamp, execution_version=row["execution_version"] + 1))
+                await session.execute(update(analysis_sessions).where(
+                    analysis_sessions.c.run_id == row["id"], analysis_sessions.c.status == "running").values(
+                        status="failed", finished_at=timestamp, termination_reason=error_type))
+                analysis_ids = select(analysis_sessions.c.id).where(analysis_sessions.c.run_id == row["id"])
+                await session.execute(update(analysis_model_calls).where(
+                    analysis_model_calls.c.session_id.in_(analysis_ids), analysis_model_calls.c.status == "running"
+                ).values(status="interrupted", finished_at=timestamp, error_type=error_type))
+                # 未提交的只读工具保留待执行状态，显式恢复时仍可从检查点继续。
+                await session.execute(update(analysis_tool_calls).where(
+                    analysis_tool_calls.c.session_id.in_(analysis_ids), analysis_tool_calls.c.status == "running"
+                ).values(status="pending"))
+                result.failed += 1
+            elif row["status"] == "running":
+                await session.execute(update(processing_runs).where(processing_runs.c.id == row["id"]).values(
+                    status="queued", lease_expires_at=timestamp, execution_version=row["execution_version"] + 1))
+                await session.execute(update(task_outbox).where(task_outbox.c.run_id == row["id"]).values(
+                    pending_since=timestamp))
+                result.recovered += 1
+    return result
 
 
 class RunNotFound(LookupError):

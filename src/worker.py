@@ -3,15 +3,19 @@ import asyncio
 import json
 import logging
 from uuid import UUID
+from time import monotonic
 
 from celery import Celery
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from redis.asyncio import Redis
 
 from config.api_settings import QueueSettings
 from config.connect_settings import DatabaseSettings
 from src.db.database import ExecutionLost, now
 from src.service.extraction_service import run_pipeline
-from src.service.run_service import RunInProgress, fail_unclaimed, get_run_execution, next_dispatch, record_dispatch
+from src.service.run_service import (RunInProgress, fail_unclaimed, get_run_execution,
+    next_dispatch, record_dispatch, reconcile_runs, lock_dispatcher)
+from src.service.dispatch_service import DispatchAdmission
 
 
 logger = logging.getLogger(__name__)
@@ -62,21 +66,31 @@ def process_run(run_id):
     asyncio.run(execute_run(UUID(run_id)))
 
 
-async def dispatch_one(sessions, publish, redispatch_seconds=30):
+async def dispatch_one(sessions, publish, redispatch_seconds=None, *, settings=None, admission=None):
     """锁住发件箱记录，直到本次投递尝试的结果保存完成。"""
+    settings = settings or QueueSettings()
     async with sessions.begin() as session:
+        if not await lock_dispatcher(session):
+            return False
         timestamp = now()
-        run_id = await next_dispatch(session, timestamp)
+        run_id = await next_dispatch(session, timestamp, settings)
         if run_id is None:
             return False
+        if admission is not None:
+            decision = await admission.acquire()
+            if not decision.allowed:
+                logger.info(json.dumps({"event": "task_dispatch_paused", **decision.model_dump()}))
+                return False
         failure = None
         try:
             await publish(run_id)
         except Exception as exc:
             # 异常消息可能包含凭据，因此只保存异常类型。
             failure = type(exc).__name__
-        await record_dispatch(session, run_id, timestamp=timestamp,
-                              redispatch_seconds=redispatch_seconds, failure=failure)
+        await record_dispatch(session, run_id, timestamp=now(),
+            redispatch_seconds=redispatch_seconds if redispatch_seconds is not None else settings.redispatch_seconds,
+            redispatch_max_seconds=settings.redispatch_max_seconds, failure=failure)
+        logger.info(json.dumps({"event": "task_dispatched", "run_id": str(run_id), "error_type": failure}))
         return True
 
 
@@ -84,18 +98,32 @@ async def serve():
     settings = QueueSettings()
     engine = create_async_engine(DatabaseSettings().sqlalchemy_url(), hide_parameters=True)
     sessions = async_sessionmaker(engine)
+    redis = Redis.from_url(settings.redis_url.get_secret_value(), socket_timeout=2, socket_connect_timeout=2)
+    admission = DispatchAdmission(redis, settings)
+    next_reconcile = 0
     async def publish(run_id):
         await asyncio.to_thread(celery_app.send_task, "interetread.execute_run",
                                 args=[str(run_id)], task_id=str(run_id))
     try:
         while True:
             try:
-                if await dispatch_one(sessions, publish, settings.redispatch_seconds):
+                if monotonic() >= next_reconcile:
+                    result = await reconcile_runs(sessions, settings)
+                    logger.info(json.dumps({"event": "task_reconciled", **result.model_dump()}))
+                    next_reconcile = monotonic() + settings.reconcile_interval
+                admission.last_decision = None
+                if await dispatch_one(sessions, publish, settings=settings, admission=admission):
                     continue
+                wait = settings.poll_interval
+                if admission.last_decision and admission.last_decision.reason == "rate_limited":
+                    wait = min(wait, 1 / settings.dispatch_rate_per_second)
+                await asyncio.sleep(wait)
+                continue
             except Exception as exc:
                 logger.error(json.dumps({"event": "task_dispatch_failed", "error_type": type(exc).__name__}))
             await asyncio.sleep(settings.poll_interval)
     finally:
+        await redis.aclose()
         await engine.dispose()
 
 if __name__ == "__main__":

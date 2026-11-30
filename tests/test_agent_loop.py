@@ -10,6 +10,7 @@ from uuid import UUID, uuid4, uuid5
 import httpx
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from pydantic import Field, SecretStr
 from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -858,7 +859,8 @@ class AgentPostgresTests(unittest.IsolatedAsyncioTestCase):
                 config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
                 config.attributes["connection"] = sync
                 command.upgrade(config, "head")
-                self.assertEqual(sync.scalar(text("SELECT version_num FROM alembic_version")), "20261129_10")
+                self.assertEqual(sync.scalar(text("SELECT version_num FROM alembic_version")),
+                                 ScriptDirectory.from_config(config).get_current_head())
                 command.downgrade(config, "20261122_08")
                 command.upgrade(config, "head")
                 self.assertIsNotNone(sync.scalar(text("SELECT to_regclass('analysis_sessions')")))

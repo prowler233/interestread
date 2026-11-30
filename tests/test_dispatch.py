@@ -1,0 +1,251 @@
+"""在隔离 PostgreSQL 模式和随机 Redis 队列中验证可靠投递策略。"""
+import asyncio
+import unittest
+from datetime import timedelta
+from unittest.mock import patch
+from uuid import uuid4
+from pathlib import Path
+
+from alembic import command
+from alembic.config import Config
+from pydantic import ValidationError
+from redis.asyncio import Redis
+from sqlalchemy import create_engine, delete, select, text, update
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from config.api_settings import QueueSettings
+from config.connect_settings import DatabaseSettings
+from src.db.database import ExecutionLost, guard, now
+from src.db.analysis_store import AnalysisStore
+from src.db.tables import metadata, processing_runs, processing_errors, task_outbox
+from src.service.dispatch_service import DispatchAdmission, DispatchDecision
+from src.service.run_service import begin_run, cancel_run, reconcile_runs, resume_run, submit_run
+from src.worker import dispatch_one
+
+
+class DispatchSettingsTests(unittest.TestCase):
+    def test_invalid_thresholds(self):
+        for values in ({"queue_low_watermark": 10, "queue_high_watermark": 10},
+                       {"redispatch_seconds": 60, "redispatch_max_seconds": 30},
+                       {"max_dispatch_attempts": 0}, {"dispatch_rate_per_second": 0}):
+            with self.assertRaises(ValidationError):
+                QueueSettings(**values)
+
+
+class DispatchPostgresTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.schema = "test_dispatch_" + uuid4().hex
+        self.admin = create_async_engine(DatabaseSettings().sqlalchemy_url())
+        async with self.admin.begin() as connection:
+            await connection.execute(text(f'CREATE SCHEMA "{self.schema}"'))
+        self.engine = create_async_engine(DatabaseSettings().sqlalchemy_url(),
+            connect_args={"options": f"-csearch_path={self.schema}"})
+        self.sessions = async_sessionmaker(self.engine)
+        async with self.engine.begin() as connection:
+            await connection.run_sync(metadata.create_all)
+        self.settings = QueueSettings(redispatch_seconds=5, redispatch_max_seconds=12,
+            max_dispatch_attempts=3, pending_timeout_seconds=60)
+        self.sent = []
+
+    async def asyncTearDown(self):
+        await self.engine.dispose()
+        async with self.admin.begin() as connection:
+            await connection.execute(text(f'DROP SCHEMA "{self.schema}" CASCADE'))
+        await self.admin.dispose()
+
+    async def publish(self, run_id):
+        self.sent.append(run_id)
+
+    async def outbox(self, run_id):
+        async with self.sessions() as session:
+            return (await session.execute(select(task_outbox).where(
+                task_outbox.c.run_id == run_id))).mappings().one()
+
+    async def run_row(self, run_id):
+        async with self.sessions() as session:
+            return (await session.execute(select(processing_runs).where(
+                processing_runs.c.id == run_id))).mappings().one()
+
+    async def test_backoff_limit_and_explicit_resume(self):
+        run_id = await submit_run(self.sessions, {})
+        stamp = now()
+        async def broken(run_id):
+            raise ConnectionError("不能保存含凭据的异常详情")
+        for attempt, delay in enumerate((5, 10, 12), start=1):
+            with patch("src.worker.now", return_value=stamp):
+                self.assertTrue(await dispatch_one(self.sessions,
+                    broken if attempt == 2 else self.publish, settings=self.settings))
+            row = await self.outbox(run_id)
+            self.assertEqual(row["dispatch_count"], attempt)
+            self.assertEqual(row["dispatch_attempts"], attempt)
+            self.assertEqual(row["available_at"], stamp + timedelta(seconds=delay))
+            self.assertEqual(row["last_error"], "ConnectionError" if attempt == 2 else None)
+            self.assertFalse(await dispatch_one(self.sessions, self.publish, settings=self.settings))
+            stamp = row["available_at"]
+        # 最后一次发送仍有完整领取窗口，耗尽后巡检使旧消息无法执行。
+        self.assertEqual((await reconcile_runs(self.sessions, self.settings)).failed, 0)
+        with patch("src.service.run_service.now", return_value=stamp):
+            self.assertEqual((await reconcile_runs(self.sessions, self.settings)).failed, 1)
+        self.assertEqual((await self.run_row(run_id))["status"], "failed")
+        self.assertIsNone((await begin_run(self.sessions, run_id, {}))[0])
+        self.assertEqual(await resume_run(self.sessions, run_id), "queued")
+        row = await self.outbox(run_id)
+        self.assertEqual(row["dispatch_attempts"], 0)
+        self.assertEqual(row["dispatch_count"], 3)
+        self.assertTrue(await dispatch_one(self.sessions, self.publish, settings=self.settings))
+
+    async def test_pending_timeout_even_when_broker_unavailable(self):
+        run_id = await submit_run(self.sessions, {})
+        async with self.sessions.begin() as session:
+            await session.execute(update(task_outbox).values(
+                pending_since=now() - timedelta(seconds=61), available_at=now() + timedelta(hours=1)))
+        self.assertEqual((await reconcile_runs(self.sessions, self.settings)).failed, 1)
+        self.assertEqual((await reconcile_runs(self.sessions, self.settings)).failed, 0)
+        async with self.sessions() as session:
+            errors = (await session.execute(select(processing_errors).where(
+                processing_errors.c.run_id == run_id))).mappings().all()
+        self.assertEqual([row["error_type"] for row in errors], ["PendingTimeout"])
+        self.assertIsNone((await begin_run(self.sessions, run_id, {}))[0])
+        self.assertEqual(self.sent, [])
+
+    async def test_backpressure_preserves_attempts_but_not_wait_deadline(self):
+        run_id = await submit_run(self.sessions, {})
+        class Paused:
+            async def acquire(self):
+                return DispatchDecision(allowed=False, reason="backpressure", queue_depth=1000)
+        self.assertFalse(await dispatch_one(self.sessions, self.publish,
+            settings=self.settings, admission=Paused()))
+        self.assertEqual((await self.outbox(run_id))["dispatch_attempts"], 0)
+        with patch("src.service.run_service.now", return_value=now() + timedelta(seconds=61)):
+            self.assertEqual((await reconcile_runs(self.sessions, self.settings)).failed, 1)
+        self.assertEqual(self.sent, [])
+
+    async def test_repair_missing_outbox_recover_lease_and_fence(self):
+        missing = await submit_run(self.sessions, {})
+        expired = await submit_run(self.sessions, {})
+        active = await submit_run(self.sessions, {})
+        cancelled = await submit_run(self.sessions, {})
+        old_version, _ = await begin_run(self.sessions, expired, {})
+        await begin_run(self.sessions, active, {})
+        await cancel_run(self.sessions, cancelled)
+        async with self.sessions.begin() as session:
+            await session.execute(delete(task_outbox).where(task_outbox.c.run_id == missing))
+            await session.execute(update(processing_runs).where(processing_runs.c.id == expired).values(
+                lease_expires_at=now() - timedelta(seconds=1)))
+        result = await reconcile_runs(self.sessions, self.settings)
+        self.assertEqual(result.model_dump(), {"repaired": 1, "recovered": 1, "failed": 0})
+        self.assertEqual((await self.run_row(active))["status"], "running")
+        self.assertEqual((await self.run_row(cancelled))["status"], "cancelled")
+        async with self.sessions.begin() as session:
+            with self.assertRaises(ExecutionLost):
+                await guard(session, expired, old_version)
+        version, _ = await begin_run(self.sessions, expired, {})
+        self.assertGreater(version, old_version)
+        self.assertEqual((await reconcile_runs(self.sessions, self.settings)).recovered, 0)
+
+    async def test_concurrent_dispatch_and_redis_failure(self):
+        run_id = await submit_run(self.sessions, {})
+        class Unavailable:
+            async def acquire(self):
+                raise ConnectionError("Redis 不可用")
+        with self.assertRaises(ConnectionError):
+            await dispatch_one(self.sessions, self.publish, settings=self.settings, admission=Unavailable())
+        self.assertEqual((await self.outbox(run_id))["dispatch_count"], 0)
+        self.assertEqual(self.sent, [])
+        results = await asyncio.gather(*[dispatch_one(self.sessions, self.publish,
+            settings=self.settings) for _ in range(4)])
+        self.assertEqual(sum(results), 1)
+        self.assertEqual(self.sent, [run_id])
+
+    async def test_exhausted_analysis_has_terminal_reason_and_can_resume(self):
+        run_id = await submit_run(self.sessions, {})
+        version, _ = await begin_run(self.sessions, run_id, {})
+        snapshot = {"question": "测试断点", "limits": {"deadline_seconds": 900, "trace_retention_days": 1}}
+        store = AnalysisStore(self.sessions, run_id, version, snapshot)
+        await store.open()
+        original = await store.state()
+        async with self.sessions.begin() as session:
+            await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
+                lease_expires_at=now() - timedelta(seconds=1)))
+            await session.execute(update(task_outbox).where(task_outbox.c.run_id == run_id).values(
+                dispatch_attempts=3, dispatch_count=3))
+        self.assertEqual((await reconcile_runs(self.sessions, self.settings)).failed, 1)
+        state = await store.state()
+        self.assertEqual((state["status"], state["termination_reason"]), ("failed", "DispatchAttemptsExhausted"))
+        await resume_run(self.sessions, run_id)
+        version, _ = await begin_run(self.sessions, run_id, {})
+        resumed = AnalysisStore(self.sessions, run_id, version, snapshot)
+        await resumed.open()
+        state = await resumed.state()
+        self.assertEqual(state["resume_count"], 1)
+        self.assertEqual(state["deadline_at"], original["deadline_at"])
+
+    async def test_migration_preserves_wait_and_dispatch_history(self):
+        def migrate():
+            schema = "test_dispatch_migration_" + uuid4().hex
+            engine = create_engine(DatabaseSettings().sqlalchemy_url())
+            try:
+                with engine.begin() as connection:
+                    connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+                    connection.execute(text(f'SET LOCAL search_path TO "{schema}"'))
+                    root = Path(__file__).resolve().parents[1]
+                    config = Config(str(root / "alembic.ini"))
+                    config.set_main_option("script_location", str(root / "migrations"))
+                    config.attributes["connection"] = connection
+                    command.upgrade(config, "20261129_10")
+                    run_id = uuid4()
+                    stamp = now() - timedelta(minutes=5)
+                    connection.execute(text("INSERT INTO processing_runs "
+                        "(id, status, execution_version, lease_expires_at, started_at, config_snapshot, summary) "
+                        "VALUES (:id, 'queued', 0, :stamp, :stamp, '{}', '{}')"), {"id": run_id, "stamp": stamp})
+                    connection.execute(text("INSERT INTO task_outbox (run_id, available_at, dispatch_count) "
+                        "VALUES (:id, :stamp, 2)"), {"id": run_id, "stamp": stamp})
+                    command.upgrade(config, "head")
+                    row = connection.execute(text("SELECT pending_since, dispatch_attempts, dispatch_count "
+                        "FROM task_outbox")).one()
+                    self.assertEqual(tuple(row), (stamp, 2, 2))
+                    command.downgrade(config, "20261129_10")
+                    command.upgrade(config, "head")
+                    self.assertEqual(connection.execute(text("SELECT dispatch_attempts FROM task_outbox")).scalar_one(), 2)
+                    connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+            finally:
+                engine.dispose()
+        await asyncio.to_thread(migrate)
+
+
+class DispatchRedisTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.settings = QueueSettings(queue_name="test_dispatch_" + uuid4().hex,
+            dispatch_rate_per_second=10, queue_high_watermark=4, queue_low_watermark=1)
+        self.redis = Redis.from_url(self.settings.redis_url.get_secret_value(),
+            socket_timeout=2, socket_connect_timeout=2)
+        self.admission = DispatchAdmission(self.redis, self.settings)
+
+    async def asyncTearDown(self):
+        await self.redis.delete(*self.admission.keys)
+        await self.redis.aclose()
+
+    async def test_shared_rate_limit(self):
+        other = DispatchAdmission(self.redis, self.settings)
+        results = await asyncio.gather(*[gate.acquire() for gate in [self.admission, other] * 4])
+        self.assertEqual(sum(result.allowed for result in results), 1)
+        self.assertEqual(sum(result.reason == "rate_limited" for result in results), 7)
+        await asyncio.sleep(0.12)
+        self.assertTrue((await other.acquire()).allowed)
+
+    async def test_priority_queue_hysteresis_and_recovery(self):
+        queue, priority = self.admission.keys[2:4]
+        await self.redis.rpush(queue, "1", "2")
+        await self.redis.rpush(priority, "3", "4")
+        decision = await self.admission.acquire()
+        self.assertEqual((decision.allowed, decision.reason, decision.queue_depth), (False, "backpressure", 4))
+        await self.redis.lpop(queue)
+        await self.redis.lpop(priority)
+        self.assertEqual((await self.admission.acquire()).reason, "backpressure")
+        await self.redis.lpop(priority)
+        self.assertTrue((await self.admission.acquire()).allowed)
+        self.assertFalse(await self.redis.exists(self.admission.keys[0]))
+
+
+if __name__ == "__main__":
+    unittest.main()

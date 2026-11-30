@@ -34,12 +34,14 @@ class EventConflict(ValueError):
 async def enqueue(session, event, run_id=None):
     run_id = run_id or uuid4()
     snapshot = {"kind": "event_refresh", "event_id": str(event["id"]), **event["settings"]}
+    timestamp = now()
     created = (await session.execute(insert(processing_runs).values(
-        id=run_id, status="queued", execution_version=0, started_at=now(), lease_expires_at=now(),
+        id=run_id, status="queued", execution_version=0, started_at=timestamp, lease_expires_at=timestamp,
         config_snapshot=snapshot, summary={}).on_conflict_do_nothing().returning(
             processing_runs.c.id))).scalar_one_or_none()
     if created:
-        await session.execute(insert(task_outbox).values(run_id=run_id, available_at=now(), dispatch_count=0))
+        await session.execute(insert(task_outbox).values(run_id=run_id, available_at=timestamp,
+            pending_since=timestamp, dispatch_count=0))
     else:
         existing = (await session.execute(select(processing_runs.c.config_snapshot).where(
             processing_runs.c.id == run_id))).scalar_one()

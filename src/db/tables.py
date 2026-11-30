@@ -1,7 +1,7 @@
 """SQLAlchemy 业务表定义及共享的表结构元数据。"""
 from sqlalchemy import (
     CheckConstraint, Column, Computed, DateTime, ForeignKey, Index, Integer, MetaData,
-    Table, Text, UniqueConstraint, Uuid, text,
+    Table, Text, UniqueConstraint, Uuid, text, func,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 
@@ -151,7 +151,11 @@ task_outbox = Table("task_outbox", metadata,
     Column("run_id", Uuid, ForeignKey("processing_runs.id"), primary_key=True,
            comment="待投递运行的身份，与任务记录同一事务创建。"),
     Column("available_at", DateTime(timezone=True), nullable=False, comment="允许再次投递的时间。"),
+    Column("pending_since", DateTime(timezone=True), nullable=False, server_default=func.now(),
+           comment="本轮等待领取的起点，投递不重置，显式恢复或租约回收时重置。"),
     Column("dispatch_count", Integer, nullable=False, comment="投递尝试次数，包括发送失败。"),
+    Column("dispatch_attempts", Integer, nullable=False, server_default="0",
+           comment="本轮投递尝试次数，显式恢复时归零，租约回收不归零。"),
     Column("last_dispatched_at", DateTime(timezone=True), comment="最近一次尝试发送到 Redis 的时间。"),
     Column("last_error", Text, comment="最近投递异常类型；不保存连接地址或密码。"),
     Index("ix_task_outbox_available_at", "available_at"),

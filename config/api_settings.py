@@ -23,6 +23,22 @@ class QueueSettings(BaseSettings):
     worker_concurrency: int = Field(default=1, ge=1)
     poll_interval: float = Field(default=2, ge=0.1, le=60)
     redispatch_seconds: int = Field(default=30, ge=5, le=300)
+    redispatch_max_seconds: int = Field(default=600, ge=5, le=86400)
+    max_dispatch_attempts: int = Field(default=10, ge=1, le=10000)
+    pending_timeout_seconds: int = Field(default=3600, ge=1, le=604800)
+    reconcile_interval: float = Field(default=10, ge=0.1, le=300)
+    reconcile_batch_size: int = Field(default=100, ge=1, le=10000)
+    dispatch_rate_per_second: float = Field(default=5, gt=0, le=10000)
+    queue_high_watermark: int = Field(default=1000, ge=1)
+    queue_low_watermark: int = Field(default=500, ge=0)
+
+    @model_validator(mode="after")
+    def valid_dispatch_policy(self):
+        if self.redispatch_max_seconds < self.redispatch_seconds:
+            raise ValueError("最大退避间隔不能小于初始重投间隔")
+        if self.queue_low_watermark >= self.queue_high_watermark:
+            raise ValueError("背压恢复阈值必须小于暂停阈值")
+        return self
 
     @field_validator("redis_url")
     @classmethod
