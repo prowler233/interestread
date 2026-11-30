@@ -5,7 +5,7 @@ import asyncio
 import json
 import logging
 from collections import Counter
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from contextlib import AsyncExitStack
 from time import perf_counter
 from uuid import uuid4
 
@@ -16,15 +16,15 @@ from config.connect_settings import DatabaseSettings
 from config.crawl_settings import CrawlSettings
 from config.filter_settings import FilterSettings
 from src.ai_client import AISettings, create_ai_client, load_ai_connection
-from src.pipeline.collect import collect_result
+from src.news.collect import collect_result
 from src.db.database import ExecutionLost
-from src.pipeline.enrich import enrich_news
+from src.news.enrich import enrich_news
 from src.db.failures import ProcessingError, RunFailureRecorder
-from src.pipeline.filter import batches, filter_items, load_filter_settings, plan_search
+from src.news.filter import batches, filter_items, load_filter_settings, plan_search
 from config.snapshot_settings import restore_settings, snapshot_settings
 from src.schemas import PipelineResult
 from src.db.save_run_results import finish_run
-from src.service.run_service import begin_run, get_run_status, heartbeat, load_run, mark_terminated, require_run, submit_run
+from src.service.run_service import begin_run, get_run_record, maintain_run_lease, load_run, mark_terminated, require_run, submit_run
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +33,30 @@ class RunStorageError(RuntimeError):
     pass
 
 
+def select_news_mode(task_type, question=None):
+    if task_type not in ("workflow", "agent", "auto"):
+        raise ValueError("未知的任务类型")
+    resolved = "agent" if task_type == "agent" or (task_type == "auto" and question) else "workflow"
+    return {"task_type": task_type, "resolved_mode": resolved,
+            "mode_reason": ("用户指定执行方式" if task_type != "auto" else
+                            "调查问题使用 Agent；配置来源的采集任务使用固定工作流")}
+
+
+def require_workflow_mode(snapshot):
+    execution = snapshot.get("execution", {})
+    mode = execution.get("task_type", "workflow")
+    resolved = execution.get("resolved_mode", "workflow")
+    if mode == "agent" or resolved == "agent":
+        raise ValueError("Agent 任务必须交由分析执行器处理")
+    if mode not in ("workflow", "auto") or resolved != "workflow":
+        raise ValueError("已保存的资讯查找模式无效")
+
+
 def prepare_run(body):
+    selection = select_news_mode(body.task_type, body.question)
+    if selection["resolved_mode"] == "agent":
+        from config.agent_settings import load_agent_snapshot
+        return {"execution": selection, "analysis": load_agent_snapshot(body.question)}
     crawl = CrawlSettings.load()
     if body.source_ids is not None:
         selected = set(body.source_ids)
@@ -60,52 +83,25 @@ def prepare_run(body):
         updates["keyword"] = updates["keyword"].model_dump()
     settings = load_filter_settings(overrides=updates)
     snapshot = snapshot_settings(crawl, settings)
-    snapshot["execution"] = {"filter_concurrency": settings.ai.concurrency}
+    snapshot["execution"] = {"filter_concurrency": settings.ai.concurrency, **selection}
     return snapshot
 
 
 class InvalidRunSettings(ValueError):
-    """Run parameters or server configuration could not be validated."""
+    """任务请求参数或服务器业务配置未通过校验。"""
 
 
 async def schedule_extraction(sessions, body):
     if body.run_id is not None:
-        existing = await get_run_status(sessions, body.run_id)
+        existing = await get_run_record(sessions, body.run_id)
         if existing is not None:
-            return body.run_id, existing
+            return existing
     try:
         snapshot = await asyncio.to_thread(prepare_run, body)
     except (ValueError, OSError, YAMLError):
         raise InvalidRunSettings from None
     run_id = await submit_run(sessions, snapshot, body.run_id)
-    row = await require_run(sessions, run_id)
-    return run_id, row["status"]
-
-
-@asynccontextmanager
-async def _maintain_run_lease(sessions, run_id, version):
-    owner = asyncio.current_task()
-
-    async def check_active():
-        await heartbeat(sessions, run_id, version)
-
-    async def pulse():
-        while True:
-            await asyncio.sleep(30)
-            try:
-                await check_active()
-            except Exception:
-                # Stop before the worker can continue after losing the lease.
-                owner.cancel()
-                return
-
-    task = asyncio.create_task(pulse())
-    try:
-        yield check_active
-    finally:
-        task.cancel()
-        with suppress(asyncio.CancelledError):
-            await task
+    return await require_run(sessions, run_id)
 
 
 async def run_pipeline(crawl_settings=None, filter_settings=None, *, run_id=None,
@@ -140,15 +136,17 @@ async def run_pipeline(crawl_settings=None, filter_settings=None, *, run_id=None
         snapshot = prepared_snapshot
         if snapshot is None:
             snapshot = snapshot_settings(crawl, settings)
-            snapshot["execution"] = {"filter_concurrency": filter_concurrency}
+            snapshot["execution"] = {"filter_concurrency": filter_concurrency, **select_news_mode("workflow")}
+        require_workflow_mode(snapshot)
         version, snapshot = await begin_run(session_factory, run_id, snapshot)
         if version is None:
             return await load_run(session_factory, run_id)
         failures = RunFailureRecorder(session_factory, run_id, version)
+        require_workflow_mode(snapshot)
         crawl, settings = restore_settings(snapshot, crawl, settings)
         filter_concurrency = snapshot.get("execution", {}).get("filter_concurrency", filter_concurrency)
         check_active = await cleanup.enter_async_context(
-            _maintain_run_lease(session_factory, run_id, version)
+            maintain_run_lease(session_factory, run_id, version)
         )
         stage = "filter"
         collected, outcomes, timing = await select_news(
@@ -211,7 +209,7 @@ async def collect_and_store(settings=None, *, run_id=None, session_factory=None,
 
 async def _report_filter_failure(report, error, source_id, indices):
     if report is not None:
-        # The final merged order is unknown; use 1-based positions within this source.
+        # 此时还不知道最终合并顺序，先使用该来源内从 1 开始的位置编号。
         await report(error.model_copy(update={
             "source_id": source_id,
             "item_positions": [indices[i] + 1 for i in error.item_positions],

@@ -1,4 +1,4 @@
-"""Durable API submissions and task delivery."""
+"""持久化 API 提交的任务，并可靠记录后台投递状态。"""
 from alembic import op
 import sqlalchemy as sa
 

@@ -27,7 +27,7 @@ celery_app.conf.update(
     task_publish_retry=False, broker_connection_retry_on_startup=True,
 )
 
-async def execute_run(run_id, *, session_factory=None, transport=None, ai_client=None):
+async def execute_run(run_id, *, session_factory=None, transport=None, ai_client=None, hooks=None):
     engine = None
     if session_factory is None:
         engine = create_async_engine(DatabaseSettings().sqlalchemy_url(), hide_parameters=True)
@@ -37,8 +37,15 @@ async def execute_run(run_id, *, session_factory=None, transport=None, ai_client
         if row is None or row["status"] not in ("queued", "running"):
             return
         try:
-            await run_pipeline(run_id=run_id, session_factory=session_factory,
-                transport=transport, ai_client=ai_client, prepared_snapshot=row["config_snapshot"])
+            if row["config_snapshot"].get("execution", {}).get("resolved_mode") == "agent":
+                from src.service.analysis_service import execute_analysis
+                await execute_analysis(session_factory, run_id, row["config_snapshot"], client=ai_client, hooks=hooks)
+            elif row["config_snapshot"].get("kind") == "event_refresh":
+                from src.service.event_service import update_event
+                await update_event(session_factory, run_id, row["config_snapshot"], ai_client)
+            else:
+                await run_pipeline(run_id=run_id, session_factory=session_factory,
+                    transport=transport, ai_client=ai_client, prepared_snapshot=row["config_snapshot"])
         except (RunInProgress, ExecutionLost):
             # 重复投递或任务已取消，由数据库状态决定结果。
             return
@@ -56,7 +63,7 @@ def process_run(run_id):
 
 
 async def dispatch_one(sessions, publish, redispatch_seconds=30):
-    """Keep the outbox row locked until the publish attempt is recorded."""
+    """锁住发件箱记录，直到本次投递尝试的结果保存完成。"""
     async with sessions.begin() as session:
         timestamp = now()
         run_id = await next_dispatch(session, timestamp)
@@ -66,7 +73,7 @@ async def dispatch_one(sessions, publish, redispatch_seconds=30):
         try:
             await publish(run_id)
         except Exception as exc:
-            # Only retain the type, as the message may contain credentials.
+            # 异常消息可能包含凭据，因此只保存异常类型。
             failure = type(exc).__name__
         await record_dispatch(session, run_id, timestamp=timestamp,
                               redispatch_seconds=redispatch_seconds, failure=failure)

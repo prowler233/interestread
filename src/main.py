@@ -38,7 +38,7 @@ def create_app(*, session_factory=None, api_settings=None):
                 await engine.dispose()
 
     app = FastAPI(title="InteretRead API", version="0.1.0", lifespan=lifespan,
-                  description="启动采集→解析→筛选→统计→补字段→入库，并查询任务、资讯及采集历史。")
+                  description="按 task_type 选择固定采集流程或 Agent 调查分析，查询任务、资讯、历史及分析追踪。")
     app.include_router(router)
 
     @app.exception_handler(RequestValidationError)

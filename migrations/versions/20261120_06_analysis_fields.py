@@ -1,4 +1,4 @@
-"""Add accurate observation times, body fingerprints and analysis metadata."""
+"""增加准确的观察时间、正文指纹和分析所需元数据。"""
 from alembic import op
 import sqlalchemy as sa
 

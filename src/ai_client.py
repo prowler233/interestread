@@ -96,6 +96,8 @@ def strict_schema(output, *, deepseek=False):
         if "$ref" in node:
             return visit(copy.deepcopy(definitions[node["$ref"].rsplit("/", 1)[1]]))
         result = {k: visit(v) for k, v in node.items() if k not in ("title", "default")}
+        if "const" in result:
+            result["enum"] = [result.pop("const")]
         if result.get("type") == "object":
             result["additionalProperties"] = False
             result["required"] = list(result.get("properties", {}))
@@ -104,6 +106,14 @@ def strict_schema(output, *, deepseek=False):
                 result.pop(key, None)
         return result
     return visit(schema)
+
+class ModelReply(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, validate_assignment=True, hide_input_in_errors=True)
+
+    content: str
+    usage: dict = Field(default_factory=dict)
+    model: str | None = None
+
 
 class AIClient:
     def __init__(self, settings: AISettings, *, transport=None, prompt=None):
@@ -155,8 +165,12 @@ class AIClient:
         raise AIError(last_reason, attempts)
 
     async def _call(self, payload, output, model):
+        return (await self.call_once(payload, output, model)).content
+
+    async def call_once(self, payload, output, model=None):
+        """只向模型服务发起一次请求；重试、执行记录和预算由 Agent 循环管理。"""
         if self.settings.provider == "codex":
-            return await self._codex(payload, output, model)
+            return ModelReply(content=await self._codex(payload, output, model), model=model)
         if self.settings.url is None:
             raise AIError("未配置模型请求地址")
         deepseek = self.settings.provider == "deepseek"
@@ -173,7 +187,7 @@ class AIClient:
         schema = strict_schema(output, deepseek=deepseek)
         if deepseek:
             body.update({
-                "thinking": {"type": "disabled"},  # DeepSeek requires this for a named tool choice.
+                "thinking": {"type": "disabled"},  # DeepSeek 在指定工具调用时要求关闭思考模式。
                 "tools": [{"type": "function", "function": {
                     "name": "submit_result", "description": "提交结构化结果",
                     "strict": True, "parameters": schema,
@@ -191,7 +205,8 @@ class AIClient:
                 "Authorization": f"Bearer {self.settings.api_key.get_secret_value()}",
             })
             response.raise_for_status()
-            choice = response.json()["choices"][0]
+            data = response.json()
+            choice = data["choices"][0]
             if choice.get("finish_reason") not in ("stop", "tool_calls"):
                 raise ValueError("输出被截断或未正常完成")
             message = choice["message"]
@@ -199,10 +214,11 @@ class AIClient:
                 calls = message["tool_calls"]
                 if len(calls) != 1 or calls[0]["function"]["name"] != "submit_result":
                     raise ValueError("未提交唯一的结构化结果")
-                return calls[0]["function"]["arguments"]
+                return ModelReply(content=calls[0]["function"]["arguments"], usage=data.get("usage") or {},
+                                  model=data.get("model", model))
             if message.get("refusal"):
                 raise ValueError("模型拒绝处理")
-            return message["content"]
+            return ModelReply(content=message["content"], usage=data.get("usage") or {}, model=data.get("model", model))
 
     async def _codex(self, payload, output, model):
         with tempfile.TemporaryDirectory(prefix="interetread-ai-") as directory:
@@ -246,7 +262,7 @@ class LimitedAIClient:
 
 
 def ai_config_values(values):
-    """Interpret the existing YAML placeholders before environment overrides."""
+    """先解析 YAML 中已有的环境变量占位符，再应用环境变量覆盖。"""
     ai = dict(values)
     if ai.get("url") == "FILTER_AI__URL":
         ai["url"] = None

@@ -1,7 +1,7 @@
 """${message}
 
-Revision ID: ${up_revision}
-Revises: ${down_revision | comma,n}
+迁移版本：${up_revision}
+上一版本：${down_revision | comma,n}
 """
 
 from alembic import op

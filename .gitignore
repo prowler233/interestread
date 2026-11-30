@@ -10,6 +10,7 @@ __pycache__/
 /config/**/*.yml
 !/config/crawl.example.yaml
 !/config/filter.example.yaml
+!/config/agent.example.yaml
 /config/ai_interests.txt
 /config/ai_processing_prompt.txt
 AGENTS.md

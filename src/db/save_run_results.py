@@ -10,8 +10,9 @@ from sqlalchemy import case, func, insert, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.db.database import ExecutionLost, collection_observations, guard, news_items, now, processing_runs
-from src.pipeline.enrich import item_identity
+from src.db.database import ExecutionLost, guard, now
+from src.db.tables import collection_observations, news_items, processing_runs
+from src.news.enrich import item_identity
 
 
 async def save_collected_news(session: AsyncSession, run_id: UUID, collected_at: datetime,
@@ -26,8 +27,6 @@ async def save_collected_news(session: AsyncSession, run_id: UUID, collected_at:
     observations = []
     kept = iter(accepted)
     for outcome in sorted(outcomes, key=lambda o: o.index):
-        if outcome.status == "excluded":
-            continue
         item = next(kept) if outcome.status == "kept" else originals[outcome.index]
         item_id = item_identity(item)
         values = {

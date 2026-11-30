@@ -1,0 +1,154 @@
+"""分析任务的生命周期、恢复执行和受认证保护的追踪查询。"""
+import asyncio
+import json
+import logging
+from contextlib import suppress
+
+from sqlalchemy import func, select
+from src.ai_client import AIClient, AISettings, load_ai_connection
+from src.agent.loop import AgentLoop
+from src.agent.hooks import HookBlocked, HookError, HookRegistry
+from src.agent.models import AgentLimit, AnalysisResult, ModelAttemptsExhausted
+from src.agent.tools import ToolRegistry
+from src.db.analysis_store import AnalysisStore, purge_expired_traces
+from src.tools.news_tools import NewsTools
+from src.tools.event_tools import EventTools
+from src.db.database import ExecutionLost, fetch_page, now
+from src.db.tables import analysis_messages, analysis_model_calls, analysis_sessions, analysis_tool_calls
+from src.db.failures import ProcessingError, save_run_failure
+from src.service.run_service import RunResultUnavailable, begin_run, maintain_run_lease, mark_terminated, require_run
+
+logger = logging.getLogger(__name__)
+
+
+def build_analysis_hooks(limits):
+    """服务器端的扩展组装入口，为每次分析执行创建独立的钩子注册表。"""
+    hooks = HookRegistry(timeout=limits.get("hook_timeout", 5))
+
+    async def log_progress(event):
+        ctx = event.context
+        record = {"event": f"agent_{event.name}", "event_id": str(event.event_id),
+                  "run_id": str(ctx.run_id), "analysis_session_id": str(ctx.analysis_session_id),
+                  "execution_version": ctx.execution_version, "attempt": ctx.attempt}
+        for name in ("turn_id", "model_call_id", "tool_call_id"):
+            value = getattr(ctx, name)
+            if value is not None:
+                record[name] = str(value)
+        for name in ("name", "status", "error_type", "duration_ms", "resume_count", "reason"):
+            if name in event.data:
+                record[name] = event.data[name]
+        logger.info(json.dumps(record, ensure_ascii=False))
+
+    for name in ("agent_start", "agent_end", "turn_start", "turn_end", "after_model", "after_tool", "on_error"):
+        hooks.on(name, log_progress, name="structured_progress")
+    return hooks
+
+
+def build_analysis_tools(sessions):
+    """在业务服务组装首批工具，循环本身不依赖资讯或事件业务。"""
+    registries = (NewsTools(sessions), EventTools(sessions))
+    return ToolRegistry(tool for registry in registries for tool in registry.tools.values())
+
+
+async def execute_analysis(sessions, run_id, snapshot, *, client=None, tools=None, hooks=None):
+    # 领取任务前先检查投递数据，确保无效任务也能被标记为失败。
+    snapshot["analysis"]["limits"]
+    version, snapshot = await begin_run(sessions, run_id, snapshot)
+    if version is None:
+        return
+    store = AnalysisStore(sessions, run_id, version, snapshot["analysis"])
+    opened = False
+    loop = None
+
+    async def finish(status, reason):
+        if loop is not None:
+            await loop.finish(status, reason)
+        else:
+            await store.finish(status, reason)
+    try:
+        await purge_expired_traces(sessions)
+        await store.open()
+        opened = True
+        if client is None:
+            connection = load_ai_connection()
+            settings = AISettings(**snapshot["analysis"]["ai"], url=connection.url, api_key=connection.api_key)
+            client = AIClient(settings, prompt=snapshot["analysis"]["prompt"])
+            secrets = (connection.api_key.get_secret_value(),)
+        else:
+            secrets = ()
+        # 所有执行路径统一使用任务服务提供的租约续期机制。
+        async with maintain_run_lease(sessions, run_id, version) as check:
+            registry = hooks if hooks is not None else build_analysis_hooks(store.limits)
+            loop = AgentLoop(store, client, tools if tools is not None else build_analysis_tools(sessions),
+                             check, secrets=secrets, hooks=registry)
+            state = await store.state()
+            remaining = max(0, (state["deadline_at"] - now()).total_seconds())
+            async with asyncio.timeout(remaining):
+                await loop.run()
+    except ExecutionLost:
+        raise
+    except asyncio.CancelledError:
+        # 执行进程退出后允许恢复；如果用户已取消任务，数据库中的执行权已经被撤销。
+        with suppress(ExecutionLost):
+            if opened:
+                await store.finish("failed", "worker_interrupted")
+            else:
+                await mark_terminated(sessions, run_id, version, "failed")
+        raise
+    except (AgentLimit, TimeoutError) as exc:
+        reason = str(exc) if isinstance(exc, AgentLimit) else "deadline"
+        state = await store.state()
+        if state["status"] in ("success", "partial", "cancelled"):
+            # 终态观察钩子可能耗尽任务剩余时限，但业务结果已经提交，不应再次改写状态。
+            return
+        await finish("partial" if state["evidence"] else "failed", reason)
+    except ModelAttemptsExhausted as exc:
+        await save_run_failure(sessions, run_id, version, ProcessingError(stage="run",
+            error_type=type(exc).__name__, reason=str(exc), key="analysis_retry_exhausted"))
+        await finish("failed", str(exc))
+    except HookError as exc:
+        await save_run_failure(sessions, run_id, version, ProcessingError(stage="run",
+            error_type=type(exc).__name__, reason="分析被扩展策略拒绝或策略处理失败，详见分析进度事件", key="analysis_hook"))
+        await finish("failed", "hook_blocked" if isinstance(exc, HookBlocked) else "hook_error")
+    except Exception as exc:
+        await save_run_failure(sessions, run_id, version, ProcessingError(stage="run",
+            error_type=type(exc).__name__, reason="分析未完成；已保存会话与工具结果，可恢复原任务", key="analysis"))
+        if opened:
+            await finish("failed", "model_or_runtime_error")
+        else:
+            await mark_terminated(sessions, run_id, version, "failed")
+        raise
+
+
+async def analysis_state(sessions, run_id):
+    await require_run(sessions, run_id)
+    async with sessions() as session:
+        row = (await session.execute(select(analysis_sessions).where(
+            analysis_sessions.c.run_id == run_id))).mappings().one_or_none()
+    return dict(row) if row else None
+
+
+async def analysis_result(sessions, run_id, *, run=None):
+    run = run or await require_run(sessions, run_id)
+    if run["status"] in ("queued", "running"):
+        raise RunResultUnavailable("分析尚未结束，请继续查询状态")
+    state = await analysis_state(sessions, run_id)
+    return AnalysisResult(run_id=run_id, analysis_session_id=state["id"] if state else None,
+        status=run["status"], analysis=state["final_result"] if state and run["status"] in ("success", "partial") else None,
+        sources=run["summary"].get("sources", []),
+        termination_reason=state["termination_reason"] if state else "not_started",
+        usage=state["usage"] if state else {})
+
+
+async def analysis_trace(sessions, run_id, kind, *, limit, offset):
+    state = await analysis_state(sessions, run_id)
+    if not state or state["expires_at"] <= now():
+        return {"items": [], "total": 0, "limit": limit, "offset": offset,
+                "expired": bool(state), "analysis_session_id": state["id"] if state else None}
+    table = {"messages": analysis_messages, "model_calls": analysis_model_calls,
+             "tool_calls": analysis_tool_calls}[kind]
+    condition = table.c.session_id == state["id"]
+    order = table.c.sequence if kind == "messages" else table.c.started_at
+    page = await fetch_page(sessions, select(table).where(condition).order_by(order, table.c.id),
+        select(func.count()).select_from(table).where(condition), limit=limit, offset=offset)
+    return {**page, "expired": False, "analysis_session_id": state["id"]}

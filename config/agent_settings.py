@@ -1,0 +1,83 @@
+"""Agent 预算与提示词配置；复用现有模型连接设置。"""
+from pathlib import Path
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+from src.ai_client import AISettings, ai_config_values, load_ai_connection
+
+ROOT = Path(__file__).resolve().parent
+
+
+class RuntimeSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    max_turns: int = Field(default=12, ge=1, le=100)
+    token_budget: int = Field(default=64000, ge=1000, le=2000000)
+    cost_budget_usd: float | None = Field(default=None, gt=0, le=100)
+    input_price_per_million: float | None = Field(default=None, ge=0)
+    output_price_per_million: float | None = Field(default=None, ge=0)
+    deadline_seconds: int = Field(default=900, ge=10, le=7200)
+    model_timeout: float = Field(default=120, gt=0, le=600)
+    tool_timeout: float = Field(default=15, gt=0, le=120)
+    hook_timeout: float = Field(default=5, gt=0, le=60)
+    model_retries: int = Field(default=2, ge=0, le=3)
+    format_retries: int = Field(default=1, ge=0, le=3)
+    tool_retries: int = Field(default=1, ge=0, le=3)
+    trace_retention_days: int = Field(default=30, ge=1, le=365)
+    retry_initial_seconds: float = Field(default=1, ge=0, le=30)
+    retry_max_seconds: float = Field(default=30, ge=0, le=300)
+    max_resumes: int = Field(default=3, ge=0, le=20)
+    no_progress_limit: int = Field(default=3, ge=1, le=20)
+    completion_retries: int = Field(default=2, ge=0, le=5)
+
+    @model_validator(mode="after")
+    def require_prices_for_cost_limit(self):
+        if self.cost_budget_usd is not None and (
+                self.input_price_per_million is None or self.output_price_per_million is None):
+            raise ValueError("设置费用预算时必须配置输入和输出单价")
+        return self
+
+
+class ContextSettings(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    max_context_chars: int = Field(default=48000, ge=8000, le=200000)
+    max_tool_chars: int = Field(default=10000, ge=1000, le=30000)
+    context_window_tokens: int | None = Field(default=None, ge=4096)
+    overflow_retries: int = Field(default=1, ge=0, le=3)
+
+
+class AgentSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=ROOT.parent / ".env", env_prefix="AGENT_",
+        extra="ignore", env_nested_delimiter="__", hide_input_in_errors=True)
+    runtime: RuntimeSettings = Field(default_factory=RuntimeSettings)
+    context: ContextSettings = Field(default_factory=ContextSettings)
+    prompt_file: Path = ROOT / "agent_prompt.example.txt"
+
+    def effective_limits(self):
+        """对外配置分层保存；向现有执行与持久化接口提供校验后的有效参数。"""
+        return {**self.runtime.model_dump(mode="json"), **self.context.model_dump(mode="json")}
+
+    @classmethod
+    def settings_customise_sources(cls, settings_cls, init_settings, env_settings,
+                                   dotenv_settings, file_secret_settings):
+        return env_settings, dotenv_settings, init_settings, file_secret_settings
+
+
+def load_agent_snapshot(question):
+    path = ROOT / "agent.yaml"
+    values = yaml.safe_load(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    if not isinstance(values, dict) or values.keys() - AgentSettings.model_fields.keys():
+        raise ValueError("agent.yaml 格式无效或包含未知字段")
+    settings = AgentSettings(**values)
+    model_values = yaml.safe_load((ROOT / "filter.yaml").read_text(encoding="utf-8"))
+    connection = load_ai_connection()
+    ai = AISettings(**{**ai_config_values(model_values.get("ai", {})),
+                       "url": connection.url, "api_key": connection.api_key})
+    if ai.provider != "codex" and (not ai.url or not ai.models or not ai.api_key.get_secret_value()):
+        raise ValueError("Agent 需要可用的模型、地址和凭据")
+    prompt_path = settings.prompt_file if settings.prompt_file.is_absolute() else ROOT / settings.prompt_file
+    prompt = prompt_path.read_text(encoding="utf-8").strip()
+    if not prompt:
+        raise ValueError("Agent 提示词不能为空")
+    return {"question": question, "limits": settings.effective_limits(),
+            "settings": settings.model_dump(mode="json", exclude={"prompt_file"}),
+            "ai": ai.model_dump(mode="json", exclude={"url", "api_key"}), "prompt": prompt}

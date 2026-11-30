@@ -1,0 +1,27 @@
+# 可复制为 agent.yaml；AGENT_RUNTIME__* / AGENT_CONTEXT__* 优先于文件。
+# 模型、连接和凭据复用 filter.yaml 的 ai 段及 FILTER_AI__*。
+runtime:
+  max_turns: 12
+  token_budget: 64000
+  deadline_seconds: 900
+  model_timeout: 120
+  tool_timeout: 15
+  hook_timeout: 5
+  model_retries: 2             # 每个模型、每轮、每次恢复：首次请求之外最多再试两次。
+  format_retries: 1            # 结构或引用错误单独计数，携带脱敏反馈修正。
+  tool_retries: 1              # 同一调用累计最多两次实际执行，恢复不重置。
+  retry_initial_seconds: 1
+  retry_max_seconds: 30        # 指数退避上限；Retry-After 更长时遵循服务端提示。
+  max_resumes: 3               # 不重置累计 Token、费用、轮数和原始截止时间。
+  no_progress_limit: 3
+  completion_retries: 2
+  trace_retention_days: 30
+  cost_budget_usd: null
+  input_price_per_million: null
+  output_price_per_million: null
+context:
+  max_context_chars: 48000
+  max_tool_chars: 10000
+  context_window_tokens: null  # 按实际模型窗口填写；UTF-8 字节保守估算，非实际 Token 数。
+  overflow_retries: 1          # 识别服务端上下文溢出后，压缩到更小输入并重试。
+prompt_file: agent_prompt.example.txt

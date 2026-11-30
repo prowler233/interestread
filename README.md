@@ -82,6 +82,7 @@ POST /api/runs 的允许参数示例：
 
 ```json
 {
+  "task_type": "auto",
   "run_id": "00000000-0000-4000-8000-000000000001",
   "source_ids": ["rss-huggingface"],
   "filter_mode": "keyword",
@@ -92,10 +93,150 @@ POST /api/runs 的允许参数示例：
 ```
 
 所有字段可省略。source_ids 只能从服务器已启用来源中选取，示例 ID 也须在配置中启用。
+`task_type` 是执行方式，与 `filter_mode`（关键词或 AI 筛选）分别设置：
+
+| task_type | 选择含义 | 当前行为 |
+|---|---|---|
+| workflow | 用户指定固定工作流 | 按配置来源执行现有流程 |
+| agent | 用户指定 Agent 自主调查分析 | 必须提供 question，基于已入库资讯选择并执行只读工具 |
+| auto | 后端根据任务内容选择（默认） | 有 question 选择 agent；否则执行 workflow |
+
+用户选择的 `task_type`、后端确定的 `resolved_mode` 和选择原因保存到配置快照的 `execution` 中；创建、状态、列表及恢复接口返回这两个字段。重复提交和恢复沿用已保存的选择。请求字段统一为 task_type，不接受旧的 mode 字段；事件接口的 mode: ai/rules 仍表示事件判定方法。
+
 不接受来源 URL、OpenCLI 命令、凭据或文件路径。
 请求允许覆盖的参数优先于环境变量，再优先于 YAML、默认值；覆盖只对本轮生效，不改写配置文件。
 AI 模式仍需先在服务器配置模型、兴趣与凭据，API 不接收模型密钥。
 run_id 可用作客户端幂等 ID：重复 ID 返回已有任务，忽略新请求中的业务参数；要重新执行请使用新 ID。
+
+## Agent 调查分析
+
+先采集入库，再提交调查问题。Agent 是独立分析步骤，不替代完整采集、报告和通知流水线。
+
+目前完成的是基于库内资讯的 Agent 闭环：模型选择工具、顺序执行、结果回填、结构和引用校验、会话持久化、恢复、取消、预算及 Hooks 均已实现。测试采用模拟模型和隔离 PostgreSQL，验证程序行为，不代表真实模型的调查质量已经验收。
+
+工具分别用 Pydantic 声明参数，注册表据此生成模型的严格输出结构；新增工具不需要修改 Agent 核心的参数字段。上下文压缩保留近期完整消息，并从早期记录提取带资讯 ID、URL 的逐字证据、已查参数和待核实问题；原文摘录不经过模型改写，不代表已经独立核实。完整消息和原始证据仍可从追踪记录读取。
+
+目前所有工具只读取本站数据。检索支持标题、摘要和正文关键词，尚无语义检索；论文信息读取已存元数据，事件工具读取已保存的关联证据，不触发联网采集、事件刷新或额外模型分析。引用校验仍只保证原文与来源对应，不保证结论在语义上成立。
+
+```bash
+curl -X POST http://127.0.0.1:8000/api/runs \
+  -H 'Content-Type: application/json' \
+  -d '{"task_type":"agent","question":"Nova 召回事件有哪些证据，来源时间有何差异？"}'
+```
+
+省略 task_type 时，有 question 的请求自动选择 Agent。独立分析不接受 source_ids、keyword 等采集参数；workflow 接收现有来源和筛选配置，自主调查问题使用 agent 或 auto。
+
+Agent 逐轮提交经过结构校验的行动，程序顺序执行工具并将结果回填，再由模型选择下一步或结束。复用现有模型结构化输出适配层，不依赖模型服务商原生多工具协议。首批七个基本工具：
+
+- search_news：默认搜索标题、来源摘要和正文，包含非 kept 记录；search_field 可选 title/content/all，可限定 source_id 和带时区的 published_after/published_before，并支持分页。发布时间未知的资讯不会命中时间条件。
+- read_news：分段读取已存正文，不访问原网页。
+- news_history：查询采集观察时间、来源内排名及正文指纹，不提供历史正文。
+- paper_info：读取已存 arXiv/DOI 论文元数据，不调用外部论文服务，不推断同行评审状态。
+- list_sources：分页列出实际采集过的来源、资讯数量和最早/最近观察时间，不读取来源连接配置。
+- search_events：按事件标题关键词分页查询已有事件，返回事件 ID。
+- read_event：通过 event_id 分页读取已关联的来源证据版本，可继续引用其原文；不刷新事件，保存的版本可能早于当前正文。
+
+工具在 service/analysis_service.py 的 build_analysis_tools() 组装。新增工具时定义参数模型和执行函数并注册 Tool；参数校验、超时、重试、执行记录、结果复用和 Hooks 共用现有循环机制。
+
+最终 finding 必须引用实际工具结果中的资讯 ID，引用文字逐字匹配工具返回的标题、摘要或正文；来源 URL 由服务器从工具证据补齐。此校验检查引用有效性，不自动证明观点的语义正确性。
+
+模型业务参数复用 filter.yaml 的 ai 段，连接和凭据仍由 FILTER_AI__URL、FILTER_AI__API_KEY 提供。可将 config/agent.example.yaml 复制为 agent.yaml。配置分成 runtime 和 context 两个经过 Pydantic 校验的部分；环境变量分别使用 AGENT_RUNTIME__*、AGENT_CONTEXT__*，优先于文件。原平铺 YAML 字段不再接受。提示词通过 prompt_file 指定，在任务创建时保存全文、分层配置及有效参数快照；恢复沿用原快照。
+
+runtime 管理轮数、累计 Token/费用、整体时限、调用超时、重试及恢复上限；context 管理上下文字符上限、工具结果大小、模型窗口和溢出恢复。context_window_tokens 需要按实际模型填写；未配置时只使用字符上限。配置窗口后，系统提示词、工具结构、问题、独立调查状态、近期消息及摘要一起计入，并预留模型最大输出和协议余量。没有 tokenizer 时按 UTF-8 字节保守估算，不标作实际 Token 用量。固定指令及结构本身放不下时停止，不裁掉问题或工具参数结构。
+
+### 重试、修正与恢复
+
+所有 retries 都表示首次尝试之外允许再次执行的次数；恢复不重置累计轮数、Token/费用、原始截止时间和同一工具调用的尝试次数。
+
+| 情况 | 自动处理 | 耗尽后的行为 |
+|---|---|---|
+| 模型超时、连接失败、HTTP 429/5xx | 同一轮、同一模型按 model_retries 重试，默认首次加两次；之后尝试备用模型 | failed，原任务可有限恢复 |
+| 模型 HTTP 401/403 | 不重试，也不轮换模型重复使用相同凭据 | model_permanent_error；修复连接设置后可恢复 |
+| 其他模型参数/业务错误 | 不重复调用同一模型；可尝试不同备用模型 | model_permanent_error |
+| 输出结构或逐字引用不合法 | format_retries，默认一次；附脱敏字段路径、错误类型或引用要求 | format_attempts_exhausted |
+| 调查计划未完成、限制说明缺失 | completion_retries，默认两次；将具体缺口反馈给当前模型 | completion_attempts_exhausted |
+| 服务端报告上下文溢出 | overflow_retries，默认一次；缩减历史与证据摘要后重试，保留原问题及调查状态 | context_attempts_exhausted |
+| 工具超时、临时连接/数据库错误、HTTP 429/5xx | tool_retries，默认一次；同一调用 ID、同一幂等键，每次领取新令牌 | 将错误结果回填，模型可调整参数或策略 |
+| 工具参数、权限、文件不存在、业务错误 | 不原样重试，将安全错误结果回填 | 由模型选择下一步 |
+| worker 中断 | PostgreSQL 检查点恢复；执行权过期任务由运行中的投递服务重投；failed 任务调用 resume 接口 | 最多 max_resumes 次，默认三次；达到上限恢复接口返回 409 |
+
+等待使用指数退避加抖动，由 retry_initial_seconds / retry_max_seconds 配置；HTTP Retry-After 更长时遵循服务端提示。每次等待写入 retry_scheduled 事件，记录阶段、次数、延迟与安全错误元数据；等待期间持续检查取消、执行权和截止时间。网络重试在每次恢复中重新获得有限机会，累计预算与 max_resumes 共同防止无限恢复。
+
+模型结果重复提交不会重复结算用量。已保存成功响应直接复用；请求已送出但结果未保存时无法排除服务端已收费，恢复可能再次请求，未知用量仍保守预留。这里只恢复完整模型响应，不恢复到流式输出的某个 Token。
+
+### 调查计划与完成复核
+
+AgentAction.plan 是具有稳定 id 的步骤列表，状态为 pending / in_progress / completed / blocked；null 沿用上一份计划，最多一个步骤进行中。计划随行动原子提交；每轮单独从数据库恢复并注入上下文，因此不会因为历史压缩而丢失。待核实问题用 open_questions 表达。
+
+最终结果提交前，程序检查引用、未完成计划及限制说明。pending / in_progress 步骤会触发有限完成修正；blocked 步骤或待核实问题必须有 limitations，提交状态为 partial。已知证据不足也返回 partial。此处是规则级验收，不能证明回答在语义上覆盖用户的全部问题，也不替代真实模型质量评估。
+
+迁移 20261129_09 增加四张表：analysis_sessions、analysis_messages、analysis_model_calls、analysis_tool_calls。模型响应和待执行调用先入库，再执行工具；消息和工具结果同事务提交。恢复沿用原问题、提示词、配置及整体截止时间；保留已完成工具结果和已收到的模型响应。模型失败后恢复可重新尝试，累计预算不会重置。工具仅执行白名单内的只读操作，失去执行权后所有提交都会被拒绝。
+
+轮数、预算、截止时间或无进展导致停止时，有已取得的证据返回 partial，否则 failed；模型重试耗尽返回 failed，可恢复。无充分证据的最终结果返回 partial 并说明限制。success/partial 为已提交终态，重新调查需新建任务。
+
+无进展以整轮工具名称、规范化参数和结果完全相同为依据，换查询词、分页或回查其他工具不会仅因缓存命中被计为卡住。连续重复达到 runtime.no_progress_limit（默认三轮）后，模型仍有一次提交 final 的机会；如果继续选择工具则停止。轮数与整体预算始终生效，交替重复等更复杂循环最终由这些上限约束。
+
+### 工具调用幂等
+
+工具名称标识能力，tool_call_id 标识一次调用，idempotency_key 用于复用相同操作，attempt_id 标识一次实际领取。它们由服务器生成或确定，不接受模型指定执行令牌。
+
+- 同一轮、同一位置使用稳定 tool_call_id。模型决定重复提交时，不重复写入行动消息、创建工具调用或推进轮数；更换已提交决定的内容、模型调用或工具版本会被拒绝。
+- 同一 analysis_session_id 内，工具名称、version 和经过 Pydantic 校验的参数共同确定幂等范围。字段顺序、缺省值与显式默认值不影响结果复用；不同参数、不同工具版本或不同会话不会错误共用结果。
+- 数据库唯一约束保证同一会话、同一幂等键只有一个 running 调用。并发重复调用等待已有结果；不同 tool_call_id 各自保存审计记录，实际工具只执行一次，其余标记 reused。缓存命中不消耗实际工具尝试次数，失败结果不作为成功缓存。
+- 每次执行或重试领取新的 attempt_id，结果提交同时核对任务执行权版本及领取令牌。相同结果重复提交不会重复回填消息或保存证据，已提交结果不能改写；失权 worker 和过期尝试不能提交。
+- 工具实现或参数含义变化时提升 Tool.version；已排队的旧版本调用不会交给新版本执行，模型可按当前工具声明重新发起调用。迁移 20261129_10 增加版本、执行令牌字段及运行键唯一约束。
+
+当前七个工具均为只读。进程在工具返回后、结果入库前中断时，恢复仍可能再次读取；幂等机制保证已保存的结果和消息不会重复提交，并不承诺外部操作恰好执行一次。后续写入、通知等工具需要在业务端使用稳定幂等键防重或核对未知结果。不同任务使用独立会话，需要读取最新数据时新建任务。
+
+使用 GET /api/runs/{run_id}/result 查询结构化分析、来源、终止原因及用量。追踪接口沿用 API 认证：
+
+```text
+GET /api/runs/{run_id}/analysis/trace?kind=messages
+GET /api/runs/{run_id}/analysis/trace?kind=model_calls
+GET /api/runs/{run_id}/analysis/trace?kind=tool_calls
+```
+
+追踪接口支持 limit/offset；messages 同时包含进度事件，可用各 ID 关联模型和工具记录。原始输入输出默认保留 30 天；到期后接口不再返回，后续 Agent 启动时物理清理。最终分析、来源链接和累计用量继续保留。若没有后续任务，物理清理不会自动触发；尚未实现独立清理调度和 SSE。
+
+提供商返回用量时保存实际 Token 数，费用按配置单价计算；单价或用量缺失时 cost_usd 为 null，不报告为 0。预算检查在请求前保守预留输入及最大输出，已知实际用量后结算；缺少用量的调用保留预留额并标记 unknown，未收到响应的请求也可能已产生费用。
+
+设计参考 [learn-claude-code 的最小循环与工具分发](https://github.com/shareAI-lab/learn-claude-code/tree/main/agents) 和 [pi 的上下文、工具校验与事件边界](https://github.com/earendil-works/pi/tree/main/packages/agent)。本项目独立实现 Python 循环和 PostgreSQL 检查点，不引入其 CLI、shell 或文件写入工具。
+
+### Agent Hooks 扩展
+
+`src/agent/hooks.py` 提供按注册顺序执行的异步 Hooks。每次运行由 `service/analysis_service.py` 的 `build_analysis_hooks()` 创建独立注册表，默认接入结构化进度日志。可在这个组装入口注册权限检查、指标或进度推送；也可给 `execute_analysis()`、`execute_run()` 或 `AgentLoop` 注入 `hooks`，HTTP 请求不接收可执行的 Hook 定义。
+
+内部数据模型统一使用 Pydantic：HookContext、HookEvent、HookDecision、HookIssue、工具定义、模型响应和采集统计均在构造时校验。Hook 模型的字段只读，事件数据仍通过深拷贝隔离；使用 model_dump / model_dump_json 序列化，构造时使用命名参数。策略返回值在执行边界再次校验，包括通过 model_copy 构造的对象。
+
+| Hook | 时机与用途 |
+|---|---|
+| agent_start / agent_end | 本次执行启动、终态提交后；启动事件包含恢复次数 |
+| turn_start / turn_end | 一轮开始、工具批次完成或最终行动已保存 |
+| before_model | 模型请求前的策略检查；拒绝时不调用模型、不预留模型预算 |
+| after_model | 模型响应或失败记录提交后；包含调用 ID、状态及用量 |
+| before_tool | 参数校验后、工具执行或缓存读取前；每次重试重新检查 |
+| after_tool | 工具结果及消息提交后；包含工具 ID、结果、耗时和 reused 标记 |
+| before_finish | 已验证引用的最终分析提交前；拒绝后不通过结果接口发布分析 |
+| on_error | 循环中向外抛出的业务或扩展异常；取消和失权通过控制信号处理 |
+
+例如，在 `build_analysis_hooks()` 中给注册表增加策略：
+
+```python
+from src.agent.hooks import HookDecision
+
+@hooks.on("before_tool", name="history_access_policy")
+async def check_history_access(event):
+    if event.data["name"] == "news_history":
+        return HookDecision(allowed=False, reason="当前策略未开放采集历史工具")
+```
+
+策略钩子（before_model、before_tool、before_finish）返回 `None` 或 `HookDecision(allowed=True)` 表示继续，返回拒绝决定时停止对应操作。策略异常、超时或无效返回值同样阻止执行。工具策略拒绝会作为失败工具结果回填，Agent 可调整计划；模型或最终提交被拒绝时任务以 hook_blocked / hook_error 原因失败。
+
+观察钩子返回 `None`，异常或超时只记录日志；运行期间的错误同时进入分析进度事件。agent_end 在终态事务后执行，其错误只写日志，不改变已提交结果。所有处理函数拿到独立的脱敏数据副本，不能通过修改 event.data 改写实际请求、工具参数、工具结果或最终结论；执行权、取消、预算、参数及引用校验仍由核心代码执行。
+
+每个处理函数的默认超时为 5 秒，可配置 runtime.hook_timeout 或 AGENT_RUNTIME__HOOK_TIMEOUT。Hooks 是服务器端可信 Python 扩展，处理函数应使用可取消的异步操作。运行期间在各处理函数前后检查取消、执行权和截止时间。
+
+HookContext 带 run_id、analysis_session_id、执行权版本以及适用的 turn_id、model_call_id、tool_call_id、attempt；HookEvent.event_id 标识事件，可用于接收端去重。恢复直接复用已完成的模型或工具记录，不重放其完成钩子；待执行工具仍接受当前策略检查。钩子回调与数据库提交不是同一事务，进程中断时事件可能未送达，因此不保证恰好一次投递。可靠通知继续使用 Outbox，而不是依靠回调本身；取消、失权或进程退出时也不保证送达 agent_end。
 
 ## HTTP 认证
 
@@ -133,7 +274,7 @@ API 返回成功仅表示任务已持久化，并非已完成采集；不依赖 
 取消会先持久化状态并撤销执行权，正在等待的外部请求不保证瞬间结束；检查执行权后停止，最终提交会被拒绝。
 
 结果接口的历史排名、筛选结果来自当轮记录，正文来自主表当前内容，不是旧正文快照。
-尚未开放独立分析和报告接口，因为对应业务能力尚未实现。
+独立分析通过带 question 的 POST /api/runs 创建；报告与通知尚未接入。
 
 ## 验证范围
 
@@ -199,9 +340,47 @@ print(result.summary)
 
 默认读取现有配置，不改写 YAML、.env、兴趣文件或提示词文件。`src.service.extraction_service.collect_and_store()` 同样执行上述流程；返回的资讯列表只含筛选保留且成功补字段的资讯。
 
-`src.pipeline.collect` 中的 `collect_result()`、`collect()` 和 `collect_json()` 只执行采集和解析。需要完整筛选和入库时使用 `run_pipeline()`。
+`src.news.collect` 中的 `collect_result()`、`collect()` 和 `collect_json()` 只执行采集和解析。需要完整筛选和入库时使用 `run_pipeline()`。
 
-`src/` 按处理阶段组织。`pipeline/collect.py` 采集，`pipeline/parse.py` 解析，`pipeline/filter.py` 筛选，`pipeline/enrich.py` 补字段，`db/save_run_results.py` 负责最终入库，`service/run_service.py` 负责任务管理、资讯与结果查询。`service/extraction_service.py` 串起全流程，计算本轮汇总，并写入 `processing_runs.summary`。`db/failures.py` 接收并独立保存各阶段上报的错误，`db/database.py` 定义并初始化表。`ai_client.py` 封装模型调用，`router.py` 接 HTTP 请求，`schemas.py` 定义请求和响应模型，`main.py` 启动 FastAPI，`worker.py` 包含后台任务执行和投递入口。
+源码按业务能力组织，固定执行顺序由服务层编排：
+
+```text
+src/
+├── news/                       # 资讯采集、解析、筛选及字段补充
+│   ├── collect.py
+│   ├── parse.py
+│   ├── filter.py
+│   └── enrich.py
+├── events/                     # 事件识别、候选关联、社区与传播分析
+├── agent/                      # Agent 循环、上下文与通用工具机制
+│   ├── loop.py
+│   ├── context.py
+│   ├── models.py
+│   ├── hooks.py
+│   └── tools.py
+├── tools/
+│   ├── news_tools.py           # 资讯、正文、历史、论文元数据及来源查询
+│   └── event_tools.py          # 已有事件与来源证据查询
+├── service/                    # HTTP 与后台执行共用的业务服务
+│   ├── extraction_service.py   # 编排固定资讯处理流程
+│   ├── news_service.py         # 资讯、筛选结果和采集历史查询
+│   ├── event_service.py        # 事件创建与刷新
+│   ├── analysis_service.py     # 分析任务执行与追踪查询
+│   └── run_service.py          # 任务状态、租约、取消、恢复及投递
+├── db/
+│   ├── tables.py               # 表结构与共享 metadata
+│   ├── database.py             # 初始化、执行权校验及通用分页
+│   ├── analysis_store.py       # Agent 会话、消息、模型与工具检查点
+│   ├── save_run_results.py     # 资讯及观察结果入库
+│   └── failures.py             # 错误记录
+├── ai_client.py                # 模型调用适配
+├── router.py                   # HTTP 路由与认证
+├── schemas.py                  # HTTP 请求和响应模型
+├── main.py                     # FastAPI 启动
+└── worker.py                   # Celery 执行与 Outbox 投递入口
+```
+
+`news/` 和 `events/` 提供具体业务能力；`service/` 组织任务及事务边界。`agent/tools.py` 定义工具及注册机制，`tools/` 中的资讯和事件适配器通过对应业务服务读取数据。采集、事件刷新与 Agent 分析共用 `service/run_service.py` 的租约机制。配置、提示词、数据库迁移和测试继续分别放在 `config/`、`migrations/` 和 `tests/`。
 
 ## 仅改 YAML 能改什么
 
@@ -294,7 +473,7 @@ summary.execution 提供实际批次数、筛选峰值并发，以及首次开�
 
 本次验证产生的四条候选及一条运行记录已清空。旧迁移脚本、测试目录和验证数据已删除，不创建备份。代码可以通过 python -m compileall src migrations 检查语法。
 
-真实模型和需要登录的 OpenCLI 平台尚未实际联调。报告、通知、定时业务调度和深度分析 Agent 尚未实现；HTTP API 与后台任务投递已实现。
+真实模型和需要登录的 OpenCLI 平台尚未实际联调。Agent Loop 已用模拟模型和隔离 PostgreSQL 验证；尚未进行真实模型联调。报告、通知和定时业务调度尚未实现。
 
 
 ## 面向分析的字段口径

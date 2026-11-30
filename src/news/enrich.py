@@ -5,7 +5,7 @@ import json
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from src.db.failures import ProcessingError
-from src.pipeline.parse import NewsItem
+from src.news.parse import NewsItem
 
 
 def item_identity(item: NewsItem) -> UUID:
@@ -42,10 +42,10 @@ async def enrich_news(collected, outcomes, enrich, report):
                 item_positions=[outcome.index], error_type=type(exc).__name__, reason=outcome.reason))
     return accepted, {
         "enrich_failed_count": enrichment_failures,
-        "stored_observations": sum(outcome.status != "excluded" for outcome in outcomes),
+        "stored_observations": len(outcomes),
         "stored_unique_identities": len({
             str(item_identity(kept_by_index.get(outcome.index, collected.items[outcome.index])))
-            for outcome in outcomes if outcome.status != "excluded"
+            for outcome in outcomes
         }),
         "kept_observations": len(accepted),
         "kept_unique_identities": len(identities),

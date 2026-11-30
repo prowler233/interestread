@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from config.filter_settings import FilterSettings, ROOT
 from src.ai_client import AIError, ai_config_values, create_ai_client
 from src.db.failures import ProcessingError
-from src.pipeline.parse import NewsItem
+from src.news.parse import NewsItem
 
 
 class StrictModel(BaseModel):

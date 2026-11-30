@@ -1,0 +1,331 @@
+"""用执行权版本保护检查点；先提交模型决定，再执行对应工具。"""
+import hashlib
+import json
+from contextlib import asynccontextmanager
+from datetime import timedelta
+from uuid import NAMESPACE_URL, uuid4, uuid5
+
+from sqlalchemy import delete, func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert
+
+from src.agent.models import AgentLimit, ToolCallBusy, ToolCallConflict, ToolClaim
+from src.agent.context import evidence_items
+from src.db.tables import (
+    analysis_messages as messages,
+    analysis_model_calls as models,
+    analysis_sessions as sessions_table,
+    analysis_tool_calls as tools,
+    processing_runs,
+)
+from src.db.database import ExecutionLost, guard, now
+
+
+def key_for(name, arguments, version="1"):
+    """由工具版本和规范化参数生成稳定键；会话范围由数据库查询及唯一约束限定。"""
+    return hashlib.sha256(json.dumps([name, version, arguments], sort_keys=True,
+        ensure_ascii=False, allow_nan=False).encode()).hexdigest()
+
+
+class AnalysisStore:
+    def __init__(self, sessions, run_id, version, snapshot):
+        self.sessions, self.run_id, self.version = sessions, run_id, version
+        self.session_id = uuid5(NAMESPACE_URL, f"{run_id}:analysis")
+        self.snapshot = snapshot
+        self.limits = snapshot["limits"]
+
+    @asynccontextmanager
+    async def transaction(self):
+        """开启写事务并核对执行权版本，防止旧执行者提交结果。"""
+        async with self.sessions.begin() as session:
+            await guard(session, self.run_id, self.version)
+            yield session
+
+    async def state(self, session=None):
+        if session is None:
+            async with self.sessions() as session:
+                return await self.state(session)
+        return dict((await session.execute(select(sessions_table).where(
+            sessions_table.c.id == self.session_id))).mappings().one())
+
+    async def message(self, session, role, content, turn_id=None, *, message_id=None):
+        sequence = (await session.execute(select(func.coalesce(func.max(messages.c.sequence), 0)).where(
+            messages.c.session_id == self.session_id))).scalar_one() + 1
+        await session.execute(insert(messages).values(id=message_id or uuid4(), session_id=self.session_id,
+            turn_id=turn_id, sequence=sequence, role=role, content=content, created_at=now()))
+
+    async def record_event(self, content, turn_id=None):
+        async with self.transaction() as session:
+            await self.message(session, "event", content, turn_id)
+
+    async def open(self):
+        """创建分析会话，或恢复原会话；恢复时沿用原预算和截止时间。"""
+        stamp = now()
+        async with self.transaction() as session:
+            created = (await session.execute(insert(sessions_table).values(
+                id=self.session_id, run_id=self.run_id, status="running", next_turn=0, resume_count=0,
+                no_progress=0, started_at=stamp, deadline_at=stamp + timedelta(seconds=self.limits["deadline_seconds"]),
+                expires_at=stamp + timedelta(days=self.limits["trace_retention_days"]), context_summary="",
+                evidence={}, usage={"budget_tokens": 0, "input_tokens": 0, "output_tokens": 0,
+                                    "unknown_calls": 0, "known_cost_usd": 0, "cost_usd": None,
+                                    "budget_cost_usd": 0, "budget_basis": "conservative_estimate"}
+            ).on_conflict_do_nothing().returning(sessions_table.c.id))).scalar_one_or_none()
+            if created:
+                await self.message(session, "user", {"question": self.snapshot["question"]})
+            else:
+                current = await self.state(session)
+                if current["resume_count"] >= self.limits.get("max_resumes", 3):
+                    raise AgentLimit("max_resumes")
+                await session.execute(update(sessions_table).where(sessions_table.c.id == self.session_id).values(
+                    status="running", finished_at=None, termination_reason=None,
+                    resume_count=sessions_table.c.resume_count + 1))
+                await session.execute(update(models).where(models.c.session_id == self.session_id,
+                    models.c.status == "running").values(status="interrupted", finished_at=stamp,
+                                                        error_type="ExecutionInterrupted"))
+                await session.execute(update(tools).where(tools.c.session_id == self.session_id,
+                    tools.c.status == "running", or_(tools.c.execution_version != self.version,
+                        tools.c.execution_version.is_(None))).values(status="pending"))
+                await self.message(session, "event", {"type": "analysis_resumed"})
+
+    async def history(self):
+        async with self.sessions() as session:
+            rows = (await session.execute(select(messages).where(messages.c.session_id == self.session_id,
+                messages.c.role != "event").order_by(messages.c.sequence))).mappings().all()
+        return [{"role": r["role"], "content": r["content"]} for r in rows]
+
+    async def investigation_progress(self):
+        """从已提交行动恢复最新计划；计划不依赖被压缩掉的模型消息。"""
+        async with self.sessions() as session:
+            actions = (await session.execute(select(messages.c.content).where(
+                messages.c.session_id == self.session_id, messages.c.role == "assistant"
+            ).order_by(messages.c.sequence.desc()))).scalars().all()
+        plan = next((action["plan"] for action in actions if action.get("plan") is not None), [])
+        return {"plan": plan, "open_questions": actions[0].get("open_questions", []) if actions else []}
+
+    async def reserve_model(self, turn_id, model, request, reserved, estimated_cost):
+        """调用模型前预留预算，并先保存本次调用记录。"""
+        call_id = uuid4()
+        async with self.transaction() as session:
+            state = await self.state(session)
+            usage = dict(state["usage"])
+            if usage["budget_tokens"] + reserved > self.limits["token_budget"]:
+                raise AgentLimit("token_budget")
+            if self.limits["cost_budget_usd"] is not None and (
+                    usage["budget_cost_usd"] + estimated_cost > self.limits["cost_budget_usd"]):
+                raise AgentLimit("cost_budget")
+            usage["budget_tokens"] += reserved
+            usage["budget_cost_usd"] += estimated_cost
+            usage["unknown_calls"] += 1
+            await session.execute(update(sessions_table).where(sessions_table.c.id == self.session_id).values(usage=usage))
+            await session.execute(insert(models).values(id=call_id, session_id=self.session_id, turn_id=turn_id,
+                execution_version=self.version, model=model, status="running", request=request,
+                usage={"reserved_cost_usd": estimated_cost},
+                reserved_tokens=reserved, started_at=now()))
+            await self.message(session, "event", {"type": "model_start", "model_call_id": str(call_id)}, turn_id)
+        return call_id
+
+    async def model_result(self, call_id, *, response, usage, status, duration_ms, error_type=None):
+        """保存模型响应和耗时；已知用量按实际值结算，未知用量保留预留额。"""
+        async with self.transaction() as session:
+            state = await self.state(session)
+            totals = dict(state["usage"])
+            call = (await session.execute(select(models).where(models.c.id == call_id))).mappings().one()
+            if call["status"] != "running":
+                if call["status"] == status and call["response"] == response:
+                    return
+                raise ToolCallConflict("已结束的模型调用不能重复结算或改写")
+            prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
+            known = type(prompt) is int and prompt >= 0 and type(completion) is int and completion >= 0
+            prices = self.limits["input_price_per_million"], self.limits["output_price_per_million"]
+            if known:
+                totals["budget_tokens"] += prompt + completion - call["reserved_tokens"]
+                totals["input_tokens"] += prompt
+                totals["output_tokens"] += completion
+                totals["unknown_calls"] -= 1
+                if all(p is not None for p in prices):
+                    cost = (prompt * prices[0] + completion * prices[1]) / 1000000
+                    totals["known_cost_usd"] += cost
+                    totals["budget_cost_usd"] += cost - call["usage"].get("reserved_cost_usd", 0)
+            totals["cost_usd"] = (totals["known_cost_usd"] if not totals["unknown_calls"]
+                                   and all(p is not None for p in prices) else None)
+            await session.execute(update(sessions_table).where(sessions_table.c.id == self.session_id).values(usage=totals))
+            await session.execute(update(models).where(models.c.id == call_id).values(status=status,
+                response=response, usage={**usage, "basis": "actual" if known else "unknown"},
+                finished_at=now(), duration_ms=duration_ms, error_type=error_type))
+            await self.message(session, "event", {"type": "model_end", "model_call_id": str(call_id),
+                                                   "status": status}, call["turn_id"])
+
+    async def decision(self, turn_id, call_id, action, *, tool_versions=None):
+        """原子保存行动及待执行工具；相同决定重放时不重复推进或写入消息。"""
+        content = action.model_dump(mode="json")
+        message_id = uuid5(call_id, "decision")
+        versions = tool_versions or {}
+        async with self.transaction() as session:
+            state = await self.state(session)
+            saved = (await session.execute(select(messages).where(messages.c.session_id == self.session_id,
+                messages.c.turn_id == turn_id, messages.c.role == "assistant"))).mappings().one_or_none()
+            if saved is not None:
+                if saved["id"] != message_id or saved["content"] != content:
+                    raise ToolCallConflict("同一轮决定已存在，不能替换内容或模型调用")
+                saved_versions = (await session.execute(select(tools.c.name, tools.c.tool_version).where(
+                    tools.c.session_id == self.session_id, tools.c.turn_id == turn_id))).all()
+                if any(version != versions.get(name, "1") for name, version in saved_versions):
+                    raise ToolCallConflict("已保存的工具调用不能更换版本")
+                return False
+            model = (await session.execute(select(models).where(models.c.id == call_id,
+                models.c.session_id == self.session_id, models.c.turn_id == turn_id))).mappings().one()
+            if turn_id != uuid5(self.session_id, f"turn:{state['next_turn']}") or model["status"] != "success":
+                raise ToolCallConflict("只能提交当前轮已保存的成功模型响应")
+            await self.message(session, "assistant", content, turn_id, message_id=message_id)
+            for position, tool in enumerate(action.tool_calls):
+                arguments = tool.arguments
+                tool_version = versions.get(tool.name, "1")
+                await session.execute(insert(tools).values(
+                    id=uuid5(turn_id, str(position)), session_id=self.session_id, turn_id=turn_id,
+                    model_call_id=call_id, position=position, name=tool.name, tool_version=tool_version,
+                    arguments=arguments, idempotency_key=key_for(tool.name, arguments, tool_version),
+                    status="pending", attempts=0, reused=0))
+            await session.execute(update(sessions_table).where(sessions_table.c.id == self.session_id).values(
+                next_turn=state["next_turn"] + 1,
+                final_result=action.final.model_dump(mode="json") if action.final else None))
+            return True
+
+    async def pending_tools(self):
+        async with self.sessions() as session:
+            return [dict(r) for r in (await session.execute(select(tools).where(tools.c.session_id == self.session_id,
+                tools.c.status.in_(("pending", "running"))).order_by(tools.c.turn_id, tools.c.position))).mappings()]
+
+    async def model_attempts(self, turn_id):
+        async with self.sessions() as session:
+            return [dict(r) for r in (await session.execute(select(models).where(models.c.session_id == self.session_id,
+                models.c.turn_id == turn_id).order_by(models.c.started_at))).mappings()]
+
+    async def context_summary(self, summary):
+        async with self.transaction() as session:
+            await session.execute(update(sessions_table).where(sessions_table.c.id == self.session_id).values(
+                context_summary=summary))
+
+    async def start_tool(self, call, canonical, *, previous_attempt_id=None):
+        """按幂等键原子领取；并发调用等待结果，重试及恢复使用新令牌隔离旧提交。"""
+        async with self.transaction() as session:
+            row = (await session.execute(select(tools).where(tools.c.id == call["id"],
+                tools.c.session_id == self.session_id))).mappings().one()
+            if row["name"] != call["name"] or row["arguments"] != call["arguments"]:
+                raise ToolCallConflict("同一工具调用 ID 不能更换工具或参数")
+            key = key_for(row["name"], canonical, row["tool_version"])
+            if row["status"] in ("success", "failed"):
+                return ToolClaim(state="completed", idempotency_key=row["idempotency_key"],
+                                 attempts=row["attempts"], result=row["result"])
+            active = (await session.execute(select(tools).where(tools.c.session_id == self.session_id,
+                tools.c.idempotency_key == key, tools.c.status == "running"))).mappings().one_or_none()
+            if active is not None:
+                if active["execution_version"] == self.version:
+                    if active["id"] != call["id"] or previous_attempt_id is None:
+                        raise ToolCallBusy("同一逻辑工具操作已有执行者")
+                    if active["attempt_id"] != previous_attempt_id:
+                        raise ExecutionLost("工具重试令牌已失效")
+                elif active["id"] != call["id"]:
+                    # 整体任务执行权已由 guard 核对，新执行者可收回旧版本的运行占位。
+                    await session.execute(update(tools).where(tools.c.id == active["id"]).values(status="pending"))
+            prior = (await session.execute(select(tools.c.result).where(tools.c.session_id == self.session_id,
+                tools.c.idempotency_key == key, tools.c.status == "success", tools.c.id != call["id"])
+                .order_by(tools.c.finished_at).limit(1))).scalar_one_or_none()
+            attempts = row["attempts"] + (prior is None)
+            exhausted = prior is None and attempts > self.limits["tool_retries"] + 1
+            if exhausted:
+                attempts = row["attempts"]
+            attempt_id = uuid4()
+            await session.execute(update(tools).where(tools.c.id == call["id"]).values(
+                status="running", idempotency_key=key, started_at=now(), attempts=attempts,
+                execution_version=self.version, attempt_id=attempt_id))
+            await self.message(session, "event", {"type": "tool_start", "tool_call_id": str(call["id"]),
+                "tool": call["name"], "tool_version": row["tool_version"], "idempotency_key": key,
+                "attempt": attempts, "reused": prior is not None}, call["turn_id"])
+            return ToolClaim(state="cached" if prior is not None else "exhausted" if exhausted else "execute", idempotency_key=key,
+                             attempts=attempts, attempt_id=attempt_id, result=prior)
+
+    async def tool_result(self, call, result, *, duration_ms, reused=False, error_type=None, attempt_id=None):
+        """原子保存结果与回填；重复提交不增加消息，过期令牌及结果改写被拒绝。"""
+        async with self.transaction() as session:
+            row = (await session.execute(select(tools).where(tools.c.id == call["id"],
+                tools.c.session_id == self.session_id))).mappings().one()
+            if row["name"] != call["name"] or row["arguments"] != call["arguments"]:
+                raise ToolCallConflict("同一工具调用 ID 不能更换工具或参数")
+            if row["status"] in ("success", "failed"):
+                if row["attempt_id"] != attempt_id or row["execution_version"] != self.version:
+                    raise ExecutionLost("工具执行令牌已失效")
+                if row["result"] != result or row["error_type"] != error_type:
+                    raise ToolCallConflict("已提交的工具结果不能被改写")
+                return False
+            if row["status"] == "running":
+                if (row["execution_version"] != self.version or attempt_id is None
+                        or row["attempt_id"] != attempt_id):
+                    raise ExecutionLost("工具执行令牌已失效")
+            elif not error_type:
+                raise ToolCallConflict("成功结果必须来自已领取的工具调用")
+            state = await self.state(session)
+            evidence = dict(state["evidence"])
+            if not error_type:
+                for item in evidence_items(result):
+                    item_id = str(item["news_item_id"])
+                    texts = [item[k] for k in ("title", "source_excerpt", "content") if item.get(k)]
+                    saved = evidence.get(item_id, {"title": item.get("title", ""), "url": item["url"], "texts": []})
+                    saved["texts"] = list(dict.fromkeys([*saved["texts"], *texts]))
+                    evidence[item_id] = saved
+            await session.execute(update(sessions_table).where(sessions_table.c.id == self.session_id).values(
+                evidence=evidence))
+            await session.execute(update(tools).where(tools.c.id == call["id"]).values(
+                status="failed" if error_type else "success", result=result, reused=int(reused),
+                duration_ms=duration_ms, finished_at=now(), error_type=error_type,
+                attempt_id=attempt_id, execution_version=self.version))
+            await self.message(session, "tool", {"tool_call_id": str(call["id"]), "name": call["name"],
+                "arguments": call["arguments"],
+                "tool_version": row["tool_version"], "idempotency_key": row["idempotency_key"],
+                "result": result, "reused": reused}, call["turn_id"])
+            return True
+
+    async def complete_tool_turn(self, turn_id):
+        """按整轮的调用与结果识别连续重复；完成标记与计数原子保存，恢复不重复计数。"""
+        async with self.transaction() as session:
+            completed = (await session.execute(select(messages.c.content).where(
+                messages.c.session_id == self.session_id, messages.c.role == "event",
+                messages.c.content["type"].astext == "tool_turn_completed"
+            ).order_by(messages.c.sequence.desc()).limit(1))).scalar_one_or_none()
+            if completed and completed["turn_id"] == str(turn_id):
+                return
+            rows = (await session.execute(select(tools).where(tools.c.session_id == self.session_id,
+                tools.c.turn_id == turn_id).order_by(tools.c.position))).mappings().all()
+            if not rows or any(row["status"] not in ("success", "failed") for row in rows):
+                return
+            signature = key_for("tool_turn", [{"name": row["name"], "arguments_key": row["idempotency_key"],
+                "result": row["result"]} for row in rows])
+            state = await self.state(session)
+            repeated = state["no_progress"] + 1 if completed and completed["signature"] == signature else 0
+            await session.execute(update(sessions_table).where(sessions_table.c.id == self.session_id).values(
+                no_progress=repeated))
+            await self.message(session, "event", {"type": "tool_turn_completed", "turn_id": str(turn_id),
+                "signature": signature, "repeated_rounds": repeated}, turn_id)
+
+    async def finish(self, status, reason):
+        """核对执行权后，同步提交分析会话和任务的最终状态。"""
+        async with self.transaction() as session:
+            state = await self.state(session)
+            stamp = now()
+            await session.execute(update(sessions_table).where(sessions_table.c.id == self.session_id).values(
+                status=status, termination_reason=reason, finished_at=stamp))
+            await session.execute(update(processing_runs).where(processing_runs.c.id == self.run_id).values(
+                status=status, finished_at=stamp, collected_at=stamp if status in ("success", "partial") else None,
+                summary={"analysis_session_id": str(self.session_id), "turns": state["next_turn"],
+                         "termination_reason": reason, "usage": state["usage"],
+                         "sources": [{"news_item_id": key, "title": item["title"], "url": item["url"]}
+                                     for key, item in state["evidence"].items()]}))
+            await self.message(session, "event", {"type": "analysis_end", "status": status, "reason": reason})
+
+
+async def purge_expired_traces(sessions):
+    """Agent 启动时清理到期追踪数据，保留最终分析结果和累计用量。"""
+    expired = select(sessions_table.c.id).where(sessions_table.c.expires_at <= now())
+    async with sessions.begin() as session:
+        for table in (tools, models, messages):
+            await session.execute(delete(table).where(table.c.session_id.in_(expired)))
+        await session.execute(update(sessions_table).where(sessions_table.c.id.in_(expired)).values(
+            evidence={}, context_summary=""))

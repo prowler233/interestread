@@ -5,7 +5,6 @@ import calendar
 import json
 import logging
 from collections import Counter
-from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
@@ -13,7 +12,7 @@ from typing import Literal
 from urllib.parse import quote, urljoin
 
 import feedparser
-from pydantic import AwareDatetime, BaseModel, Field, HttpUrl, ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, HttpUrl, ValidationError
 
 from config.crawl_settings import NewsNowSource, PlatformSource, RAJSource, Source
 
@@ -26,15 +25,16 @@ logger = logging.getLogger(__name__)
 Channel = Literal["newsnow", "feed", "opencli"]
 
 
-@dataclass
-class ParseStats:
+class ParseStats(BaseModel):
     """原始条数包含超出采集上限的条目，跳过数只统计已检查的无效条目。"""
+
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
     raw_count: int | None = None
     examined_count: int = 0
-    issues: list[tuple[int, tuple[str, ...]]] = field(default_factory=list)
+    issues: list[tuple[int, tuple[str, ...]]] = Field(default_factory=list)
     skipped_count: int = 0
-    skip_reasons: Counter[str] = field(default_factory=Counter)
+    skip_reasons: Counter[str] = Field(default_factory=Counter)
 
     def reject(self, *reasons: str, position: int = 0) -> None:
         self.issues.append((position, reasons))
@@ -272,7 +272,7 @@ class NoValidItemsError(SourceError):
 
 
 def parse_source(source: Source, body: bytes, base_url: str | None, *, stats: ParseStats) -> list[NewsItem]:
-    """Parse the fetched data in the format selected by the source."""
+    """按照来源配置指定的数据格式，解析已获取的响应内容。"""
     if isinstance(source, NewsNowSource):
         items = parse_newsnow(source, json.loads(body), stats=stats)
     elif isinstance(source, RAJSource):

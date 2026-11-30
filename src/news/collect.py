@@ -4,15 +4,14 @@
 import asyncio
 import json
 import logging
-from dataclasses import dataclass
 from typing import Literal
 
 import httpx
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from config.crawl_settings import CrawlSettings, NewsNowSource, RAJSource
 from src.db.failures import ProcessingError
-from src.pipeline.parse import Channel, NewsItem, ParseStats, SourceError, parse_source
+from src.news.parse import Channel, NewsItem, ParseStats, SourceError, parse_source
 
 
 class FetchFailed(Exception):
@@ -75,14 +74,14 @@ async def _opencli(settings, source):
 
 
 async def fetch_source(client, settings, source, opencli_lock) -> tuple[bytes, str | None, int]:
-    """Return the source body, effective URL if available, and attempt count."""
+    """返回来源响应正文、可获取时的实际响应地址，以及请求尝试次数。"""
     if isinstance(source, NewsNowSource):
         return await _download(client, settings, str(settings.newsnow.api_url),
                                params={"id": source.id}, headers=settings.newsnow.headers)
     if isinstance(source, RAJSource):
         return await _download(client, settings, str(source.url))
 
-    # OpenCLI sources can share a browser session.
+    # 多个 OpenCLI 来源可能共用同一个浏览器会话。
     async with opencli_lock:
         for attempt in range(1, settings.retries + 2):
             try:
@@ -129,8 +128,9 @@ class CollectionResult(BaseModel):
     source_results: list[CollectionSourceResult] = Field(default_factory=list)
 
 
-@dataclass
-class _CollectedSource:
+class _CollectedSource(BaseModel):
+    model_config = ConfigDict(extra="forbid", validate_assignment=True)
+
     items: list[NewsItem]
     summary: CollectionSourceResult
     failure: CollectionFailure | None

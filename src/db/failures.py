@@ -10,7 +10,8 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert
 
-from src.db.database import ExecutionLost, fetch_page, guard, now, processing_errors
+from src.db.database import ExecutionLost, fetch_page, guard, now
+from src.db.tables import processing_errors
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +28,7 @@ class ProcessingError(BaseModel):
 
 
 async def insert_failure(session, run_id, error, *, occurred_at, error_id=None):
-    """Write a record using the caller's transaction and execution checks."""
+    """使用调用方的事务和执行权校验结果写入一条错误记录。"""
     payload = error.model_dump(mode="json")
     if error_id is None:
         key = json.dumps(payload, sort_keys=True, ensure_ascii=False)
@@ -80,7 +81,7 @@ class RunFailureRecorder:
                                      **error.model_dump(mode="json")}, ensure_ascii=False))
 
     async def summarize(self):
-        # Retry independent error writes before committing the business data.
+        # 提交业务数据前，再次尝试保存之前写入失败的独立错误记录。
         for error in list(self.pending):
             try:
                 await save_run_failure(self.sessions, self.run_id, self.version, error)

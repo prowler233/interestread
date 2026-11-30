@@ -1,81 +1,25 @@
-"""任务和资讯查询服务。负责登记、领取、查询、取消、恢复及任务投递记录。
-
-读取已保存的资讯、观察记录和运行结果。整轮资讯处理由 extraction_service 负责，
-最终入库由 db/save_run_results.py 负责。
-"""
+"""任务生命周期、执行权、结果查询及可靠投递记录；资讯查询由 news_service 提供。"""
+import asyncio
+from contextlib import asynccontextmanager, suppress
 from datetime import timedelta
-from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
+from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.db.database import (
-    collection_observations, fetch_page, guard, news_items, now, processing_errors, processing_runs, task_outbox,
+from src.db.database import fetch_page, guard, now
+from src.db.tables import (
+    analysis_model_calls, analysis_sessions, analysis_tool_calls,
+    processing_errors, processing_runs, task_outbox,
 )
 from src.db.failures import ProcessingError, errors_for, insert_failure, list_failures
-from src.pipeline.collect import CollectionFailure, CollectionResult, CollectionSourceResult
-from src.pipeline.filter import FilterOutcome
-from src.pipeline.parse import NewsItem
+from src.news.collect import CollectionFailure, CollectionResult, CollectionSourceResult
 from src.schemas import PipelineResult
+from src.service.news_service import load_filter_outcomes, load_kept_news
 
 
 class RunInProgress(RuntimeError):
     pass
-
-
-async def load_kept_news(session: AsyncSession, run_id: UUID) -> list[NewsItem]:
-    rows = (await session.execute(select(
-        collection_observations, news_items.c.title, news_items.c.url,
-        news_items.c.content, news_items.c.source_excerpt, news_items.c.author,
-        news_items.c.published_at, news_items.c.source_updated_at, news_items.c.version_summary,
-        collection_observations.c.source_id.label("source"),
-    ).join(news_items).where(
-        collection_observations.c.run_id == run_id,
-        collection_observations.c.filter_status == "kept",
-    ).order_by(collection_observations.c.position))).mappings()
-    return [NewsItem.model_validate(row) for row in rows]
-
-
-async def load_filter_outcomes(session: AsyncSession, run_id: UUID) -> list[FilterOutcome]:
-    query = select(collection_observations).where(collection_observations.c.run_id == run_id).order_by(
-        collection_observations.c.position,
-    )
-    rows = (await session.execute(query)).mappings()
-    return [FilterOutcome(index=row["position"] - 1, status=row["filter_status"],
-        reason=row["filter_reason"], tags=row["tags"], summary=row["ai_summary"],
-        identity=str(row["news_item_id"]) if row["filter_status"] == "kept" else None) for row in rows]
-
-
-async def load_news_item(session: AsyncSession, news_item_id: UUID) -> dict | None:
-    """查看及后续分析的完整资讯入口，不需要连接采集记录表。"""
-    row = (await session.execute(select(news_items).where(news_items.c.id == news_item_id))).mappings().one_or_none()
-    return dict(row) if row is not None else None
-
-
-async def list_news(sessions, *, status, source_id, q, limit, offset):
-    conditions = []
-    if status is not None:
-        conditions.append(news_items.c.filter_status == status)
-    if source_id is not None:
-        conditions.append(news_items.c.source_id == source_id)
-    if q is not None:
-        conditions.append(news_items.c.title.icontains(q, autoescape=True))
-    query = select(news_items).where(*conditions).order_by(news_items.c.last_seen_at.desc(), news_items.c.id)
-    count = select(func.count()).select_from(news_items).where(*conditions)
-    return await fetch_page(sessions, query, count, limit=limit, offset=offset)
-
-
-async def list_observations(sessions, news_item_id, *, source_id, limit, offset):
-    conditions = [collection_observations.c.news_item_id == news_item_id]
-    if source_id is not None:
-        conditions.append(collection_observations.c.source_id == source_id)
-    query = select(collection_observations).where(*conditions).order_by(
-        collection_observations.c.observed_at.desc().nulls_last(),
-        collection_observations.c.run_id, collection_observations.c.position,
-    )
-    count = select(func.count()).select_from(collection_observations).where(*conditions)
-    return await fetch_page(sessions, query, count, limit=limit, offset=offset)
 
 
 LEASE_SECONDS = 120
@@ -110,6 +54,32 @@ async def heartbeat(sessions, run_id, version):
             lease_expires_at=now() + timedelta(seconds=LEASE_SECONDS)))
 
 
+@asynccontextmanager
+async def maintain_run_lease(sessions, run_id, version):
+    owner = asyncio.current_task()
+
+    async def check_active():
+        await heartbeat(sessions, run_id, version)
+
+    async def pulse():
+        while True:
+            await asyncio.sleep(30)
+            try:
+                await check_active()
+            except Exception:
+                # 执行者失去租约后，先取消当前执行，防止继续处理任务。
+                owner.cancel()
+                return
+
+    task = asyncio.create_task(pulse())
+    try:
+        yield check_active
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
 async def mark_terminated(sessions, run_id, version, status):
     async with sessions.begin() as session:
         await guard(session, run_id, version)
@@ -128,6 +98,15 @@ async def cancel_run(sessions, run_id):
                              error_id=uuid5(NAMESPACE_URL, f"{run_id}:external_cancel"))
         await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
             status="cancelled", finished_at=now(), execution_version=row["execution_version"] + 1))
+        await session.execute(update(analysis_sessions).where(analysis_sessions.c.run_id == run_id).values(
+            status="cancelled", finished_at=now(), termination_reason="user_cancelled"))
+        analysis_ids = select(analysis_sessions.c.id).where(analysis_sessions.c.run_id == run_id)
+        await session.execute(update(analysis_model_calls).where(analysis_model_calls.c.session_id.in_(analysis_ids),
+            analysis_model_calls.c.status == "running").values(status="interrupted", finished_at=now(),
+                                                               error_type="UserCancelled"))
+        await session.execute(update(analysis_tool_calls).where(analysis_tool_calls.c.session_id.in_(analysis_ids),
+            analysis_tool_calls.c.status.in_(("pending", "running"))).values(status="failed", finished_at=now(),
+                                                                           error_type="UserCancelled"))
         return True
 
 
@@ -181,6 +160,12 @@ async def resume_run(sessions, run_id):
             return "active"
         if row["status"] not in ("failed", "running"):
             return "terminal"
+        if row["config_snapshot"].get("execution", {}).get("resolved_mode") == "agent":
+            state = (await session.execute(select(analysis_sessions).where(
+                analysis_sessions.c.run_id == run_id))).mappings().one_or_none()
+            limit = row["config_snapshot"]["analysis"]["limits"].get("max_resumes", 3)
+            if state and state["resume_count"] >= limit:
+                return "exhausted"
         await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
             status="queued", finished_at=None, lease_expires_at=timestamp,
             execution_version=row["execution_version"] + 1))
@@ -210,6 +195,10 @@ def _run_query():
         processing_errors.c.run_id == processing_runs.c.id).correlate(processing_runs).scalar_subquery()
     return select(
         processing_runs, count.label("error_count"),
+        func.coalesce(processing_runs.c.config_snapshot["execution"]["task_type"].astext,
+                      "workflow").label("task_type"),
+        func.coalesce(processing_runs.c.config_snapshot["execution"]["resolved_mode"].astext,
+                      "workflow").label("resolved_mode"),
         func.coalesce(task_outbox.c.dispatch_count, 0).label("dispatch_count"),
         task_outbox.c.last_error.label("dispatch_error")
     ).outerjoin(task_outbox)
@@ -244,7 +233,7 @@ async def list_run_records(sessions, *, status, limit, offset):
 
 
 async def next_dispatch(session, timestamp):
-    """Lock one pending outbox row for the duration of the dispatch attempt."""
+    """在本次投递尝试期间，锁住一条待处理的发件箱记录。"""
     query = select(task_outbox.c.run_id).join(processing_runs).where(
         task_outbox.c.available_at <= timestamp,
         or_(processing_runs.c.status == "queued",
@@ -264,19 +253,15 @@ async def record_dispatch(session, run_id, *, timestamp, redispatch_seconds, fai
 
 
 class RunNotFound(LookupError):
-    """The requested run does not exist."""
-
-
-class NewsNotFound(LookupError):
-    """The requested news item does not exist."""
+    """请求的任务不存在。"""
 
 
 class RunResultUnavailable(RuntimeError):
-    """The run has not finished or has resumed."""
+    """任务尚未结束，或已经恢复执行。"""
 
 
 class RunCannotCancel(RuntimeError):
-    """The run has already finished."""
+    """任务已经结束。"""
 
 
 async def require_run(sessions, run_id):
@@ -290,6 +275,9 @@ async def get_completed_result(sessions, run_id):
     row = await require_run(sessions, run_id)
     if row["status"] in ("queued", "running"):
         raise RunResultUnavailable("任务尚未结束，请继续查询状态")
+    if row["resolved_mode"] == "agent":
+        from src.service.analysis_service import analysis_result
+        return await analysis_result(sessions, run_id, run=row)
     result = await load_run(sessions, run_id)
     if result is None:
         raise RunResultUnavailable("任务已恢复执行，请继续查询状态")
@@ -306,17 +294,3 @@ async def request_cancellation(sessions, run_id):
     if row["status"] != "cancelled" and not await cancel_run(sessions, run_id):
         raise RunCannotCancel(run_id)
     return await require_run(sessions, run_id)
-
-
-async def require_news_item(sessions, news_item_id):
-    async with sessions() as session:
-        row = await load_news_item(session, news_item_id)
-    if row is None:
-        raise NewsNotFound(news_item_id)
-    return row
-
-
-async def get_news_history(sessions, news_item_id, *, source_id, limit, offset):
-    await require_news_item(sessions, news_item_id)
-    return await list_observations(sessions, news_item_id, source_id=source_id,
-                                   limit=limit, offset=offset)
