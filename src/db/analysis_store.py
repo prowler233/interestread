@@ -204,14 +204,25 @@ class AnalysisStore:
             await session.execute(update(sessions_table).where(sessions_table.c.id == self.session_id).values(
                 context_summary=summary))
 
-    async def start_tool(self, call, canonical, *, previous_attempt_id=None):
+    async def collection_revision(self):
+        """补采提交后改变查询缓存范围；旧结果保留在审计记录中。"""
+        if self.snapshot.get("collection") is not None:
+            from src.db.candidate_cache import CandidateCache
+            return str(len(await CandidateCache(self.session_id).batches()))
+        async with self.sessions() as session:
+            return str((await session.execute(select(func.count()).select_from(processing_runs).where(
+                processing_runs.c.config_snapshot["kind"].astext == "agent_collection",
+                processing_runs.c.config_snapshot["parent_run_id"].astext == str(self.run_id)))).scalar_one())
+
+    async def start_tool(self, call, canonical, *, previous_attempt_id=None, cache_scope=None):
         """按幂等键原子领取；并发调用等待结果，重试及恢复使用新令牌隔离旧提交。"""
         async with self.transaction() as session:
             row = (await session.execute(select(tools).where(tools.c.id == call["id"],
                 tools.c.session_id == self.session_id))).mappings().one()
             if row["name"] != call["name"] or row["arguments"] != call["arguments"]:
                 raise ToolCallConflict("同一工具调用 ID 不能更换工具或参数")
-            key = key_for(row["name"], canonical, row["tool_version"])
+            key = key_for(row["name"], canonical, row["tool_version"] if cache_scope is None
+                          else row["tool_version"] + ":data:" + cache_scope)
             if row["status"] in ("success", "failed"):
                 return ToolClaim(state="completed", idempotency_key=row["idempotency_key"],
                                  attempts=row["attempts"], result=row["result"])
@@ -309,6 +320,17 @@ class AnalysisStore:
         """核对执行权后，同步提交分析会话和任务的最终状态。"""
         async with self.transaction() as session:
             state = await self.state(session)
+            if status in ("success", "partial") and state["final_result"]:
+                # 最终分析与其引用的新资讯在同一事务提交，缓存丢失时复用已使用证据的快照。
+                from src.news.parse import NewsItem
+                from src.news.filter import FilterOutcome
+                from src.db.save_run_results import save_collected_news
+                ids = {str(c["news_item_id"]) for finding in state["final_result"]["findings"] for c in finding["citations"]}
+                snapshots = [NewsItem.model_validate(item["snapshot"]) for key, item in state["evidence"].items()
+                             if key in ids and item.get("snapshot")]
+                if snapshots:
+                    await save_collected_news(session, self.run_id, now(), snapshots, snapshots,
+                        [FilterOutcome(index=i, status="kept", reason="最终分析引用保留") for i in range(len(snapshots))])
             stamp = now()
             await session.execute(update(sessions_table).where(sessions_table.c.id == self.session_id).values(
                 status=status, termination_reason=reason, finished_at=stamp))
@@ -317,8 +339,24 @@ class AnalysisStore:
                 summary={"analysis_session_id": str(self.session_id), "turns": state["next_turn"],
                          "termination_reason": reason, "usage": state["usage"],
                          "sources": [{"news_item_id": key, "title": item["title"], "url": item["url"]}
-                                     for key, item in state["evidence"].items()]}))
+                                     for key, item in state["evidence"].items()
+                                     if not state["final_result"] or key in {
+                                         str(c["news_item_id"]) for finding in state["final_result"]["findings"]
+                                         for c in finding["citations"]}]}))
             await self.message(session, "event", {"type": "analysis_end", "status": status, "reason": reason})
+
+    async def retain_candidate_evidence(self, items):
+        """持久化实际交付工具的来源快照，不写入正式资讯表。"""
+        from src.news.enrich import item_identity
+        async with self.transaction() as session:
+            state = await self.state(session)
+            evidence = dict(state["evidence"])
+            for item in items:
+                key = str(item_identity(item))
+                saved = dict(evidence.get(key, {"title": item.title, "url": str(item.url), "texts": []}))
+                saved["snapshot"] = item.model_dump(mode="json")
+                evidence[key] = saved
+            await session.execute(update(sessions_table).where(sessions_table.c.id == self.session_id).values(evidence=evidence))
 
 
 async def purge_expired_traces(sessions):

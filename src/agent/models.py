@@ -80,6 +80,11 @@ class ToolClaim(StrictModel):
     result: dict[str, Any] | None = None
 
 
+class ToolExecutionContext(StrictModel):
+    idempotency_key: str
+    tool_call_id: UUID
+
+
 class ToolCallBusy(RuntimeError):
     """同一逻辑工具操作正在执行，等待其提交后再读取结果。"""
 

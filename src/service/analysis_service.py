@@ -44,9 +44,15 @@ def build_analysis_hooks(limits):
     return hooks
 
 
-def build_analysis_tools(sessions):
+def build_analysis_tools(sessions, store=None):
     """在业务服务组装首批工具，循环本身不依赖资讯或事件业务。"""
-    registries = (NewsTools(sessions), EventTools(sessions))
+    registries = (NewsTools(sessions, store if store and store.snapshot.get("collection") is not None else None), EventTools(sessions))
+    if store is not None and store.snapshot.get("collection") is not None:
+        for registry in registries:
+            for tool in registry.tools.values():
+                tool.cache_scope = store.collection_revision
+        from src.tools.collection_tools import CollectionTools
+        registries = (*registries, CollectionTools(store))
     return ToolRegistry(tool for registry in registries for tool in registry.tools.values())
 
 
@@ -79,7 +85,7 @@ async def execute_analysis(sessions, run_id, snapshot, *, client=None, tools=Non
         # 所有执行路径统一使用任务服务提供的租约续期机制。
         async with maintain_run_lease(sessions, run_id, version) as check:
             registry = hooks if hooks is not None else build_analysis_hooks(store.limits)
-            loop = AgentLoop(store, client, tools if tools is not None else build_analysis_tools(sessions),
+            loop = AgentLoop(store, client, tools if tools is not None else build_analysis_tools(sessions, store),
                              check, secrets=secrets, hooks=registry)
             state = await store.state()
             remaining = max(0, (state["deadline_at"] - now()).total_seconds())

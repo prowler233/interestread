@@ -11,7 +11,7 @@ from src.ai_client import ModelReply, strict_schema
 from src.agent.retry import classify_error, retry_delay
 from src.agent.context import compact_context
 from src.agent.hooks import HookBlocked, HookContext, HookError, HookEvent, HookRegistry
-from src.agent.models import (AgentAction, AgentLimit, CompletionIssue, ModelAttemptsExhausted, ToolCallBusy, ToolCallConflict,
+from src.agent.models import (AgentAction, AgentLimit, CompletionIssue, ModelAttemptsExhausted, ToolExecutionContext, ToolCallBusy, ToolCallConflict,
                               ToolVersionMismatch)
 from src.db.database import ExecutionLost, now
 
@@ -109,6 +109,12 @@ class AgentLoop:
 
     async def finish(self, status, reason):
         await self.store.finish(status, reason)
+        if status in ("success", "partial") and self.store.snapshot.get("collection") is not None:
+            from src.db.candidate_cache import CandidateCache
+            try:
+                await CandidateCache(self.store.session_id).clear()
+            except Exception:
+                logger.warning("候选缓存清理失败，将由 TTL 清理；已提交的结果不受影响")
         # 观察钩子在终态事务提交后执行，其异常不能改写已提交的业务结果。
         await self.emit("agent_end", {"status": status, "reason": reason}, active=False)
 
@@ -339,10 +345,13 @@ class AgentLoop:
 
     async def claim_tool(self, call, canonical, *, previous_attempt_id=None):
         """并发重复调用等待已有执行者；取消、失权及整体时限仍能中止等待。"""
+        scope_provider = self.tools.tools[call["name"]].cache_scope
+        scope = await scope_provider() if scope_provider else None
         while True:
             await self.check()
             try:
-                return await self.store.start_tool(call, canonical, previous_attempt_id=previous_attempt_id)
+                return await self.store.start_tool(call, canonical, previous_attempt_id=previous_attempt_id,
+                                                   cache_scope=scope)
             except ToolCallBusy:
                 await asyncio.sleep(0.05)
 
@@ -371,8 +380,9 @@ class AgentLoop:
                 while True:
                     await self.check()
                     try:
-                        async with asyncio.timeout(self.settings["tool_timeout"]):
-                            result = await self.tools.execute(call["name"], args)
+                        async with asyncio.timeout(self.tools.tools[call["name"]].timeout_seconds or self.settings["tool_timeout"]):
+                            result = await self.tools.execute(call["name"], args,
+                                context=ToolExecutionContext(idempotency_key=claim.idempotency_key, tool_call_id=call["id"]))
                         break
                     except Exception as exc:
                         policy = classify_error(exc)

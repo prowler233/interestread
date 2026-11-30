@@ -14,6 +14,9 @@ class Tool(BaseModel):
     description: str
     arguments: type[BaseModel]
     execute: Callable[[BaseModel], Awaitable[dict]]
+    execute_with_context: Callable | None = None
+    timeout_seconds: float | None = Field(default=None, gt=0, le=600)
+    cache_scope: Callable | None = None
 
 
 class ToolRegistry:
@@ -45,7 +48,9 @@ class ToolRegistry:
             raise ValueError("工具不在允许列表中")
         return self.tools[name].arguments.model_validate(arguments)
 
-    async def execute(self, name, arguments):
-        result = await self.tools[name].execute(arguments)
+    async def execute(self, name, arguments, *, context=None):
+        tool = self.tools[name]
+        result = (await tool.execute_with_context(arguments, context) if tool.execute_with_context
+                  else await tool.execute(arguments))
         adapter = TypeAdapter(dict[str, Any])
         return adapter.dump_python(adapter.validate_python(result), mode="json")

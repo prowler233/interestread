@@ -44,8 +44,10 @@ async def load_news_item(session: AsyncSession, news_item_id: UUID) -> dict | No
 
 
 async def list_news(sessions, *, status, source_id, q, limit, offset, search_field="title",
-                    published_after=None, published_before=None):
+                    published_after=None, published_before=None, exclude_ids=None):
     conditions = []
+    if exclude_ids:
+        conditions.append(news_items.c.id.not_in([UUID(str(value)) for value in exclude_ids]))
     if status is not None:
         conditions.append(news_items.c.filter_status == status)
     if source_id is not None:

@@ -47,8 +47,9 @@ class HistoryArgs(NewsArgs):
 
 
 class NewsTools(ToolRegistry):
-    def __init__(self, sessions):
+    def __init__(self, sessions, store=None):
         self.sessions = sessions
+        self.store = store
         super().__init__((
             Tool(name="search_news", description="按关键词检索已入库资讯的标题、摘要和正文；可限定来源和发布时间，支持分页。发布时间未知的资讯不会命中时间条件。",
                  arguments=SearchArgs, execute=self.search),
@@ -63,6 +64,8 @@ class NewsTools(ToolRegistry):
         ))
 
     async def search(self, args):
+        if self.store is not None:
+            return await self.search_candidates(args)
         page = await list_news(self.sessions, status=None, source_id=args.source_id, q=args.query,
             limit=args.limit, offset=args.offset, search_field=args.search_field,
             published_after=args.published_after, published_before=args.published_before)
@@ -77,7 +80,7 @@ class NewsTools(ToolRegistry):
         return {**page, "scope": "实际采集记录；不代表来源当前可用，观察时间不等于发布时间"}
 
     async def read(self, args):
-        row = await require_news_item(self.sessions, args.news_item_id)
+        row = await self.news_row(args.news_item_id)
         content = row["content"][args.offset:args.offset + args.length]
         return {"news_item_id": row["id"], "url": row["url"], "title": row["title"][:1000],
                 "source_excerpt": row["source_excerpt"][:500], "content": content,
@@ -93,7 +96,7 @@ class NewsTools(ToolRegistry):
                 "scope": "采集观察时间不等于发布时间；正文指纹不能还原历史正文"}
 
     async def paper(self, args):
-        row = await require_news_item(self.sessions, args.news_item_id)
+        row = await self.news_row(args.news_item_id)
         hostname = (urlsplit(row["url"]).hostname or "").lower()
         if hostname not in ("arxiv.org", "www.arxiv.org", "doi.org", "dx.doi.org", "export.arxiv.org"):
             raise ValueError("该资讯没有可识别的 arXiv 或 DOI 论文链接")
@@ -101,3 +104,52 @@ class NewsTools(ToolRegistry):
                 "author": row["author"], "published_at": row["published_at"],
                 "source_excerpt": row["source_excerpt"][:1000], "version_summary": row["version_summary"][:1000],
                 "scope": "仅本站已采集元数据；不保证全文完整或已经同行评审"}
+
+    async def candidate_items(self):
+        from src.db.candidate_cache import CandidateCache
+        from src.news.parse import NewsItem
+        if self.store is None:
+            return {}
+        items = await CandidateCache(self.store.session_id).items()
+        state = await self.store.state()
+        for key, value in state["evidence"].items():
+            if key not in items and value.get("snapshot"):
+                items[key] = NewsItem.model_validate(value["snapshot"])
+        return items
+
+    async def news_row(self, news_item_id):
+        item = (await self.candidate_items()).get(str(news_item_id))
+        if item is None:
+            return await require_news_item(self.sessions, news_item_id)
+        await self.store.retain_candidate_evidence([item])
+        return {**item.model_dump(), "id": news_item_id, "url": str(item.url),
+            "content_length": len(item.content), "first_seen_at": item.observed_at}
+
+    async def search_candidates(self, args):
+        from src.service.news_service import list_news
+        items = await self.candidate_items()
+        matching = []
+        for key, item in items.items():
+            text = item.title if args.search_field == "title" else item.content if args.search_field == "content" else "\n".join((item.title, item.source_excerpt, item.content))
+            if args.query.casefold() not in text.casefold() or (args.source_id and args.source_id != item.source):
+                continue
+            if args.published_after and (not item.published_at or item.published_at < args.published_after):
+                continue
+            if args.published_before and (not item.published_at or item.published_at > args.published_before):
+                continue
+            matching.append((key, item))
+        # 暂存候选优先，数据库分页保持稳定；按身份去重，最终总数排除重复身份。
+        page = await list_news(self.sessions, status=None, source_id=args.source_id, q=args.query,
+            limit=args.limit, offset=max(0, args.offset-len(matching)), search_field=args.search_field,
+            published_after=args.published_after, published_before=args.published_before, exclude_ids=items.keys())
+        staged = [{"news_item_id": key, "url": str(item.url), "title": item.title[:1000],
+            "source_excerpt": item.source_excerpt[:500], "published_at": item.published_at,
+            "filter_status": "candidate", "source_id": item.source} for key, item in matching]
+        saved = [{"news_item_id": str(row["id"]), "url": row["url"], "title": row["title"][:1000],
+            "source_excerpt": row["source_excerpt"][:500], "published_at": row["published_at"],
+            "filter_status": row["filter_status"], "source_id": row["source_id"]}
+            for row in page["items"] if str(row["id"]) not in items]
+        selected = (staged[args.offset:] + saved)[:args.limit]
+        await self.store.retain_candidate_evidence([items[row["news_item_id"]] for row in selected if row["news_item_id"] in items])
+        return {"items": selected, "total": len(matching) + page["total"],
+            "limit": args.limit, "offset": args.offset, "scope": "当前任务暂存候选与已入库资讯"}

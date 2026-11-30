@@ -28,6 +28,8 @@ class RuntimeSettings(BaseModel):
     max_resumes: int = Field(default=3, ge=0, le=20)
     no_progress_limit: int = Field(default=3, ge=1, le=20)
     completion_retries: int = Field(default=2, ge=0, le=5)
+    max_collection_calls: int = Field(default=3, ge=0, le=20)
+    collection_timeout: float = Field(default=120, gt=0, le=600)
 
     @model_validator(mode="after")
     def require_prices_for_cost_limit(self):
@@ -78,6 +80,9 @@ def load_agent_snapshot(question):
     prompt = prompt_path.read_text(encoding="utf-8").strip()
     if not prompt:
         raise ValueError("Agent 提示词不能为空")
-    return {"question": question, "limits": settings.effective_limits(),
+    from config.crawl_settings import CrawlSettings
+    crawl = CrawlSettings.load()
+    collection = crawl.model_dump(mode="json", exclude={"newsnow": {"headers"}})
+    return {"question": question, "limits": settings.effective_limits(), "collection": collection,
             "settings": settings.model_dump(mode="json", exclude={"prompt_file"}),
             "ai": ai.model_dump(mode="json", exclude={"url", "api_key"}), "prompt": prompt}

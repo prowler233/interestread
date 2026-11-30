@@ -1,6 +1,8 @@
 # 可复制为 agent.yaml；AGENT_RUNTIME__* / AGENT_CONTEXT__* 优先于文件。
 # 模型、连接和凭据复用 filter.yaml 的 ai 段及 FILTER_AI__*。
 runtime:
+  max_collection_calls: 3      # 每次分析最多发起的不同补采操作数，0 表示禁用。
+  collection_timeout: 120     # 补采工具独立超时，整体任务时限仍生效。
   max_turns: 12
   token_budget: 64000
   deadline_seconds: 900

@@ -979,6 +979,88 @@ class AgentPostgresTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(model.calls), 1)
         self.assertEqual((await require_run(self.sessions, run_id))["status"], "cancelled")
 
+    async def test_react_supplementary_collection_and_recovery_reuse_ingestion(self):
+        from config.crawl_settings import CrawlSettings, RAJSettings, RAJSource, NewsNowSettings, PlatformSettings
+        from src.news.collect import collect_result
+        from src.db.tables import collection_observations
+        crawl = CrawlSettings(newsnow=NewsNowSettings(enabled=False), platforms=PlatformSettings(enabled=False),
+            RAJ=RAJSettings(feeds=[RAJSource(id="wire", name="Wire", url="https://wire.example/feed")]), interval=0)
+        item = NewsItem(channel="feed", source="wire", title="Nova new evidence", url="https://wire.example/new",
+                        content="Nova issued an official recall notice.")
+        news_id = item_identity(item)
+        final = AgentAction(final={"summary": "发现新公告", "findings": [{"text": "来源给出召回公告",
+            "citations": [{"news_item_id": str(news_id), "quote": item.content}]}]})
+        for interrupt in (False, True):
+            with self.subTest(interrupt=interrupt):
+                requests = []
+                def respond(request):
+                    requests.append(str(request.url))
+                    return httpx.Response(200, json={"version": "https://jsonfeed.org/version/1", "items": [
+                        {"id": "new", "title": item.title, "url": str(item.url), "content_text": item.content}]})
+                transport = httpx.MockTransport(respond)
+                async def collected(settings, **kwargs):
+                    kwargs.pop("transport", None)
+                    return await collect_result(settings, transport=transport, **kwargs)
+                snapshot = self.snapshot()
+                snapshot["analysis"]["collection"] = crawl.model_dump(mode="json", exclude={"newsnow": {"headers"}})
+                run_id = await submit_run(self.sessions, snapshot)
+                model = ScriptedModel(action(("search_news", {"query": "Nova new evidence"})),
+                    action(("list_collection_sources", {})),
+                    action(("collect_news", {"source_ids": ["wire"], "query": "Nova"})),
+                    action(("search_news", {"query": "Nova new evidence"})),
+                    action(("read_news", {"news_item_id": str(news_id)})), final)
+                original = AnalysisStore.tool_result
+                async def interrupted(store, call, result, **kwargs):
+                    if call["name"] == "collect_news":
+                        raise asyncio.CancelledError()
+                    return await original(store, call, result, **kwargs)
+                hooks = HookRegistry()
+                @hooks.on("before_finish")
+                async def verify_deferred_commit(event):
+                    from src.db.candidate_cache import CandidateCache
+                    async with self.sessions() as session:
+                        total = (await session.execute(select(func.count()).select_from(collection_observations).where(
+                            collection_observations.c.run_id == run_id))).scalar_one()
+                    self.assertEqual(total, 0)
+                    # 模拟最后提交前 Redis 丢失，已使用证据快照仍可完成正式入库。
+                    await CandidateCache(event.context.analysis_session_id).clear()
+                with patch("src.service.collection_service.CrawlSettings.load", return_value=crawl), \
+                     patch("src.service.collection_service.collect_result", collected):
+                    if interrupt:
+                        with patch.object(AnalysisStore, "tool_result", interrupted):
+                            with self.assertRaises(asyncio.CancelledError):
+                                await execute_run(run_id, session_factory=self.sessions, ai_client=model)
+                        self.assertEqual(await resume_run(self.sessions, run_id), "queued")
+                    await execute_run(run_id, session_factory=self.sessions, ai_client=model, hooks=hooks)
+                self.assertEqual((await require_run(self.sessions, run_id))["status"], "success")
+                self.assertEqual(len(requests), 1)
+                searches = [row for row in await self.rows(analysis_tool_calls, run_id) if row["name"] == "search_news"]
+                self.assertTrue(all(row["reused"] == 0 for row in searches))
+                self.assertTrue(all(row["result"]["total"] == 1 for row in searches if row["result"]["total"]))
+                call = next(row for row in await self.rows(analysis_tool_calls, run_id) if row["name"] == "collect_news")
+                self.assertEqual(call["result"]["items"][0]["news_item_id"], str(news_id))
+                async with self.sessions() as session:
+                    total = (await session.execute(select(func.count()).select_from(collection_observations).where(
+                        collection_observations.c.run_id == run_id))).scalar_one()
+                self.assertEqual(total, 1)
+
+    async def test_supplementary_collection_rejects_unknown_source_and_zero_budget(self):
+        from config.crawl_settings import CrawlSettings
+        from src.service.collection_service import SupplementaryCollection
+        from src.tools.collection_tools import CollectArgs
+        from src.agent.models import ToolExecutionContext
+        for budget in (0, 1):
+            store, _, calls = await self.prepare_tool_turn(action(("collect_news", {
+                "source_ids": ["unknown"], "query": "Nova"})), max_collection_calls=budget)
+            crawl = CrawlSettings()
+            store.snapshot["collection"] = crawl.model_dump(mode="json", exclude={"newsnow": {"headers"}})
+            with patch("src.service.collection_service.CrawlSettings.load", return_value=crawl), \
+                 patch("src.service.collection_service.collect_result") as network:
+                with self.assertRaises(ValueError):
+                    await SupplementaryCollection(store).collect(CollectArgs(source_ids=["unknown"], query="Nova"),
+                        ToolExecutionContext(idempotency_key="test", tool_call_id=calls[0]["id"]))
+                network.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
