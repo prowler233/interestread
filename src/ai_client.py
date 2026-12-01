@@ -1,4 +1,4 @@
-"""AI 调用入口。读取模型和连接配置，发起请求，控制并发与重试，校验结构化响应。"""
+"""AI 调用入口。读取模型和连接配置，发起请求，处理超时与重试，校验结构化响应。"""
 import asyncio
 import contextlib
 import copy
@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Literal, Protocol
 from urllib.parse import urlsplit
 import httpx
-import yaml
 from pydantic import BaseModel, ConfigDict, Field, HttpUrl, SecretStr, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -21,21 +20,10 @@ class AISettings(BaseModel):
     models: list[str] = Field(default_factory=list)
     url: HttpUrl | None = None
     api_key: SecretStr = SecretStr("")
-    interests_file: Path = CONFIG_DIR / "ai_interests.txt"
-    prompt_file: Path = CONFIG_DIR / "ai_processing_prompt.txt"
-    concurrency: int = Field(default=2, ge=1, le=8)
-    batch_size: int = Field(default=12, ge=1, le=200)
     timeout: float = Field(default=120, gt=0, le=600)
     max_tokens: int = Field(default=4096, ge=256, le=16384)
     format_retries: int = Field(default=1, ge=0, le=3)
     codex_command: str = "codex"
-
-    def read_interests(self):
-        path = self.interests_file if self.interests_file.is_absolute() else CONFIG_DIR / self.interests_file
-        interests = path.read_text(encoding="utf-8").strip()
-        if not interests:
-            raise ValueError("AI 兴趣文件不能为空，请填写 interests_file")
-        return interests
 
     @field_validator("models")
     @classmethod
@@ -45,22 +33,15 @@ class AISettings(BaseModel):
             raise ValueError("模型名称不能为空")
         return list(dict.fromkeys(models))
 
-    def read_prompt(self):
-        path = self.prompt_file if self.prompt_file.is_absolute() else CONFIG_DIR / self.prompt_file
-        prompt = path.read_text(encoding="utf-8").strip()
-        if not prompt:
-            raise ValueError("AI 筛选提示词文件不能为空")
-        return prompt
-
     @field_validator("url", mode="before")
     @classmethod
     def empty_url(cls, value):
-        # YAML 中的环境变量名称只是占位符；未选 AI 模式时不要求凭据。
+        # 未发起模型调用时允许连接地址留空，调用前由业务服务核对配置。
         return None if value == "" else value
 
 
 class AIConnectionSettings(BaseSettings):
-    """恢复时只重新读取连接地址与凭据，不重新读取兴趣及提示词内容。"""
+    """恢复时只重新读取连接地址与凭据，不改动模型业务参数和提示词快照。"""
     model_config = SettingsConfigDict(
         env_file=CONFIG_DIR.parent / ".env", env_prefix="FILTER_AI__", extra="ignore", hide_input_in_errors=True)
     url: HttpUrl | None = None
@@ -116,10 +97,10 @@ class ModelReply(BaseModel):
 
 
 class AIClient:
-    def __init__(self, settings: AISettings, *, transport=None, prompt=None):
+    def __init__(self, settings: AISettings, *, prompt, transport=None):
         self.settings = settings
         self.transport = transport
-        self.prompt = prompt if prompt is not None else settings.read_prompt()
+        self.prompt = prompt
 
     async def complete(self, payload, output, *, check=None):
         attempts = 0
@@ -167,10 +148,10 @@ class AIClient:
     async def _call(self, payload, output, model):
         return (await self.call_once(payload, output, model)).content
 
-    async def call_once(self, payload, output, model=None):
+    async def call_once(self, payload, output, model=None, *, system_prompt=None):
         """只向模型服务发起一次请求；重试、执行记录和预算由 Agent 循环管理。"""
         if self.settings.provider == "codex":
-            return ModelReply(content=await self._codex(payload, output, model), model=model)
+            return ModelReply(content=await self._codex(payload, output, model, system_prompt=system_prompt), model=model)
         if self.settings.url is None:
             raise AIError("未配置模型请求地址")
         deepseek = self.settings.provider == "deepseek"
@@ -179,7 +160,7 @@ class AIClient:
         body = {
             "model": model,
             "messages": [
-                {"role": "system", "content": self.prompt},
+                {"role": "system", "content": self.prompt if system_prompt is None else system_prompt},
                 {"role": "user", "content": json.dumps(payload, ensure_ascii=False)},
             ],
             "max_tokens": self.settings.max_tokens,
@@ -220,7 +201,7 @@ class AIClient:
                 raise ValueError("模型拒绝处理")
             return ModelReply(content=message["content"], usage=data.get("usage") or {}, model=data.get("model", model))
 
-    async def _codex(self, payload, output, model):
+    async def _codex(self, payload, output, model, *, system_prompt=None):
         with tempfile.TemporaryDirectory(prefix="interetread-ai-") as directory:
             schema_path = Path(directory) / "schema.json"
             output_path = Path(directory) / "result.json"
@@ -236,9 +217,10 @@ class AIClient:
                 stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
             try:
                 async with asyncio.timeout(self.settings.timeout):
-                    await process.communicate((self.prompt + "\n" + json.dumps(payload, ensure_ascii=False)).encode())
+                    prompt = self.prompt if system_prompt is None else system_prompt
+                    await process.communicate((prompt + "\n" + json.dumps(payload, ensure_ascii=False)).encode())
                     if process.returncode != 0 or not output_path.is_file():
-                        raise AIError("Codex 结构化筛选执行失败")
+                        raise AIError("Codex 结构化模型调用失败")
                     if output_path.stat().st_size > 1_000_000:
                         raise AIError("Codex 结果超过大小限制")
                     return output_path.read_text(encoding="utf-8")
@@ -249,35 +231,8 @@ class AIClient:
                     await process.communicate()
 
 
-class LimitedAIClient:
-    """搜索规划和筛选共用模型请求额度，避免并发规划后超出配置上限。"""
-    def __init__(self, client, concurrency):
-        self.client = client
-        self.slots = asyncio.Semaphore(concurrency)
-
-    async def complete(self, payload, output, *, check=None):
-        async with self.slots:
-            return await self.client.complete(payload, output, check=check)
-
-
-
-def ai_config_values(values):
-    """先解析 YAML 中已有的环境变量占位符，再应用环境变量覆盖。"""
-    ai = dict(values)
-    if ai.get("url") == "FILTER_AI__URL":
-        ai["url"] = None
-    if ai.get("api_key") == "FILTER_AI__API_KEY":
-        ai["api_key"] = ""
-    return ai
-
-
 def load_ai_connection():
-    data = yaml.safe_load((CONFIG_DIR / "filter.yaml").read_text(encoding="utf-8"))
-    ai = ai_config_values(data.get("ai", {}))
-    return AIConnectionSettings(url=ai.get("url"), api_key=ai.get("api_key", ""))
-
-
-def create_ai_client(settings, *, client=None, transport=None, prompt=None, concurrency=None):
-    if client is None:
-        client = AIClient(settings, transport=transport, prompt=prompt)
-    return LimitedAIClient(client, concurrency) if concurrency is not None else client
+    """模型连接统一来自 Agent 配置，安全环境变量优先于文件。"""
+    from config.agent_settings import load_agent_settings
+    settings = load_agent_settings().ai
+    return AIConnectionSettings(url=settings.url, api_key=settings.api_key)

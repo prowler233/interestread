@@ -1,0 +1,4 @@
+# 复制为 task.yaml；TASK_DEFAULT_TASK_TYPE 环境变量优先于文件。
+# POST /api/runs 未传 task_type 时使用此值；传入时仅覆盖本次任务。
+# agent 需要 question；workflow 使用 crawl.yaml 和 filter.yaml，不调用 AI。
+default_task_type: agent

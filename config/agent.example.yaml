@@ -1,9 +1,19 @@
 # 可复制为 agent.yaml；AGENT_RUNTIME__* / AGENT_CONTEXT__* 优先于文件。
-# 模型、连接和凭据复用 filter.yaml 的 ai 段及 FILTER_AI__*。
+# AI 调查使用以下统一模型设置；连接和凭据由 FILTER_AI__URL / FILTER_AI__API_KEY 覆盖。
+ai:
+  provider: deepseek
+  models: [deepseek-flash]
+  url: null
+  api_key: ""                 # 凭据填写在 .env，不要提交到 YAML。
+  timeout: 120
+  max_tokens: 4096
+  format_retries: 1           # 事件信息提取等结构化调用的格式修正上限。Agent 使用 runtime.format_retries。
 runtime:
   max_collection_calls: 3      # 每次分析最多发起的不同补采操作数，0 表示禁用。
   collection_timeout: 120     # 补采工具独立超时，整体任务时限仍生效。
-  max_turns: 12
+  max_turns: 24               # 规划、ReAct、独立复核与最终综合均计入轮数。
+  max_replans: 3             # 单会话重规划上限，恢复不重置。
+  max_reflections: 2         # 同一任务复核失败后允许补证，达到上限触发重规划。
   token_budget: 64000
   deadline_seconds: 900
   model_timeout: 120
@@ -26,4 +36,12 @@ context:
   max_tool_chars: 10000
   context_window_tokens: null  # 按实际模型窗口填写；UTF-8 字节保守估算，非实际 Token 数。
   overflow_retries: 1          # 识别服务端上下文溢出后，压缩到更小输入并重试。
-prompt_file: agent_prompt.example.txt
+prompt_file: prompts/common.txt
+# 通用规则与当前阶段提示词组成 system 消息；相对路径以 config 为基准。
+# 支持 AGENT_PHASE_PROMPT_FILES__PLANNING 等环境变量覆盖。
+phase_prompt_files:
+  planning: prompts/planning.txt
+  executing: prompts/executing.txt
+  reflecting: prompts/reflecting.txt
+  replanning: prompts/replanning.txt
+  synthesis: prompts/synthesis.txt

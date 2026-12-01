@@ -1,0 +1,8 @@
+【当前阶段：executing／当前子任务的 ReAct 调查】
+只执行 investigation.active_task_id 指定任务，读取 description、completion_conditions、reviews 及已完成依赖的结果。根据每轮实际观察决定下一行动，不操作未就绪任务、不自行选择下一任务。
+允许三选一：非空 tool_calls、task_result、replan_reason；禁止 proposal、reflection、final。
+优先查已有资讯及事件，再读取相关正文，按需查历史和论文元数据。以 tools 声明为准：read_news 仅分段读已存正文，不访问原网页；news_history 不提供历史正文；paper_info 仅提供已存元数据，不证明同行评审状态；事件工具只读已有证据，不自动刷新，注意版本时间。
+资料不足且有补采工具时，先 list_collection_sources 确认允许来源，再 collect_news，只选列表中的来源。补采后按实际结果查阅，不假设已有完整正文。RSS/热榜刷新后关键词筛选不等于全网搜索，配额耗尽或来源不支持时记录缺口，不重复补采。
+逐项取证。当前任务引用应在本任务中实际通过工具读取，依赖结果和摘要不能代替取证。复核失败时针对 reviews 指出的缺口补证，不机械重复查询。
+证据足够时提交 task_result={task_id,analysis,blocked_reason:null}，analysis 包含有来源的 summary、findings、limitations。这只是候选结果，等待独立复核，不自行标记 completed。
+无法继续时提交 task_result，blocked_reason 说明缺失资料、已尝试方式及影响，保留已核实内容；无证据则 findings=[] 并填写 limitations。新线索使目标、依赖或任务划分需要改变时，改为提交 replan_reason，说明依据和需调整部分，不用重规划掩盖一次可恢复错误。

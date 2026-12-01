@@ -40,6 +40,36 @@ class CompletionIssue(ValueError):
     """最终分析尚未满足已声明的调查计划或限制说明。"""
 
 
+class TaskSpec(StrictModel):
+    id: str = Field(min_length=1, max_length=80)
+    description: str = Field(min_length=1, max_length=500)
+    depends_on: list[str] = Field(default_factory=list, max_length=20)
+    completion_conditions: list[Annotated[str, Field(min_length=1, max_length=500)]] = Field(min_length=1, max_length=10)
+
+
+class PlanProposal(StrictModel):
+    reason: str = Field(min_length=1, max_length=1000)
+    tasks: list[TaskSpec] = Field(min_length=1, max_length=20)
+
+
+class TaskResult(StrictModel):
+    task_id: str
+    analysis: Analysis
+    blocked_reason: str | None = Field(default=None, max_length=1000)
+
+
+class ConditionReview(StrictModel):
+    condition_index: int = Field(ge=0)
+    satisfied: bool
+    explanation: str = Field(min_length=1, max_length=1000)
+    citations: list[Citation] = Field(default_factory=list, max_length=10)
+
+
+class Reflection(StrictModel):
+    task_id: str
+    checks: list[ConditionReview] = Field(min_length=1, max_length=10)
+
+
 class AgentAction(StrictModel):
     message: str = Field(default="", max_length=1000, description="简短行动说明，不要求输出内部思维过程")
     open_questions: list[Annotated[str, Field(min_length=1, max_length=300)]] = Field(default_factory=list, max_length=10,
@@ -48,11 +78,16 @@ class AgentAction(StrictModel):
         description="调查步骤的完整当前状态；null 表示保留上轮计划")
     tool_calls: list[ToolCall] = Field(default_factory=list, max_length=4)
     final: Analysis | None = None
+    proposal: PlanProposal | None = None
+    task_result: TaskResult | None = None
+    reflection: Reflection | None = None
+    replan_reason: str | None = Field(default=None, min_length=1, max_length=1000)
 
     @model_validator(mode="after")
     def one_action(self):
-        if bool(self.tool_calls) == (self.final is not None):
-            raise ValueError("每轮须选择工具调用或最终分析，不能同时选择或同时为空")
+        if sum((bool(self.tool_calls), self.final is not None, self.proposal is not None,
+                self.task_result is not None, self.reflection is not None, self.replan_reason is not None)) != 1:
+            raise ValueError("每轮必须且只能选择一种行动")
         if self.final and not self.final.findings and not self.final.limitations:
             raise ValueError("没有结论证据时必须说明限制")
         if self.plan is not None and (len({item.id for item in self.plan}) != len(self.plan)

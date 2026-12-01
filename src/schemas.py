@@ -6,28 +6,25 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from config.filter_settings import KeywordSettings
+from config.task_settings import ExecutionMode
 from src.db.failures import ProcessingError
 from src.news.collect import CollectionResult
 from src.news.filter import FilterOutcome
 
 
 RunStatus = Literal["queued", "running", "success", "partial", "failed", "cancelled"]
-ExecutionMode = Literal["workflow", "agent", "auto"]
 ResolvedMode = Literal["workflow", "agent"]
 FilterStatus = Literal["kept", "excluded", "insufficient", "failed"]
 
 class RunCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    task_type: ExecutionMode = Field(default="auto", description="workflow 固定流程；agent 自主调查分析；auto 根据是否有 question 选择")
+    task_type: ExecutionMode | None = Field(default=None, description="workflow 关键词采集；agent 自主调查；省略时使用 task.yaml 的默认模式，仅覆盖本次任务")
     question: str | None = Field(default=None, min_length=1, max_length=4000,
                                 description="Agent 调查问题；第一版基于本站已入库资讯")
     run_id: UUID | None = Field(default=None, description="可选幂等 ID；同一 ID 重复提交只返回已有任务")
     source_ids: list[str] | None = Field(default=None, min_length=1, max_length=200,
                                         description="从服务器已启用来源中选择；省略使用全部已启用来源")
-    filter_mode: Literal["keyword", "ai"] | None = None
     keyword: KeywordSettings | None = None
-    ai_concurrency: int | None = Field(default=None, ge=1, le=8)
-    ai_batch_size: int | None = Field(default=None, ge=1, le=200)
 
     @model_validator(mode="after")
     def validate_execution(self):
@@ -38,9 +35,9 @@ class RunCreate(BaseModel):
         if self.task_type == "agent" and not self.question:
             raise ValueError("agent 任务需要 question")
         if self.task_type == "workflow" and self.question:
-            raise ValueError("workflow 使用来源和筛选配置；自主调查问题请使用 agent 或 auto")
+            raise ValueError("workflow 使用来源和筛选配置；自主调查问题请使用 agent")
         if self.question and any(getattr(self, name) is not None for name in (
-                "source_ids", "filter_mode", "keyword", "ai_concurrency", "ai_batch_size")):
+                "source_ids", "keyword")):
             raise ValueError("独立分析不接受采集参数；请先采集入库，再提交调查问题")
         return self
 

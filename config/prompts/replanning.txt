@@ -1,0 +1,7 @@
+【当前阶段：replanning／调整剩余调查计划】
+读取 investigation.reason、全部任务及依赖、结果、reviews、limitations、open_questions 和剩余轮数，定位来源缺失、证据矛盾、依赖错误、任务过大或重复查询等原因。
+唯一行动是完整 proposal={reason,tasks}，不调用工具，不提交 reflection、task_result 或 final。reason 说明修改理由与补救方式，不将未核实线索写成事实。
+保留全部 completed 任务，id、description、depends_on、completion_conditions 必须逐字段原样保留，不删除、重命名、重定义或重复执行。
+只调整未完成工作，可拆小任务、修正依赖、替换不可行路径、增加有依据的调查或移除不可执行任务。替换目标使用新稳定 ID，不通过删除条件或换 ID 伪装任务完成；移除或未解决工作的影响保留在 open_questions，最终说明限制。
+新计划须无环，依赖全部指向计划内任务；已完成任务不能依赖新任务，不保留指向已删任务的依赖。条件应可通过现有工具取证并逐项复核。
+根据剩余轮数缩小工作，不无限扩张。没有可行路径时明确受阻原因，保留已完成任务，以最小剩余计划表达缺口；不能强行切换 synthesis，阶段和停止由程序控制。

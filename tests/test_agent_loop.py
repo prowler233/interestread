@@ -55,10 +55,12 @@ class ScriptedModel:
     def __init__(self, *responses, usage=True):
         self.responses = list(responses)
         self.calls = []
+        self.system_prompts = []
         self.usage = usage
 
-    async def call_once(self, payload, output, model=None):
+    async def call_once(self, payload, output, model=None, *, system_prompt=None):
         self.calls.append(payload)
+        self.system_prompts.append(system_prompt)
         if not self.responses:
             raise AssertionError("Unexpected model call")
         response = self.responses.pop(0)
@@ -361,14 +363,13 @@ class AgentPostgresTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(attempts), 2)
         self.assertEqual(sum(row["reused"] for row in await self.rows(analysis_tool_calls, store.run_id)), 0)
 
-    async def test_auto_api_four_tools_trace_and_idempotency(self):
+    async def test_default_agent_api_four_tools_trace_and_idempotency(self):
         snapshot = self.snapshot()
-        snapshot["execution"]["task_type"] = "auto"
         async with self.http() as client, self.assert_snapshot_loader(snapshot):
             response = await client.post("/api/runs", json={"question": "What happened to Nova?"})
             self.assertEqual(response.status_code, 202, response.text)
             run = response.json()
-            self.assertEqual((run["task_type"], run["resolved_mode"]), ("auto", "agent"))
+            self.assertEqual((run["task_type"], run["resolved_mode"]), ("agent", "agent"))
             self.assertEqual((await client.get(run["result_url"])).status_code, 409)
             model = ScriptedModel(action(("search_news", {"query": "Nova"}),
                 ("read_news", {"news_item_id": str(self.news_id)}),

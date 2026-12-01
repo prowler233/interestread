@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from src.ai_client import ModelReply, strict_schema
 from src.agent.retry import classify_error, retry_delay
 from src.agent.context import compact_context
+from src.agent.planning import PlanManager, PlanState
 from src.agent.hooks import HookBlocked, HookContext, HookError, HookEvent, HookRegistry
 from src.agent.models import (AgentAction, AgentLimit, CompletionIssue, ModelAttemptsExhausted, ToolExecutionContext, ToolCallBusy, ToolCallConflict,
                               ToolVersionMismatch)
@@ -133,7 +134,13 @@ class AgentLoop:
             await self.check()
 
     async def validate_completion(self, action):
-        validate_citations(action, (await self.store.state())["evidence"])
+        state = await self.store.state()
+        if state["plan_state"] is not None:
+            PlanManager.advance(PlanState.model_validate(state["plan_state"]), action, state["evidence"], self.settings)
+            return
+        if any((action.proposal, action.task_result, action.reflection, action.replan_reason)):
+            raise CompletionIssue("当前会话未启用 DAG 计划协议")
+        validate_citations(action, state["evidence"])
         if action.final is None:
             return
         progress = await self.store.investigation_progress()
@@ -146,8 +153,20 @@ class AgentLoop:
 
     async def final_status(self, analysis):
         progress = await self.store.investigation_progress()
+        if "phase" in progress:
+            incomplete = progress["limitations"] or progress["open_questions"] or any(task["status"] != "completed" for task in progress["tasks"])
+            return "success" if analysis["findings"] and not incomplete else "partial"
         incomplete = progress["open_questions"] or any(item["status"] != "completed" for item in progress["plan"])
         return "success" if analysis["findings"] and not incomplete else "partial"
+
+    def system_prompt(self, state):
+        """仅从持久化快照选择当前阶段指令，恢复时不读取提示词文件。"""
+        common = self.store.snapshot["prompt"]
+        phases = self.store.snapshot.get("phase_prompts")
+        if phases is None or state["plan_state"] is None:
+            return common
+        phase = state["plan_state"]["phase"]
+        return common + "\n\n" + phases[phase]
 
     async def build_payload(self, state, reduction=1):
         payload = {"question": self.store.snapshot["question"], "tools": self.tools.declarations(),
@@ -156,9 +175,13 @@ class AgentLoop:
             "progress": {"repeated_rounds": state["no_progress"], "instruction":
                 "请基于证据结束调查并说明限制" if state["no_progress"] >= self.settings.get("no_progress_limit", 3)
                 else "根据已有结果选择下一步，避免连续重复相同调用"}}
-        fixed = len(json.dumps({"system_prompt": self.store.snapshot["prompt"], "payload": payload,
+        if state["plan_state"] is not None:
+            # 阶段行为由快照中的提示词说明；此处仅传递服务器确定的执行状态。
+            payload["orchestration"] = {"phase": state["plan_state"]["phase"]}
+        fixed = len(json.dumps({"system_prompt": self.system_prompt(state), "payload": payload,
             "response_schema": strict_schema(self.action_model)}, ensure_ascii=False).encode()) + 2048
-        available = self.settings["max_context_chars"] - len(json.dumps(payload, ensure_ascii=False)) - 100
+        available = (self.settings["max_context_chars"] - len(self.system_prompt(state))
+                     - len(json.dumps(payload, ensure_ascii=False)) - 100)
         window = self.settings.get("context_window_tokens")
         if window is not None:
             # 没有可靠 tokenizer 时按 UTF-8 字节保守估算，并明确不当作实际用量。
@@ -168,7 +191,7 @@ class AgentLoop:
         history, summary = compact_context(await self.store.history(), available // reduction)
         await self.store.context_summary(summary)
         payload.update(messages=history, history_summary=json.loads(summary) if summary else {})
-        if len(json.dumps(payload, ensure_ascii=False)) > self.settings["max_context_chars"]:
+        if len(self.system_prompt(state)) + len(json.dumps(payload, ensure_ascii=False)) > self.settings["max_context_chars"]:
             raise AgentLimit("context_budget")
         return payload
 
@@ -204,6 +227,8 @@ class AgentLoop:
             if pending:
                 await self.emit("turn_end", {"status": "tools_completed"}, turn_id=pending[0]["turn_id"],
                                 model_call_id=pending[0]["model_call_id"])
+            if state["plan_state"] is not None:
+                await self.store.replan_stalled()
             state = await self.check()
             if state["next_turn"] >= self.settings["max_turns"]:
                 raise AgentLimit("max_turns")
@@ -270,7 +295,8 @@ class AgentLoop:
                 feedback = next((c.get("usage", {}).get("validation_feedback") for c in reversed(previous)
                     if c.get("usage", {}).get("validation_feedback")), None)
                 request = self.scrub({**payload, **({"validation_feedback": feedback} if feedback else {})})
-                model_input = self.scrub({"system_prompt": self.store.snapshot["prompt"], "payload": request,
+                system_prompt = self.system_prompt(state)
+                model_input = self.scrub({"system_prompt": system_prompt, "payload": request,
                                          "response_schema": strict_schema(self.action_model)})
                 await self.emit("before_model", {"model": model, "request": model_input}, turn_id=turn_id,
                                 attempt=len(previous) + 1, key=f"{model}:{self.store.version}")
@@ -288,8 +314,12 @@ class AgentLoop:
                 try:
                     async with asyncio.timeout(self.settings["model_timeout"]):
                         if hasattr(self.client, "call_once"):
-                            reply = await self.client.call_once(request, self.action_model, model)
+                            prompt_args = ({"system_prompt": system_prompt}
+                                           if self.store.snapshot.get("phase_prompts") is not None else {})
+                            reply = await self.client.call_once(request, self.action_model, model, **prompt_args)
                         else:
+                            if self.store.snapshot.get("phase_prompts") is not None:
+                                raise ValueError("分阶段提示词要求模型适配器实现支持 system_prompt 的 call_once")
                             # 测试客户端和其他模型适配器可以继续实现已有的结构化调用接口。
                             value = await self.client.complete(request, self.action_model)
                             reply = ModelReply(content=value.model_dump_json(), model=model)

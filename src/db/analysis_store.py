@@ -10,6 +10,7 @@ from sqlalchemy.dialects.postgresql import insert
 
 from src.agent.models import AgentLimit, ToolCallBusy, ToolCallConflict, ToolClaim
 from src.agent.context import evidence_items
+from src.agent.planning import PlanManager, PlanState
 from src.db.tables import (
     analysis_messages as messages,
     analysis_model_calls as models,
@@ -64,6 +65,7 @@ class AnalysisStore:
             created = (await session.execute(insert(sessions_table).values(
                 id=self.session_id, run_id=self.run_id, status="running", next_turn=0, resume_count=0,
                 no_progress=0, started_at=stamp, deadline_at=stamp + timedelta(seconds=self.limits["deadline_seconds"]),
+                plan_state=PlanState().model_dump(mode="json") if self.snapshot.get("architecture") == "plan_execute" else None,
                 expires_at=stamp + timedelta(days=self.limits["trace_retention_days"]), context_summary="",
                 evidence={}, usage={"budget_tokens": 0, "input_tokens": 0, "output_tokens": 0,
                                     "unknown_calls": 0, "known_cost_usd": 0, "cost_usd": None,
@@ -94,6 +96,9 @@ class AnalysisStore:
 
     async def investigation_progress(self):
         """从已提交行动恢复最新计划；计划不依赖被压缩掉的模型消息。"""
+        state = await self.state()
+        if state["plan_state"] is not None:
+            return state["plan_state"]
         async with self.sessions() as session:
             actions = (await session.execute(select(messages.c.content).where(
                 messages.c.session_id == self.session_id, messages.c.role == "assistant"
@@ -175,6 +180,14 @@ class AnalysisStore:
                 models.c.session_id == self.session_id, models.c.turn_id == turn_id))).mappings().one()
             if turn_id != uuid5(self.session_id, f"turn:{state['next_turn']}") or model["status"] != "success":
                 raise ToolCallConflict("只能提交当前轮已保存的成功模型响应")
+            plan = None
+            if state["plan_state"] is not None:
+                unfinished = (await session.execute(select(tools.c.id).where(
+                    tools.c.session_id == self.session_id, tools.c.status.in_(("pending", "running"))).limit(1))).scalar_one_or_none()
+                if unfinished is not None:
+                    raise ToolCallConflict("当前工具尚未提交，不能推进计划阶段")
+                plan = PlanManager.advance(PlanState.model_validate(state["plan_state"]), action,
+                                           state["evidence"], self.limits)
             await self.message(session, "assistant", content, turn_id, message_id=message_id)
             for position, tool in enumerate(action.tool_calls):
                 arguments = tool.arguments
@@ -182,17 +195,36 @@ class AnalysisStore:
                 await session.execute(insert(tools).values(
                     id=uuid5(turn_id, str(position)), session_id=self.session_id, turn_id=turn_id,
                     model_call_id=call_id, position=position, name=tool.name, tool_version=tool_version,
+                    task_id=plan.active_task_id if plan else None,
                     arguments=arguments, idempotency_key=key_for(tool.name, arguments, tool_version),
                     status="pending", attempts=0, reused=0))
             await session.execute(update(sessions_table).where(sessions_table.c.id == self.session_id).values(
                 next_turn=state["next_turn"] + 1,
+                no_progress=0 if plan and plan.active_task_id != state["plan_state"]["active_task_id"] else state["no_progress"],
+                plan_state=plan.model_dump(mode="json") if plan else None,
                 final_result=action.final.model_dump(mode="json") if action.final else None))
+            if plan:
+                await self.message(session, "event", {"type": "plan_checkpoint", "plan": plan.model_dump(mode="json")}, turn_id)
             return True
 
     async def pending_tools(self):
         async with self.sessions() as session:
             return [dict(r) for r in (await session.execute(select(tools).where(tools.c.session_id == self.session_id,
                 tools.c.status.in_(("pending", "running"))).order_by(tools.c.turn_id, tools.c.position))).mappings()]
+
+    async def replan_stalled(self):
+        """工具整轮无进展时由服务器请求重规划，不把停滞任务误判为完成。"""
+        from src.agent.models import AgentAction
+        async with self.transaction() as session:
+            state = await self.state(session)
+            if (state["plan_state"] is None or state["plan_state"]["phase"] != "executing"
+                    or state["no_progress"] < self.limits.get("no_progress_limit", 3)):
+                return
+            plan = PlanManager.advance(PlanState.model_validate(state["plan_state"]),
+                AgentAction(replan_reason="连续重复工具调用且没有新证据"), state["evidence"], self.limits)
+            await session.execute(update(sessions_table).where(sessions_table.c.id == self.session_id).values(
+                plan_state=plan.model_dump(mode="json"), no_progress=0))
+            await self.message(session, "event", {"type": "plan_checkpoint", "plan": plan.model_dump(mode="json")})
 
     async def model_attempts(self, turn_id):
         async with self.sessions() as session:
@@ -221,6 +253,14 @@ class AnalysisStore:
                 tools.c.session_id == self.session_id))).mappings().one()
             if row["name"] != call["name"] or row["arguments"] != call["arguments"]:
                 raise ToolCallConflict("同一工具调用 ID 不能更换工具或参数")
+            state = await self.state(session)
+            if state["plan_state"] is not None:
+                plan = PlanState.model_validate(state["plan_state"])
+                task = PlanManager.active(plan)
+                completed = {t.id for t in plan.tasks if t.status == "completed"}
+                if (plan.phase != "executing" or task is None or task.status != "running"
+                        or row["task_id"] != task.id or not set(task.depends_on) <= completed):
+                    raise ToolCallConflict("工具不属于当前可执行的 DAG 子任务")
             key = key_for(row["name"], canonical, row["tool_version"] if cache_scope is None
                           else row["tool_version"] + ":data:" + cache_scope)
             if row["status"] in ("success", "failed"):
@@ -275,6 +315,7 @@ class AnalysisStore:
                 raise ToolCallConflict("成功结果必须来自已领取的工具调用")
             state = await self.state(session)
             evidence = dict(state["evidence"])
+            plan = PlanState.model_validate(state["plan_state"]) if state["plan_state"] is not None else None
             if not error_type:
                 for item in evidence_items(result):
                     item_id = str(item["news_item_id"])
@@ -282,8 +323,10 @@ class AnalysisStore:
                     saved = evidence.get(item_id, {"title": item.get("title", ""), "url": item["url"], "texts": []})
                     saved["texts"] = list(dict.fromkeys([*saved["texts"], *texts]))
                     evidence[item_id] = saved
+                    if plan and item_id not in plan.evidence_ids:
+                        plan.evidence_ids.append(item_id)
             await session.execute(update(sessions_table).where(sessions_table.c.id == self.session_id).values(
-                evidence=evidence))
+                evidence=evidence, plan_state=plan.model_dump(mode="json") if plan else None))
             await session.execute(update(tools).where(tools.c.id == call["id"]).values(
                 status="failed" if error_type else "success", result=result, reused=int(reused),
                 duration_ms=duration_ms, finished_at=now(), error_type=error_type,
@@ -308,7 +351,7 @@ class AnalysisStore:
             if not rows or any(row["status"] not in ("success", "failed") for row in rows):
                 return
             signature = key_for("tool_turn", [{"name": row["name"], "arguments_key": row["idempotency_key"],
-                "result": row["result"]} for row in rows])
+                "task_id": row["task_id"], "result": row["result"]} for row in rows])
             state = await self.state(session)
             repeated = state["no_progress"] + 1 if completed and completed["signature"] == signature else 0
             await session.execute(update(sessions_table).where(sessions_table.c.id == self.session_id).values(
@@ -366,4 +409,4 @@ async def purge_expired_traces(sessions):
         for table in (tools, models, messages):
             await session.execute(delete(table).where(table.c.session_id.in_(expired)))
         await session.execute(update(sessions_table).where(sessions_table.c.id.in_(expired)).values(
-            evidence={}, context_summary=""))
+            evidence={}, context_summary="", plan_state=None))

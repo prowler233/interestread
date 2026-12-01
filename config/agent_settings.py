@@ -3,14 +3,16 @@ from pathlib import Path
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from src.ai_client import AISettings, ai_config_values, load_ai_connection
+from src.ai_client import AISettings, load_ai_connection
 
 ROOT = Path(__file__).resolve().parent
 
 
 class RuntimeSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
-    max_turns: int = Field(default=12, ge=1, le=100)
+    max_turns: int = Field(default=24, ge=1, le=100)
+    max_replans: int = Field(default=3, ge=0, le=10)
+    max_reflections: int = Field(default=2, ge=1, le=5)
     token_budget: int = Field(default=64000, ge=1000, le=2000000)
     cost_budget_usd: float | None = Field(default=None, gt=0, le=100)
     input_price_per_million: float | None = Field(default=None, ge=0)
@@ -47,12 +49,35 @@ class ContextSettings(BaseModel):
     overflow_retries: int = Field(default=1, ge=0, le=3)
 
 
+class PhasePromptFiles(BaseModel):
+    """各阶段提示词路径；内容在创建任务时读取并保存。"""
+    model_config = ConfigDict(extra="forbid")
+    planning: Path = ROOT / "prompts/planning.txt"
+    executing: Path = ROOT / "prompts/executing.txt"
+    reflecting: Path = ROOT / "prompts/reflecting.txt"
+    replanning: Path = ROOT / "prompts/replanning.txt"
+    synthesis: Path = ROOT / "prompts/synthesis.txt"
+
+
 class AgentSettings(BaseSettings):
     model_config = SettingsConfigDict(env_file=ROOT.parent / ".env", env_prefix="AGENT_",
         extra="ignore", env_nested_delimiter="__", hide_input_in_errors=True)
+    ai: AISettings = Field(default_factory=AISettings)
     runtime: RuntimeSettings = Field(default_factory=RuntimeSettings)
     context: ContextSettings = Field(default_factory=ContextSettings)
-    prompt_file: Path = ROOT / "agent_prompt.example.txt"
+    prompt_file: Path = ROOT / "prompts/common.txt"
+    phase_prompt_files: PhasePromptFiles = Field(default_factory=PhasePromptFiles)
+
+    def read_prompts(self):
+        """统一读取通用与阶段提示词，禁止空内容进入任务快照。"""
+        def read(path):
+            resolved = path if path.is_absolute() else ROOT / path
+            text = resolved.read_text(encoding="utf-8").strip()
+            if not text:
+                raise ValueError(f"Agent 提示词不能为空：{resolved.name}")
+            return text
+        return read(self.prompt_file), {
+            phase: read(path) for phase, path in self.phase_prompt_files.model_dump().items()}
 
     def effective_limits(self):
         """对外配置分层保存；向现有执行与持久化接口提供校验后的有效参数。"""
@@ -64,25 +89,26 @@ class AgentSettings(BaseSettings):
         return env_settings, dotenv_settings, init_settings, file_secret_settings
 
 
-def load_agent_snapshot(question):
+def load_agent_settings():
     path = ROOT / "agent.yaml"
     values = yaml.safe_load(path.read_text(encoding="utf-8")) if path.is_file() else {}
     if not isinstance(values, dict) or values.keys() - AgentSettings.model_fields.keys():
         raise ValueError("agent.yaml 格式无效或包含未知字段")
-    settings = AgentSettings(**values)
-    model_values = yaml.safe_load((ROOT / "filter.yaml").read_text(encoding="utf-8"))
+    return AgentSettings(**values)
+
+
+def load_agent_snapshot(question):
+    settings = load_agent_settings()
     connection = load_ai_connection()
-    ai = AISettings(**{**ai_config_values(model_values.get("ai", {})),
+    ai = AISettings(**{**settings.ai.model_dump(exclude={"url", "api_key"}),
                        "url": connection.url, "api_key": connection.api_key})
     if ai.provider != "codex" and (not ai.url or not ai.models or not ai.api_key.get_secret_value()):
         raise ValueError("Agent 需要可用的模型、地址和凭据")
-    prompt_path = settings.prompt_file if settings.prompt_file.is_absolute() else ROOT / settings.prompt_file
-    prompt = prompt_path.read_text(encoding="utf-8").strip()
-    if not prompt:
-        raise ValueError("Agent 提示词不能为空")
+    prompt, phase_prompts = settings.read_prompts()
     from config.crawl_settings import CrawlSettings
     crawl = CrawlSettings.load()
     collection = crawl.model_dump(mode="json", exclude={"newsnow": {"headers"}})
-    return {"question": question, "limits": settings.effective_limits(), "collection": collection,
-            "settings": settings.model_dump(mode="json", exclude={"prompt_file"}),
-            "ai": ai.model_dump(mode="json", exclude={"url", "api_key"}), "prompt": prompt}
+    return {"question": question, "architecture": "plan_execute", "limits": settings.effective_limits(), "collection": collection,
+            "settings": settings.model_dump(mode="json", exclude={"ai", "prompt_file", "phase_prompt_files"}),
+            "ai": ai.model_dump(mode="json", exclude={"url", "api_key"}),
+            "prompt": prompt, "phase_prompts": phase_prompts}

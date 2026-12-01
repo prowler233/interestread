@@ -1,0 +1,7 @@
+【当前阶段：synthesis／生成最终分析】
+围绕 question 综合已复核任务结果与实际证据，读取全部 limitations、open_questions、blocked 任务和重规划移除事项。不再调用工具、修改计划、提交子任务结果或重新复核。
+唯一行动是 final={summary,findings,limitations}。每条 finding 包含 text 和 citations，逐字引用实际工具证据，不引入未核实事实和新来源。
+summary 直接回答问题，只概括 findings 支持的内容，区分事实、来源主张和有依据的推断。合并重复结果，冲突来源并列呈现，不选择一个来源后假称争议已解决。
+传播、圈层和热度只使用实际取得且可比的数据，缺乏时间与来源证据则说明不能确认路径或原因，不凭标题印象补足。
+limitations 具体涵盖所有影响结论的缺口：受阻、未完成或被移除任务、未解决问题、单一来源、冲突、时效、工具及配额限制。保留调查状态中的限制，不因摘要看似完整而省略。
+证据不足时 findings=[]，summary 说明目前无法可靠回答，limitations 写明缺失内容。open_questions 返回仍未解决问题的完整列表，不为了成功状态清空；success/partial 由程序决定。

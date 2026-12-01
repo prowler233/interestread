@@ -15,12 +15,12 @@ from yaml import YAMLError
 from config.connect_settings import DatabaseSettings
 from config.crawl_settings import CrawlSettings
 from config.filter_settings import FilterSettings
-from src.ai_client import AISettings, create_ai_client, load_ai_connection
+from config.task_settings import TaskSettings
 from src.news.collect import collect_result
 from src.db.database import ExecutionLost
 from src.news.enrich import enrich_news
 from src.db.failures import ProcessingError, RunFailureRecorder
-from src.news.filter import batches, filter_items, load_filter_settings, plan_search
+from src.news.filter import build_search_queries, filter_items, load_filter_settings
 from config.snapshot_settings import restore_settings, snapshot_settings
 from src.schemas import PipelineResult
 from src.db.save_run_results import finish_run
@@ -33,13 +33,11 @@ class RunStorageError(RuntimeError):
     pass
 
 
-def select_news_mode(task_type, question=None):
-    if task_type not in ("workflow", "agent", "auto"):
+def select_news_mode(task_type, *, from_default=False):
+    if task_type not in ("workflow", "agent"):
         raise ValueError("未知的任务类型")
-    resolved = "agent" if task_type == "agent" or (task_type == "auto" and question) else "workflow"
-    return {"task_type": task_type, "resolved_mode": resolved,
-            "mode_reason": ("用户指定执行方式" if task_type != "auto" else
-                            "调查问题使用 Agent；配置来源的采集任务使用固定工作流")}
+    return {"task_type": task_type, "resolved_mode": task_type,
+            "mode_reason": "使用配置默认执行方式" if from_default else "用户指定执行方式"}
 
 
 def require_workflow_mode(snapshot):
@@ -48,12 +46,16 @@ def require_workflow_mode(snapshot):
     resolved = execution.get("resolved_mode", "workflow")
     if mode == "agent" or resolved == "agent":
         raise ValueError("Agent 任务必须交由分析执行器处理")
-    if mode not in ("workflow", "auto") or resolved != "workflow":
+    if mode != "workflow" or resolved != "workflow":
         raise ValueError("已保存的资讯查找模式无效")
 
 
 def prepare_run(body):
-    selection = select_news_mode(body.task_type, body.question)
+    from_default = body.task_type is None
+    task_type = TaskSettings.load().default_task_type if from_default else body.task_type
+    # 补齐默认模式后重新校验模式所需参数，避免缺少 question 时偷偷切换流程。
+    body = type(body).model_validate({**body.model_dump(), "task_type": task_type})
+    selection = select_news_mode(task_type, from_default=from_default)
     if selection["resolved_mode"] == "agent":
         from config.agent_settings import load_agent_snapshot
         return {"execution": selection, "analysis": load_agent_snapshot(body.question)}
@@ -70,20 +72,13 @@ def prepare_run(body):
             "RAJ": crawl.RAJ.model_copy(update={"feeds": select_sources(crawl.RAJ.feeds)}),
             "platforms": crawl.platforms.model_copy(update={"sources": select_sources(crawl.platforms.sources)})})
     updates = {}
-    if body.filter_mode is not None:
-        updates["mode"] = body.filter_mode
     if body.keyword is not None:
         updates["keyword"] = body.keyword
-    ai_updates = {
-        **({"concurrency": body.ai_concurrency} if body.ai_concurrency is not None else {}),
-        **({"batch_size": body.ai_batch_size} if body.ai_batch_size is not None else {})}
-    if ai_updates:
-        updates["ai"] = ai_updates
     if "keyword" in updates:
         updates["keyword"] = updates["keyword"].model_dump()
     settings = load_filter_settings(overrides=updates)
     snapshot = snapshot_settings(crawl, settings)
-    snapshot["execution"] = {"filter_concurrency": settings.ai.concurrency, **selection}
+    snapshot["execution"] = selection
     return snapshot
 
 
@@ -105,8 +100,7 @@ async def schedule_extraction(sessions, body):
 
 
 async def run_pipeline(crawl_settings=None, filter_settings=None, *, run_id=None,
-                       session_factory=None, transport=None, ai_client=None, ai_transport=None,
-                       enrich=None, filter_concurrency=None, prepared_snapshot=None):
+                       session_factory=None, transport=None, enrich=None, prepared_snapshot=None):
     engine = None
     if session_factory is None:
         engine = create_async_engine(DatabaseSettings().sqlalchemy_url(), hide_parameters=True)
@@ -124,19 +118,12 @@ async def run_pipeline(crawl_settings=None, filter_settings=None, *, run_id=None
         if prepared_snapshot is None:
             settings = filter_settings or load_filter_settings()
         else:
-            # API 已保存业务配置、兴趣及提示词；worker 不再按当前文件生成新快照。
-            connection = load_ai_connection() if prepared_snapshot["filter"]["mode"] == "ai" else None
-            settings = FilterSettings.model_construct(ai=AISettings(
-                url=connection.url if connection else None,
-                api_key=connection.api_key if connection else ""))
-        if filter_concurrency is None:
-            filter_concurrency = settings.ai.concurrency
-        if type(filter_concurrency) is not int or not 1 <= filter_concurrency <= 8:
-            raise ValueError("filter_concurrency 必须是 1 到 8 的整数")
+            # worker 仅使用已保存的业务快照，不读取当前筛选文件。
+            settings = FilterSettings(_env_file=None)
         snapshot = prepared_snapshot
         if snapshot is None:
             snapshot = snapshot_settings(crawl, settings)
-            snapshot["execution"] = {"filter_concurrency": filter_concurrency, **select_news_mode("workflow")}
+            snapshot["execution"] = select_news_mode("workflow")
         require_workflow_mode(snapshot)
         version, snapshot = await begin_run(session_factory, run_id, snapshot)
         if version is None:
@@ -144,14 +131,12 @@ async def run_pipeline(crawl_settings=None, filter_settings=None, *, run_id=None
         failures = RunFailureRecorder(session_factory, run_id, version)
         require_workflow_mode(snapshot)
         crawl, settings = restore_settings(snapshot, crawl, settings)
-        filter_concurrency = snapshot.get("execution", {}).get("filter_concurrency", filter_concurrency)
         check_active = await cleanup.enter_async_context(
             maintain_run_lease(session_factory, run_id, version)
         )
         stage = "filter"
         collected, outcomes, timing = await select_news(
-            crawl, settings, snapshot, concurrency=filter_concurrency, transport=transport,
-            ai_client=ai_client, ai_transport=ai_transport, on_error=failures.report,
+            crawl, settings, transport=transport, on_error=failures.report,
             check_active=check_active,
         )
         stage = "statistics"
@@ -199,11 +184,10 @@ async def run_pipeline(crawl_settings=None, filter_settings=None, *, run_id=None
 
 
 async def collect_and_store(settings=None, *, run_id=None, session_factory=None,
-                            transport=None, filter_settings=None, ai_client=None, filter_concurrency=None):
+                            transport=None, filter_settings=None):
     """执行整轮处理，只返回任务 ID 和采集结果。"""
     result = await run_pipeline(settings, filter_settings, run_id=run_id,
-        session_factory=session_factory, transport=transport, ai_client=ai_client,
-        filter_concurrency=filter_concurrency)
+        session_factory=session_factory, transport=transport)
     return result.run_id, result.collection
 
 
@@ -217,27 +201,25 @@ async def _report_filter_failure(report, error, source_id, indices):
         }))
 
 
-async def _collect_and_filter(crawl, settings, *, ai=None, plan=None, search_queries=None, interests=None,
-                             transport=None, on_error=None, concurrency=2, check_active=None, search_planner=None):
-    # 关键词计算很轻，单消费者足够；AI 批次才使用并发请求。
-    workers = concurrency if settings.mode == "ai" else 1
+async def _collect_and_filter(crawl, settings, *, search_queries=None,
+                             transport=None, on_error=None, check_active=None):
+    # 关键词计算很轻，单消费者足够，同时保留与采集重叠执行的有界队列。
+    workers = 1
     queue = asyncio.Queue(maxsize=workers * 2)
-    batch_size = settings.ai.batch_size if settings.mode == "ai" else 64
+    batch_size = 64
     by_source = {}
-    existing_tags = set()
     started = perf_counter()
     metrics = {"filter_concurrency": workers, "filter_batch_size": batch_size, "filter_batches": 0}
     active = peak = 0
-    planning = None
 
     async def source_ready(source_index, source, items):
-        for rows in batches(items, batch_size):
-            indices = [row["index"] for row in rows]
+        for start in range(0, len(items), batch_size):
+            indices = list(range(start, min(start + batch_size, len(items))))
             await queue.put((source_index, source.id, items, indices))
 
     async def produce():
         result = await collect_result(crawl, transport=transport, on_error=on_error,
-                                      search_queries=search_queries, on_source=source_ready, search_plan=planning)
+                                      search_queries=search_queries, on_source=source_ready)
         metrics["collection_completed_after_seconds"] = round(perf_counter() - started, 6)
         for _ in range(workers):
             await queue.put(None)
@@ -262,12 +244,8 @@ async def _collect_and_filter(crawl, settings, *, ai=None, plan=None, search_que
                     await _report_filter_failure(on_error, error, source_id, indices)
 
                 try:
-                    current_plan = plan
-                    if planning is not None and planning.done() and not planning.cancelled():
-                        _, current_plan = planning.result()
                     outcomes = await filter_items(
-                        [originals[i] for i in indices], settings, ai=ai, plan=current_plan,
-                        on_error=report, interests=interests, existing_tags=existing_tags)
+                        [originals[i] for i in indices], settings, on_error=report)
                     by_source.setdefault(source_index, []).extend(
                         outcome.model_copy(update={"index": indices[outcome.index]}) for outcome in outcomes)
                 finally:
@@ -276,8 +254,6 @@ async def _collect_and_filter(crawl, settings, *, ai=None, plan=None, search_que
                 queue.task_done()
 
     async with asyncio.TaskGroup() as group:
-        if search_planner is not None:
-            planning = group.create_task(search_planner())
         producer = group.create_task(produce())
         for _ in range(workers):
             group.create_task(consume())
@@ -297,19 +273,12 @@ async def _collect_and_filter(crawl, settings, *, ai=None, plan=None, search_que
     return collected, outcomes, metrics
 
 
-async def select_news(crawl, settings, snapshot, *, concurrency, transport,
-                       ai_client, ai_transport, on_error, check_active):
-    ai = ai_client
-    if settings.mode == "ai":
-        ai = create_ai_client(settings.ai, client=ai_client, transport=ai_transport,
-                              prompt=snapshot["prompt"], concurrency=concurrency)
-
-    async def search_planner():
-        return await plan_search(crawl, settings, ai=ai, on_error=on_error,
-                                 interests=snapshot["interests"])
+async def select_news(crawl, settings, *, transport, on_error, check_active):
+    queries = await build_search_queries(crawl, settings, on_error=on_error)
     return await _collect_and_filter(
-        crawl, settings, ai=ai, interests=snapshot["interests"], search_planner=search_planner,
-        transport=transport, on_error=on_error, concurrency=concurrency, check_active=check_active)
+        crawl, settings, search_queries=queries, transport=transport,
+        on_error=on_error, check_active=check_active)
+
 
 
 def statistics(collection, outcomes):

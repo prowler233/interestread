@@ -1,0 +1,7 @@
+【当前阶段：planning／制定调查计划】
+将 question 拆成最少且足够的可验证调查任务；此阶段不调查事实、不调用工具、不输出结论。
+读取 question、investigation、工具能力和 turns_remaining。简单问题可只有一个任务，一般优先 2～4 个，为执行、复核和最终综合留出轮数，不增加无关任务。
+唯一行动是 proposal={reason,tasks}。每个任务包含稳定 id、description、depends_on、completion_conditions，不包含 status 或 result。reason 简述依据与范围。
+depends_on 只列真实前置任务且全部在计划内，不得自依赖、循环或引用未知 ID。独立调查不强加依赖，比较分析可依赖事实核实任务，程序决定执行顺序。
+completion_conditions 必须可以凭证据逐项检验，例如“取得明确说明发布时间及变更内容的原文”，避免“完成搜索”“分析充分”等空泛条件，不预设结论，不要求工具无法取得的指标。必要但可能取不到的资料允许后续如实报告受阻。
+未知事实只写成调查目标或 open_questions。synthesis 已负责最终综合，不将“撰写报告”等无证据可复核的操作单独规划为调查任务。

@@ -16,13 +16,12 @@ uv sync
 cp .env.example .env
 cp config/crawl.example.yaml config/crawl.yaml
 cp config/filter.example.yaml config/filter.yaml
-cp config/ai_interests.example.txt config/ai_interests.txt
-cp config/ai_processing_prompt.example.txt config/ai_processing_prompt.txt
+cp config/agent.example.yaml config/agent.yaml
+cp config/task.example.yaml config/task.yaml
 ```
 
-已有本地配置时跳过对应的复制命令，避免覆盖。`.env` 和实际 YAML 配置已被 Git 忽略；示例文件可提交。启用 AI 模式前，在 `.env` 中设置 `FILTER_AI__URL` 和 `FILTER_AI__API_KEY`，并在 `filter.yaml` 中选择模型。
+已有本地配置时跳过对应的复制命令，避免覆盖。`.env` 和实际 YAML 配置已被 Git 忽略；示例文件可提交。使用 Agent 调查前，在 `.env` 中设置 `FILTER_AI__URL` 和 `FILTER_AI__API_KEY`，并在 `agent.yaml` 的 `ai` 段中选择模型。
 
-AI 兴趣描述 `config/ai_interests.txt` 和处理提示词 `config/ai_processing_prompt.txt` 也被 Git 忽略，可分别从对应的 `.example.txt` 文件复制后修改。
 
 先启动 API。它会自动创建配置指向的数据库（若尚不存在），并应用迁移。首次建库需要 PostgreSQL 账号具备建库权限，已有数据库只需具备其表的迁移权限。
 
@@ -34,7 +33,7 @@ uv run uvicorn src.main:app --host 127.0.0.1 --port 8000
 ```
 
 ```bash
-# 终端 2：独立执行者；一次执行一轮，轮内采集和 AI 筛选仍按原设置并发
+# 终端 2：独立执行者；执行关键词采集任务或 Agent 调查任务
 uv run celery -A src.worker:celery_app worker --loglevel=INFO
 ```
 
@@ -82,30 +81,26 @@ POST /api/runs 的允许参数示例：
 
 ```json
 {
-  "task_type": "auto",
+  "task_type": "workflow",
   "run_id": "00000000-0000-4000-8000-000000000001",
   "source_ids": ["rss-huggingface"],
-  "filter_mode": "keyword",
-  "keyword": {"include": ["agent"], "exclude": ["广告"], "match": "any"},
-  "ai_concurrency": 2,
-  "ai_batch_size": 12
+  "keyword": {"include": ["agent -> AI"], "exclude": ["广告"]}
 }
 ```
 
-所有字段可省略。source_ids 只能从服务器已启用来源中选取，示例 ID 也须在配置中启用。
-`task_type` 是执行方式，与 `filter_mode`（关键词或 AI 筛选）分别设置：
+task_type 可省略，使用 config/task.yaml 中的 default_task_type，默认 agent；agent 必须提供 question。source_ids 只能从服务器已启用来源中选取，示例 ID 也须在配置中启用。
+`task_type` 选择执行方式；采集流程仅使用关键词规则，AI 调查统一由 AgentLoop 执行：
 
 | task_type | 选择含义 | 当前行为 |
 |---|---|---|
 | workflow | 用户指定固定工作流 | 按配置来源执行现有流程 |
 | agent | 用户指定 Agent 自主调查分析 | 必须提供 question，基于已入库资讯选择并执行只读工具 |
-| auto | 后端根据任务内容选择（默认） | 有 question 选择 agent；否则执行 workflow |
 
 用户选择的 `task_type`、后端确定的 `resolved_mode` 和选择原因保存到配置快照的 `execution` 中；创建、状态、列表及恢复接口返回这两个字段。重复提交和恢复沿用已保存的选择。请求字段统一为 task_type，不接受旧的 mode 字段；事件接口的 mode: ai/rules 仍表示事件判定方法。
 
 不接受来源 URL、OpenCLI 命令、凭据或文件路径。
 请求允许覆盖的参数优先于环境变量，再优先于 YAML、默认值；覆盖只对本轮生效，不改写配置文件。
-AI 模式仍需先在服务器配置模型、兴趣与凭据，API 不接收模型密钥。
+AI 模式仍需先在服务器配置模型与凭据，API 不接收模型密钥。
 run_id 可用作客户端幂等 ID：重复 ID 返回已有任务，忽略新请求中的业务参数；要重新执行请使用新 ID。
 
 ## Agent 调查分析
@@ -134,7 +129,7 @@ curl -X POST http://127.0.0.1:8000/api/runs \
   -d '{"task_type":"agent","question":"Nova 召回事件有哪些证据，来源时间有何差异？"}'
 ```
 
-省略 task_type 时，有 question 的请求自动选择 Agent。独立分析不接受 source_ids、keyword 等采集参数；workflow 接收现有来源和筛选配置，自主调查问题使用 agent 或 auto。
+省略 task_type 时使用 config/task.yaml 的 default_task_type（默认 agent），可用 TASK_DEFAULT_TASK_TYPE 覆盖配置；传入 task_type 只影响本次任务，不改写 YAML。缺少 agent 所需 question 时返回 422，不自动切换模式。独立分析不接受 source_ids、keyword 等采集参数；workflow 接收现有来源和筛选配置，自主调查问题使用 agent。
 
 Agent 逐轮提交经过结构校验的行动，程序顺序执行工具并将结果回填，再由模型选择下一步或结束。复用现有模型结构化输出适配层，不依赖模型服务商原生多工具协议。首批七个基本工具：
 
@@ -150,7 +145,22 @@ Agent 逐轮提交经过结构校验的行动，程序顺序执行工具并将�
 
 最终 finding 必须引用实际工具结果中的资讯 ID，引用文字逐字匹配工具返回的标题、摘要或正文；来源 URL 由服务器从工具证据补齐。此校验检查引用有效性，不自动证明观点的语义正确性。
 
-模型业务参数复用 filter.yaml 的 ai 段，连接和凭据仍由 FILTER_AI__URL、FILTER_AI__API_KEY 提供。可将 config/agent.example.yaml 复制为 agent.yaml。配置分成 runtime 和 context 两个经过 Pydantic 校验的部分；环境变量分别使用 AGENT_RUNTIME__*、AGENT_CONTEXT__*，优先于文件。原平铺 YAML 字段不再接受。提示词通过 prompt_file 指定，在任务创建时保存全文、分层配置及有效参数快照；恢复沿用原快照。
+模型业务参数统一配置在 agent.yaml 的 ai 段，连接和凭据仍由 FILTER_AI__URL、FILTER_AI__API_KEY 提供。可将 config/agent.example.yaml 复制为 agent.yaml。配置分成 runtime 和 context 两个经过 Pydantic 校验的部分；环境变量分别使用 AGENT_RUNTIME__*、AGENT_CONTEXT__*，优先于文件。原平铺 YAML 字段不再接受。提示词通过 prompt_file 指定，在任务创建时保存全文、分层配置及有效参数快照；恢复沿用原快照。
+
+系统提示词按“通用规则 + 当前阶段”组装。prompt_file 指定通用规则，phase_prompt_files 的 planning / executing / reflecting / replanning / synthesis 指定五个阶段文件，默认位于 config/prompts/，相对路径以 config/ 为基准。可通过 AGENT_PHASE_PROMPT_FILES__PLANNING 等环境变量覆盖。创建任务时保存全部提示词正文，每轮选择当前阶段作为 system 消息；调用记录和预算估算使用相同内容。恢复沿用原快照，不重新读取文件，提示词修改对新建任务生效。
+
+提示词统一服务于 AgentLoop，按当前调查阶段分工：
+
+| 类别 | 默认文件 | 职责与允许行动 |
+|---|---|---|
+| Agent 通用规则 | `config/prompts/common.txt` | 输出协议、来源引用、表达规范及不可信内容处理 |
+| 初始规划 | `config/prompts/planning.txt` | 提交 `proposal`，定义任务、依赖及完成条件 |
+| 子任务执行 | `config/prompts/executing.txt` | 当前任务的 ReAct：工具调用、`task_result` 或 `replan_reason` |
+| 独立复核 | `config/prompts/reflecting.txt` | 提交 `reflection`，逐项核对完成条件及证据 |
+| 动态重规划 | `config/prompts/replanning.txt` | 提交完整 `proposal`，保留已完成任务定义 |
+| 最终综合 | `config/prompts/synthesis.txt` | 提交 `final`，汇总证据、结论与限制 |
+
+每轮只注入通用规则和当前阶段文件，不同时注入其他阶段。阶段切换由服务端决定，格式修正仍使用当前阶段；阶段行动、DAG、预算和引用校验由代码强制执行，编辑提示词不能解除这些约束。`.env.example` 提供全部路径覆盖示例。
 
 runtime 管理轮数、累计 Token/费用、整体时限、调用超时、重试及恢复上限；context 管理上下文字符上限、工具结果大小、模型窗口和溢出恢复。context_window_tokens 需要按实际模型填写；未配置时只使用字符上限。配置窗口后，系统提示词、工具结构、问题、独立调查状态、近期消息及摘要一起计入，并预留模型最大输出和协议余量。没有 tokenizer 时按 UTF-8 字节保守估算，不标作实际 Token 用量。固定指令及结构本身放不下时停止，不裁掉问题或工具参数结构。
 
@@ -176,15 +186,15 @@ runtime 管理轮数、累计 Token/费用、整体时限、调用超时、重�
 
 ### 调查计划与完成复核
 
-AgentAction.plan 是具有稳定 id 的步骤列表，状态为 pending / in_progress / completed / blocked；null 沿用上一份计划，最多一个步骤进行中。计划随行动原子提交；每轮单独从数据库恢复并注入上下文，因此不会因为历史压缩而丢失。待核实问题用 open_questions 表达。
+新任务使用 AgentAction.proposal 提交 DAG，包含子任务 id、description、depends_on 和 completion_conditions，不接受模型指定状态。服务端 Plan Manager 负责 pending / running / completed / blocked 转换，依赖未完成时禁止执行。计划、当前任务、结果与复核随行动原子提交，独立注入上下文，不因历史压缩丢失。待核实问题用 open_questions 表达；原快照任务仍沿用原 plan 协议。
 
-最终结果提交前，程序检查引用、未完成计划及限制说明。pending / in_progress 步骤会触发有限完成修正；blocked 步骤或待核实问题必须有 limitations，提交状态为 partial。已知证据不足也返回 partial。此处是规则级验收，不能证明回答在语义上覆盖用户的全部问题，也不替代真实模型质量评估。
+当前子任务提交 task_result 后进入独立 Reflection 调用，逐项检查完成条件、实际证据及逐字引用；未通过时补证或触发 Replanner。只有服务端验收通过才推进依赖任务。最终提交前还会检查阶段、引用和限制说明；受阻、删去的未完成任务或待核实问题须说明 limitations，状态为 partial。模型复核不能证明语义质量或来源真实性，仍需真实模型质量评估。
 
 迁移 20261129_09 增加四张表：analysis_sessions、analysis_messages、analysis_model_calls、analysis_tool_calls。模型响应和待执行调用先入库，再执行工具；消息和工具结果同事务提交。恢复沿用原问题、提示词、配置及整体截止时间；保留已完成工具结果和已收到的模型响应。模型失败后恢复可重新尝试，累计预算不会重置。工具仅执行白名单内的只读操作，失去执行权后所有提交都会被拒绝。
 
 轮数、预算、截止时间或无进展导致停止时，有已取得的证据返回 partial，否则 failed；模型重试耗尽返回 failed，可恢复。无充分证据的最终结果返回 partial 并说明限制。success/partial 为已提交终态，重新调查需新建任务。
 
-无进展以整轮工具名称、规范化参数和结果完全相同为依据，换查询词、分页或回查其他工具不会仅因缓存命中被计为卡住。连续重复达到 runtime.no_progress_limit（默认三轮）后，模型仍有一次提交 final 的机会；如果继续选择工具则停止。轮数与整体预算始终生效，交替重复等更复杂循环最终由这些上限约束。
+无进展以同一子任务整轮工具名称、规范化参数和结果完全相同为依据，换查询词、分页或回查其他工具不会仅因缓存命中被计为卡住。新任务连续重复达到 runtime.no_progress_limit（默认三轮）后由服务器触发重规划；耗尽重规划额度则进入最终综合并说明限制。轮数与整体预算始终生效，交替重复等更复杂循环最终由这些上限约束。
 
 ### 工具调用幂等
 
@@ -291,7 +301,7 @@ TASK_DISPATCH_RATE_PER_SECOND 限制同一队列所有 Dispatcher 的总投递�
 执行权失效的 running 任务也可以重新投递；状态、版本和心跳以 PostgreSQL 为准，不读取 Celery 结果作为业务结果。
 重复投递只允许一个执行者持有有效执行权，已经提交结果的任务不会再次采集或入库。
 
-恢复沿用原业务配置、兴趣及提示词快照，连接凭据重新读取服务器设置。仍需保持当前服务器采集配置可读取。
+恢复沿用原业务配置快照；Agent 同时沿用其提示词快照，连接凭据重新读取服务器设置。仍需保持当前服务器采集配置可读取。
 本轮未最终提交的正常数据仍在内存，中断恢复时重新采集筛选；已保存错误继续保留。
 已提交的 success、partial、failed 以及 cancelled 任务不重新处理；重新采集或重筛使用新 run_id。
 取消会先持久化状态并撤销执行权，正在等待的外部请求不保证瞬间结束；检查执行权后停止，最终提交会被拒绝。
@@ -315,25 +325,14 @@ Python 流程入口：`src.service.extraction_service.run_pipeline()`。保留�
 ```text
 启动后同时进行：
     ├─ 固定来源立即采集 → 解析 → 拆批筛选
-    └─ 关键词 / AI 兴趣生成搜索词 → 需要自动查询词的来源采集 → 解析 → 拆批筛选
+    └─ 配置关键词生成搜索词 → 需要自动查询词的来源采集 → 解析 → 拆批筛选
 
 全部来源和筛选批次结束 → 汇总统计 → 补齐身份等字段 → 最终入库
 ```
 
-采集与解析按来源连续执行；一个来源完成后立即拆批进入筛选队列，不等待慢来源。队列有容量限制，避免无限投递模型请求。来源并发执行，最终列表仍按配置顺序排列，不按完成顺序排列。
+采集与解析按来源连续执行；一个来源完成后立即拆批进入筛选队列，不等待慢来源。队列有容量限制，避免来源结果无限堆积。来源并发执行，最终列表仍按配置顺序排列，不按完成顺序排列。
 
-AI 筛选默认最多并发 2 批。在 .env 中用 FILTER_AI__CONCURRENCY 设置同时处理的批次数（1～8），用 FILTER_AI__BATCH_SIZE 设置每批最多条数（1～200，默认 12，长文本可能提前拆批）。批大小的环境变量覆盖 YAML 的 ai.batch_size；代码显式传入 run_pipeline(filter_concurrency=...) 时覆盖并发环境设置。关键词筛选很轻，使用一个筛选消费者。OpenCLI 共用浏览器会话，继续串行执行。采集并发仍由现有 crawl.concurrency 和 RAJ.concurrency 控制，无需改 YAML。
-
-例如 .env 可设置：
-
-```dotenv
-FILTER_AI__CONCURRENCY=2
-FILTER_AI__BATCH_SIZE=12
-```
-
-每轮启动时读取，已启动或恢复中的批次沿用自己的配置快照。改变并发数会改变 asyncio.TaskGroup 启动的消费者任务数量；每个任务从共享队列取批次并等待模型响应，完成后领取下一批。改变批大小只影响切分，不改变消费者数量。这是异步 I/O 并发，不是启动对应数量的 CPU 进程。
-
-同一个来源的数据也可以拆成多批并发筛选。批次筛选失败只影响该批，错误立即关联来源和条目位置保存。所有批次结束后完成全轮统计、补字段和最后事务入库。正常数据仍保存在内存，本次未改成每批提交数据库。
+关键词筛选使用一个消费者，每批最多处理 64 条，不调用模型。OpenCLI 共用浏览器会话，继续串行执行；来源采集并发由 crawl.concurrency 和 RAJ.concurrency 控制。
 
 每个步骤处理自己的异常：单条失败不阻塞其他条目，来源失败不阻塞其他来源。错误在该来源或批次确认失败后独立提交，不等最终业务入库。正常数据在内存中处理，最后一次事务提交资讯、快照、精简筛选结果和本轮统计。
 
@@ -361,7 +360,7 @@ print(result.run_id, result.status)
 print(result.summary)
 ```
 
-默认读取现有配置，不改写 YAML、.env、兴趣文件或提示词文件。`src.service.extraction_service.collect_and_store()` 同样执行上述流程；返回的资讯列表只含筛选保留且成功补字段的资讯。
+默认读取现有配置，不改写 YAML、.env 或提示词文件。`src.service.extraction_service.collect_and_store()` 同样执行上述流程；返回的资讯列表只含筛选保留且成功补字段的资讯。
 
 `src.news.collect` 中的 `collect_result()`、`collect()` 和 `collect_json()` 只执行采集和解析。需要完整筛选和入库时使用 `run_pipeline()`。
 
@@ -391,7 +390,7 @@ src/
 │   ├── analysis_service.py     # 分析任务执行与追踪查询
 │   └── run_service.py          # 任务状态、租约、取消、恢复及投递
 ├── db/
-│   ├── tables.py               # 表结构与共享 metadata
+│   ├── tables.py               # SQLAlchemy 声明式模型、共享 metadata 与 Core 表对象
 │   ├── database.py             # 初始化、执行权校验及通用分页
 │   ├── analysis_store.py       # Agent 会话、消息、模型与工具检查点
 │   ├── save_run_results.py     # 资讯及观察结果入库
@@ -410,33 +409,27 @@ src/
 - NewsNow：增删来源 ID、修改开关和条数；请求同一配置 API，通过来源 ID 选榜单。
 - Feed：增删 RSS、Atom、JSON Feed 订阅地址、修改开关和条数。
 - OpenCLI：修改站点、命令、参数、查询词、字段映射和链接模板。站点和命令必须是已安装 OpenCLI 支持的命令，其输出须符合 OpenCLI 的成功结果结构。
-- 筛选：切换 keyword / ai，调整包含和排除规则、类别、搜索拆分大小及 AI 设置。
+- 筛选：调整包含和排除规则、类别及搜索拆分大小；模型设置在 agent.yaml 中统一管理。
 
 上述操作使用现有 YAML 结构，不需要修改采集器和解析器。字段映射使用已有的统一字段集合；新增一种传输协议、改变 NewsNow 接口结构或扩展统一字段集合，仍属于代码变更。
 
 OpenCLI 的 `fields` 映射直接读取返回条目的字段；支持现有配置中的 `source_updated_at` 和 `version_summary`。映射必须与实际命令输出一致。
 
-NewsNow 和 Feed 入口固定，先采候选再筛选。OpenCLI 固定列表同样先采后筛；带 `{query}` 的搜索命令先确定搜索词。手填 `query` 时直接使用；没有手填时从关键词类别或 AI 兴趣计划生成。每个来源的多个查询结果合并去重，最终仍受该来源 limit 限制。
+NewsNow 和 Feed 入口固定，先采候选再筛选。OpenCLI 固定列表同样先采后筛；带 `{query}` 的搜索命令先确定搜索词。手填 `query` 时直接使用；没有手填时从关键词类别生成。每个来源的多个查询结果合并去重，最终仍受该来源 limit 限制。
 
 来源关闭时不请求，也不计作失败。搜索词规划失败只影响需要自动查询词的来源，不影响固定列表和订阅来源。
 
-搜索词规划与固定来源采集并发进行；只有需要自动查询词的来源等待规划。固定来源优先领取采集任务，避免搜索来源等待时占满共享任务。规划失败只隔离受影响的搜索来源，取消会同时终止规划与采集。AI 规划和筛选共用并发额度，合计不会超过 FILTER_AI__CONCURRENCY；OpenCLI 内部仍统一串行。
+平台查询词在采集前按关键词规则确定，不调用模型；固定列表和订阅来源不依赖查询词。缺少正向词时只记录相关搜索来源失败，其他来源继续采集。
 
 ## 筛选
 
-关键词匹配标题、来源摘要和来源正文，英文忽略大小写。排除词优先；逗号表示或，& 表示且，`match: all` 要求所有包含分支都满足。一条资讯可归入多个类别；空 include 表示不限制包含词，但没有正向词时无法自动生成平台搜索查询。
+关键词模式匹配标题、来源摘要和来源正文，英文忽略大小写。逗号或不同行的条件只需命中任意一个，& 组合要求全部词命中；不再提供 match 配置。-> 后是类别，命中多个类别时将全部类别保存到 tags；未写类别或空 include 时归入“未分类”。空 include 不限制包含词，但没有正向词时无法自动生成平台搜索查询。
 
-AI 使用现有兴趣和提示词文件，按 batch_size 和文本长度拆批。只有需要生成搜索词时才调用 plan；固定来源无需等待 plan，process 可以先按原始兴趣判断候选。计划完成后的批次再附带 plan。上下文截断只影响提交给模型的文字，不覆盖原采集内容。
+exclude 只作用于关键词采集模式，命中后优先排除，不进入分类结果。Agent 调查不读取这些规则，也不将 exclude 注入提示词。分类标签随资讯和采集记录持久化，并通过资讯及历史查询接口返回，可供后续按类别分组、计数和可视化。
 
-严格输出方式：
+采集筛选只使用上述关键词规则。自然语言调查由 AgentLoop 在统一预算、工具注册和持久化机制下完成；旧的兴趣文件、AI 搜索规划和批量筛选入口已移除。 原筛选任务快照包含已移除配置时会拒绝恢复，需按当前配置新建任务；已有 Agent 会话继续使用其模型及提示词快照。
 
-- DeepSeek：严格函数工具输出，`strict: true`，要求配置支持严格模式的 beta 完整请求地址。见 [DeepSeek 官方说明](https://api-docs.deepseek.com/guides/tool_calls/)。
-- zhipu：发送严格 `json_schema` 请求；所选接口和模型必须支持它，不支持则明确失败，不退化到普通 JSON mode。
-- codex：本地 `codex exec --output-schema`，使用临时目录、只读环境和超时控制。
-
-结构约束之外，程序核对输入输出编号是否一一对应、保留结果是否有摘要和标签、排除结果是否为空摘要等。网络超时、429、5xx 有限退避重试；无效结果按 format_retries 修正，再尝试备用模型。每次请求有 timeout。整批最终失败只保存一份批错误，关联受影响编号，其他批次继续。
-
-筛选结果分为 kept、excluded、insufficient、failed。排除和信息不足不是调用错误，不能把失败当成排除。
+筛选结果沿用 kept、excluded、insufficient、failed 结构供历史查询；新的关键词筛选产生 kept、excluded 或 failed，不再生成 AI 信息不足判断。
 
 ## 四张业务表
 
@@ -469,7 +462,7 @@ news_items 集中保存当前完整资讯，不同来源的相同 URL + 标题�
 - search_duplicate_count / search_limited_count：多个搜索查询合并时去掉的重复项和超限项。
 - filter：保留、排除、信息不足、筛选失败的数量。
 - enrich_failed_count：筛选保留但补字段失败的数量。
-- excluded_by_reason：各排除理由对应的条数。关键词筛选按固定理由归类，AI 筛选按模型返回的理由分组，合并仅空白不同的写法。
+- excluded_by_reason：各排除理由对应的条数。关键词筛选按固定理由归类，合并仅空白不同的写法。
 - stored_observations / stored_unique_identities：本轮实际保存的候选记录数及不同身份数。排除项只计入汇总；已存在并更新的身份也计入。
 - kept_observations / kept_unique_identities：最终保留记录数和其中的不同身份数。
 - error_records / errors_by_stage：错误记录数，不是失败资讯数。一次整批失败是一条错误；同一坏条目可以包含多个校验原因。
@@ -480,11 +473,22 @@ summary.execution 提供实际批次数、筛选峰值并发，以及首次开�
 
 ## 重复执行、取消和恢复
 
+新建 Agent 任务采用 Plan-and-Execute + DAG + ReAct + Reflection + Replanning。
+Planner 提交任务描述、完成条件和依赖；Plan Manager 校验无环依赖，按计划顺序串行领取依赖已完成的任务。
+ReAct 只为当前任务选择工具；提交的子任务结果必须经过下一次独立模型调用逐项复核，服务端核对条件覆盖、实际证据及引用后才标记完成。
+复核未通过会返回执行阶段补证；任务受阻、新线索或计划不合理时可重规划剩余任务，已完成任务不可改写。
+重规划和复核受 `AGENT_RUNTIME__MAX_REPLANS`、`AGENT_RUNTIME__MAX_REFLECTIONS` 限制，全部阶段共用原有轮数、Token、费用及截止时间预算。
+
+迁移 `20261130_12` 将 DAG、任务状态、结果、复核与执行位置保存在 PostgreSQL 的 `analysis_sessions.plan_state` JSONB 检查点中；工具通过 `task_id` 关联子任务。
+每次计划推进与模型决定、待执行工具和轮数在同一带执行权校验的事务内提交；追踪接口 `GET /api/runs/{run_id}/analysis/trace?kind=messages` 中的 `plan_checkpoint` 事件保留计划修订历史。
+Redis 不保存计划，沿用现有消息队列和补采候选缓存用途。已有运行按原配置快照继续执行；新建 Agent 快照启用 `architecture=plan_execute`。
+当前不并行执行子任务。Reflection 是单独的模型复核与服务端证据校验，不保证来源真实或语义判断一定正确；真实模型联调仍需验证。
+
 相同 run_id 的已提交结果直接读回，包括完整保存的失败结果；不重新请求来源和模型。相同批次正在执行时拒绝第二次领取。
 
 执行权有有效期和心跳，每次错误写入、最终提交、状态更新都校验版本。过期后可以重新领取，旧执行者不能提交。取消会持久化状态并使旧执行版本失效。
 
-尚未最终提交而失败的批次，可用原 run_id 重试，并沿用原业务配置及兴趣/提示词快照。凭据和模型连接地址不写入快照，使用当前安全配置；NewsNow 请求头也不写入快照。
+尚未最终提交而失败的批次，可用原 run_id 重试，并沿用原业务配置快照；Agent 同时沿用其提示词快照。凭据和模型连接地址不写入快照，使用当前安全配置；NewsNow 请求头也不写入快照。
 
 正常数据留在内存，所以中断后未提交的正常数据需要重新采集和筛选；本版不做逐条进度恢复。已经完整提交的 partial 结果不会自动重筛失败条目，新一轮处理使用新 run_id。
 

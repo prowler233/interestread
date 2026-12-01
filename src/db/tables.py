@@ -1,61 +1,88 @@
-"""SQLAlchemy 业务表定义及共享的表结构元数据。"""
+"""SQLAlchemy 声明式业务模型；共享元数据与 Core 查询表对象。"""
+from datetime import datetime
+from typing import Any
+from uuid import UUID
+
 from sqlalchemy import (
-    CheckConstraint, Column, Computed, DateTime, ForeignKey, Index, Integer, MetaData,
-    Table, Text, UniqueConstraint, Uuid, text, func,
+    CheckConstraint, Computed, DateTime, ForeignKey, Index, Integer,
+    Text, UniqueConstraint, Uuid, text, func,
 )
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
-metadata = MetaData()
+class Base(DeclarativeBase):
+    """所有数据库模型共用的声明式基类。"""
 
-news_items = Table("news_items", metadata,
-    Column("id", Uuid, primary_key=True),
-    Column("title", Text, nullable=False),
-    Column("url", Text, nullable=False),
-    Column("channel", Text, nullable=False),
-    Column("source_id", Text, nullable=False),
-    Column("source_item_id", Text),
-    Column("source_excerpt", Text, nullable=False),
-    Column("content", Text, nullable=False),
-    Column("content_length", Integer, Computed("char_length(content)", persisted=True), nullable=False),
-    Column("author", Text),
-    Column("published_at", DateTime(timezone=True)),
-    Column("rank", Integer),
-    Column("source_position", Integer),
-    Column("source_updated_at", DateTime(timezone=True)),
-    Column("version_summary", Text, nullable=False, server_default=""),
-    Column("filter_status", Text, nullable=False),
-    Column("filter_reason", Text, nullable=False),
-    Column("tags", JSONB, nullable=False),
-    Column("ai_summary", Text),
-    Column("last_run_id", Uuid, ForeignKey("processing_runs.id"), nullable=False),
-    Column("first_seen_at", DateTime(timezone=True), nullable=False),
-    Column("last_seen_at", DateTime(timezone=True), nullable=False),
-    CheckConstraint("filter_status IN (\'kept\',\'excluded\',\'insufficient\',\'failed\')", name="ck_news_filter_status"),
-    Index("ix_news_items_last_seen_at", "last_seen_at"),
-    Index("ix_news_items_filter_published", "filter_status", "published_at"),
-)
 
-collection_observations = Table("collection_observations", metadata,
-    Column("run_id", Uuid, ForeignKey("processing_runs.id"), primary_key=True),
-    Column("position", Integer, primary_key=True, autoincrement=False),
-    Column("observed_at", DateTime(timezone=True)),
-    Column("content_hash", Text),
-    Column("news_item_id", Uuid, ForeignKey("news_items.id"), nullable=False),
-    Column("channel", Text, nullable=False),
-    Column("source_id", Text, nullable=False),
-    Column("source_item_id", Text),
-    Column("rank", Integer),
-    Column("source_position", Integer),
-    Column("filter_status", Text, nullable=False),
-    Column("filter_reason", Text, nullable=False),
-    Column("tags", JSONB, nullable=False),
-    Column("ai_summary", Text),
-    CheckConstraint("filter_status IN ('kept','excluded','insufficient','failed')", name="ck_observation_filter_status"),
-    Index("ix_collection_observations_news_item_id", "news_item_id"),
-    Index("ix_collection_observations_source_id", "source_id"),
-    Index("ix_observations_item_source_time", "news_item_id", "source_id", "observed_at"),
-)
+metadata = Base.metadata
+
+
+class NewsItem(Base):
+    __tablename__ = 'news_items'
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, nullable=False)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    url: Mapped[str] = mapped_column(Text, nullable=False)
+    channel: Mapped[str] = mapped_column(Text, nullable=False)
+    source_id: Mapped[str] = mapped_column(Text, nullable=False)
+    source_item_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source_excerpt: Mapped[str] = mapped_column(Text, nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    content_length: Mapped[int] = mapped_column(Integer, Computed('char_length(content)', persisted=True), nullable=False)
+    author: Mapped[str | None] = mapped_column(Text, nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    rank: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    source_position: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    source_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    version_summary: Mapped[str] = mapped_column(Text, nullable=False, server_default='')
+    filter_status: Mapped[str] = mapped_column(Text, nullable=False)
+    filter_reason: Mapped[str] = mapped_column(Text, nullable=False)
+    tags: Mapped[Any] = mapped_column(JSONB, nullable=False)
+    ai_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_run_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('processing_runs.id'), nullable=False)
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        CheckConstraint("filter_status IN ('kept','excluded','insufficient','failed')", name='ck_news_filter_status'),
+        Index('ix_news_items_last_seen_at', 'last_seen_at'),
+        Index('ix_news_items_filter_published', 'filter_status', 'published_at'),
+    )
+
+
+# 现有 Core 查询共用声明式模型生成的表对象，不重复定义表结构。
+news_items = NewsItem.__table__
+
+
+class CollectionObservation(Base):
+    __tablename__ = 'collection_observations'
+
+    run_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('processing_runs.id'), primary_key=True, nullable=False)
+    position: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False, nullable=False)
+    observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    content_hash: Mapped[str | None] = mapped_column(Text, nullable=True)
+    news_item_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('news_items.id'), nullable=False)
+    channel: Mapped[str] = mapped_column(Text, nullable=False)
+    source_id: Mapped[str] = mapped_column(Text, nullable=False)
+    source_item_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    rank: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    source_position: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    filter_status: Mapped[str] = mapped_column(Text, nullable=False)
+    filter_reason: Mapped[str] = mapped_column(Text, nullable=False)
+    tags: Mapped[Any] = mapped_column(JSONB, nullable=False)
+    ai_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("filter_status IN ('kept','excluded','insufficient','failed')", name='ck_observation_filter_status'),
+        Index('ix_collection_observations_news_item_id', 'news_item_id'),
+        Index('ix_collection_observations_source_id', 'source_id'),
+        Index('ix_observations_item_source_time', 'news_item_id', 'source_id', 'observed_at'),
+    )
+
+
+collection_observations = CollectionObservation.__table__
+
 
 # 字段说明同时写入 PostgreSQL，数据库查看工具可直接显示。
 FIELD_COMMENTS = {'news_items': {'id': '资讯身份：按 URL 与标题生成 UUID5，不含来源；正文变化不改变身份。',
@@ -99,140 +126,200 @@ for table in (news_items, collection_observations):
         table.c[name].comment = description
 
 
-processing_runs = Table("processing_runs", metadata,
-    Column("id", Uuid, primary_key=True),
-    Column("status", Text, nullable=False),
-    Column("execution_version", Integer, nullable=False),
-    Column("lease_expires_at", DateTime(timezone=True), nullable=False),
-    Column("started_at", DateTime(timezone=True), nullable=False),
-    Column("finished_at", DateTime(timezone=True)),
-    Column("collected_at", DateTime(timezone=True)),
-    Column("config_snapshot", JSONB, nullable=False),
-    Column("summary", JSONB, nullable=False),
-    Column("source_results", JSONB, nullable=False, server_default="[]"),
-    Column("source_failures", JSONB, nullable=False, server_default="[]"),
-    CheckConstraint("status IN ('queued','running','success','partial','failed','cancelled')", name="ck_processing_run_status"),
-)
-processing_errors = Table("processing_errors", metadata,
-    Column("id", Uuid, primary_key=True),
-    Column("run_id", Uuid, ForeignKey("processing_runs.id"), nullable=False, index=True),
-    Column("occurred_at", DateTime(timezone=True), nullable=False),
-    Column("stage", Text, nullable=False),
-    Column("source_id", Text),
-    Column("item_positions", JSONB, nullable=False),
-    Column("error_type", Text, nullable=False),
-    Column("reason", Text, nullable=False),
-    Column("attempts", Integer, nullable=False),
-    Column("http_status", Integer),
-    Column("key", Text, nullable=False),
-)
+class ProcessingRun(Base):
+    __tablename__ = 'processing_runs'
 
-events = Table("events", metadata,
-    Column("id", Uuid, primary_key=True),
-    Column("seed_news_id", Uuid, ForeignKey("news_items.id"), nullable=False, unique=True),
-    Column("title", Text, nullable=False),
-    Column("identity", JSONB),
-    Column("settings", JSONB, nullable=False),
-    Column("created_at", DateTime(timezone=True), nullable=False),
-    Column("updated_at", DateTime(timezone=True), nullable=False),
-)
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    execution_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    lease_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    collected_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    config_snapshot: Mapped[Any] = mapped_column(JSONB, nullable=False)
+    summary: Mapped[Any] = mapped_column(JSONB, nullable=False)
+    source_results: Mapped[Any] = mapped_column(JSONB, nullable=False, server_default='[]')
+    source_failures: Mapped[Any] = mapped_column(JSONB, nullable=False, server_default='[]')
 
-event_news = Table("event_news", metadata,
-    Column("event_id", Uuid, ForeignKey("events.id"), primary_key=True),
-    Column("news_item_id", Uuid, ForeignKey("news_items.id"), primary_key=True),
-    Column("fingerprint", Text, primary_key=True),
-    Column("run_id", Uuid, ForeignKey("processing_runs.id"), nullable=False),
-    Column("analyzed_at", DateTime(timezone=True), nullable=False),
-    Column("evidence", JSONB, nullable=False),
-    Column("decision", JSONB, nullable=False),
-)
-
-task_outbox = Table("task_outbox", metadata,
-    Column("run_id", Uuid, ForeignKey("processing_runs.id"), primary_key=True,
-           comment="待投递运行的身份，与任务记录同一事务创建。"),
-    Column("available_at", DateTime(timezone=True), nullable=False, comment="允许再次投递的时间。"),
-    Column("pending_since", DateTime(timezone=True), nullable=False, server_default=func.now(),
-           comment="本轮等待领取的起点，投递不重置，显式恢复或租约回收时重置。"),
-    Column("dispatch_count", Integer, nullable=False, comment="投递尝试次数，包括发送失败。"),
-    Column("dispatch_attempts", Integer, nullable=False, server_default="0",
-           comment="本轮投递尝试次数，显式恢复时归零，租约回收不归零。"),
-    Column("last_dispatched_at", DateTime(timezone=True), comment="最近一次尝试发送到 Redis 的时间。"),
-    Column("last_error", Text, comment="最近投递异常类型；不保存连接地址或密码。"),
-    Index("ix_task_outbox_available_at", "available_at"),
-)
+    __table_args__ = (
+        CheckConstraint("status IN ('queued','running','success','partial','failed','cancelled')", name='ck_processing_run_status'),
+    )
 
 
-analysis_sessions = Table("analysis_sessions", metadata,
-    Column("id", Uuid, primary_key=True),
-    Column("run_id", Uuid, ForeignKey("processing_runs.id"), nullable=False, unique=True),
-    Column("status", Text, nullable=False),
-    Column("next_turn", Integer, nullable=False),
-    Column("resume_count", Integer, nullable=False),
-    Column("no_progress", Integer, nullable=False),
-    Column("started_at", DateTime(timezone=True), nullable=False),
-    Column("deadline_at", DateTime(timezone=True), nullable=False),
-    Column("expires_at", DateTime(timezone=True), nullable=False),
-    Column("finished_at", DateTime(timezone=True)),
-    Column("termination_reason", Text),
-    Column("context_summary", Text, nullable=False),
-    Column("evidence", JSONB, nullable=False),
-    Column("usage", JSONB, nullable=False),
-    Column("final_result", JSONB),
-    CheckConstraint("status IN ('running','success','partial','failed','cancelled')", name="ck_analysis_status"),
-)
+processing_runs = ProcessingRun.__table__
 
-analysis_messages = Table("analysis_messages", metadata,
-    Column("id", Uuid, primary_key=True),
-    Column("session_id", Uuid, ForeignKey("analysis_sessions.id"), nullable=False, index=True),
-    Column("turn_id", Uuid),
-    Column("sequence", Integer, nullable=False),
-    Column("role", Text, nullable=False),
-    Column("content", JSONB, nullable=False),
-    Column("created_at", DateTime(timezone=True), nullable=False),
-    UniqueConstraint("session_id", "sequence", name="uq_analysis_message_sequence"),
-)
 
-analysis_model_calls = Table("analysis_model_calls", metadata,
-    Column("id", Uuid, primary_key=True),
-    Column("session_id", Uuid, ForeignKey("analysis_sessions.id"), nullable=False, index=True),
-    Column("turn_id", Uuid, nullable=False),
-    Column("execution_version", Integer, nullable=False),
-    Column("model", Text),
-    Column("status", Text, nullable=False),
-    Column("request", JSONB, nullable=False),
-    Column("response", Text),
-    Column("usage", JSONB, nullable=False),
-    Column("reserved_tokens", Integer, nullable=False),
-    Column("started_at", DateTime(timezone=True), nullable=False),
-    Column("finished_at", DateTime(timezone=True)),
-    Column("duration_ms", Integer),
-    Column("error_type", Text),
-    CheckConstraint("status IN ('running','success','invalid','failed','interrupted')", name="ck_analysis_model_status"),
-)
+class ProcessingError(Base):
+    __tablename__ = 'processing_errors'
 
-analysis_tool_calls = Table("analysis_tool_calls", metadata,
-    Column("id", Uuid, primary_key=True),
-    Column("session_id", Uuid, ForeignKey("analysis_sessions.id"), nullable=False, index=True),
-    Column("turn_id", Uuid, nullable=False),
-    Column("model_call_id", Uuid, ForeignKey("analysis_model_calls.id"), nullable=False),
-    Column("position", Integer, nullable=False),
-    Column("name", Text, nullable=False),
-    Column("tool_version", Text, nullable=False, server_default="1"),
-    Column("arguments", JSONB, nullable=False),
-    Column("idempotency_key", Text, nullable=False),
-    Column("status", Text, nullable=False),
-    Column("attempts", Integer, nullable=False),
-    Column("execution_version", Integer),
-    Column("attempt_id", Uuid),
-    Column("reused", Integer, nullable=False),
-    Column("result", JSONB),
-    Column("started_at", DateTime(timezone=True)),
-    Column("finished_at", DateTime(timezone=True)),
-    Column("duration_ms", Integer),
-    Column("error_type", Text),
-    UniqueConstraint("session_id", "turn_id", "position", name="uq_analysis_tool_position"),
-    Index("ix_analysis_tool_cache", "session_id", "idempotency_key", "status"),
-    Index("uq_analysis_tool_running_key", "session_id", "idempotency_key", unique=True,
-          postgresql_where=text("status = 'running'")),
-    CheckConstraint("status IN ('pending','running','success','failed')", name="ck_analysis_tool_status"),
-)
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, nullable=False)
+    run_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('processing_runs.id'), nullable=False, index=True)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    stage: Mapped[str] = mapped_column(Text, nullable=False)
+    source_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    item_positions: Mapped[Any] = mapped_column(JSONB, nullable=False)
+    error_type: Mapped[str] = mapped_column(Text, nullable=False)
+    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False)
+    http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    key: Mapped[str] = mapped_column(Text, nullable=False)
+
+
+processing_errors = ProcessingError.__table__
+
+
+class Event(Base):
+    __tablename__ = 'events'
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, nullable=False)
+    seed_news_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('news_items.id'), nullable=False, unique=True)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    identity: Mapped[Any | None] = mapped_column(JSONB, nullable=True)
+    settings: Mapped[Any] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+events = Event.__table__
+
+
+class EventNews(Base):
+    __tablename__ = 'event_news'
+
+    event_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('events.id'), primary_key=True, nullable=False)
+    news_item_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('news_items.id'), primary_key=True, nullable=False)
+    fingerprint: Mapped[str] = mapped_column(Text, primary_key=True, nullable=False)
+    run_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('processing_runs.id'), nullable=False)
+    analyzed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    evidence: Mapped[Any] = mapped_column(JSONB, nullable=False)
+    decision: Mapped[Any] = mapped_column(JSONB, nullable=False)
+
+
+event_news = EventNews.__table__
+
+
+class TaskOutbox(Base):
+    __tablename__ = 'task_outbox'
+
+    run_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('processing_runs.id'), primary_key=True, comment='待投递运行的身份，与任务记录同一事务创建。', nullable=False)
+    available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, comment='允许再次投递的时间。')
+    pending_since: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), comment='本轮等待领取的起点，投递不重置，显式恢复或租约回收时重置。')
+    dispatch_count: Mapped[int] = mapped_column(Integer, nullable=False, comment='投递尝试次数，包括发送失败。')
+    dispatch_attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default='0', comment='本轮投递尝试次数，显式恢复时归零，租约回收不归零。')
+    last_dispatched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), comment='最近一次尝试发送到 Redis 的时间。', nullable=True)
+    last_error: Mapped[str | None] = mapped_column(Text, comment='最近投递异常类型；不保存连接地址或密码。', nullable=True)
+
+    __table_args__ = (
+        Index('ix_task_outbox_available_at', 'available_at'),
+    )
+
+
+task_outbox = TaskOutbox.__table__
+
+
+class AnalysisSession(Base):
+    __tablename__ = 'analysis_sessions'
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, nullable=False)
+    run_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('processing_runs.id'), nullable=False, unique=True)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    next_turn: Mapped[int] = mapped_column(Integer, nullable=False)
+    resume_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    no_progress: Mapped[int] = mapped_column(Integer, nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    deadline_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    termination_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    context_summary: Mapped[str] = mapped_column(Text, nullable=False)
+    evidence: Mapped[Any] = mapped_column(JSONB, nullable=False)
+    usage: Mapped[Any] = mapped_column(JSONB, nullable=False)
+    final_result: Mapped[Any | None] = mapped_column(JSONB, nullable=True)
+    plan_state: Mapped[Any | None] = mapped_column(JSONB, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("status IN ('running','success','partial','failed','cancelled')", name='ck_analysis_status'),
+    )
+
+
+analysis_sessions = AnalysisSession.__table__
+
+
+class AnalysisMessage(Base):
+    __tablename__ = 'analysis_messages'
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, nullable=False)
+    session_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('analysis_sessions.id'), nullable=False, index=True)
+    turn_id: Mapped[UUID | None] = mapped_column(Uuid, nullable=True)
+    sequence: Mapped[int] = mapped_column(Integer, nullable=False)
+    role: Mapped[str] = mapped_column(Text, nullable=False)
+    content: Mapped[Any] = mapped_column(JSONB, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint('session_id', 'sequence', name='uq_analysis_message_sequence'),
+    )
+
+
+analysis_messages = AnalysisMessage.__table__
+
+
+class AnalysisModelCall(Base):
+    __tablename__ = 'analysis_model_calls'
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, nullable=False)
+    session_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('analysis_sessions.id'), nullable=False, index=True)
+    turn_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
+    execution_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    model: Mapped[str | None] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    request: Mapped[Any] = mapped_column(JSONB, nullable=False)
+    response: Mapped[str | None] = mapped_column(Text, nullable=True)
+    usage: Mapped[Any] = mapped_column(JSONB, nullable=False)
+    reserved_tokens: Mapped[int] = mapped_column(Integer, nullable=False)
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error_type: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("status IN ('running','success','invalid','failed','interrupted')", name='ck_analysis_model_status'),
+    )
+
+
+analysis_model_calls = AnalysisModelCall.__table__
+
+
+class AnalysisToolCall(Base):
+    __tablename__ = 'analysis_tool_calls'
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, nullable=False)
+    session_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('analysis_sessions.id'), nullable=False, index=True)
+    turn_id: Mapped[UUID] = mapped_column(Uuid, nullable=False)
+    model_call_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('analysis_model_calls.id'), nullable=False)
+    position: Mapped[int] = mapped_column(Integer, nullable=False)
+    task_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    name: Mapped[str] = mapped_column(Text, nullable=False)
+    tool_version: Mapped[str] = mapped_column(Text, nullable=False, server_default='1')
+    arguments: Mapped[Any] = mapped_column(JSONB, nullable=False)
+    idempotency_key: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False)
+    execution_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    attempt_id: Mapped[UUID | None] = mapped_column(Uuid, nullable=True)
+    reused: Mapped[int] = mapped_column(Integer, nullable=False)
+    result: Mapped[Any | None] = mapped_column(JSONB, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    error_type: Mapped[str | None] = mapped_column(Text, nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint('session_id', 'turn_id', 'position', name='uq_analysis_tool_position'),
+        Index('ix_analysis_tool_cache', 'session_id', 'idempotency_key', 'status'),
+        Index('uq_analysis_tool_running_key', 'session_id', 'idempotency_key', unique=True, postgresql_where=text("status = 'running'")),
+        CheckConstraint("status IN ('pending','running','success','failed')", name='ck_analysis_tool_status'),
+    )
+
+
+analysis_tool_calls = AnalysisToolCall.__table__

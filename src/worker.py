@@ -49,7 +49,7 @@ async def execute_run(run_id, *, session_factory=None, transport=None, ai_client
                 await update_event(session_factory, run_id, row["config_snapshot"], ai_client)
             else:
                 await run_pipeline(run_id=run_id, session_factory=session_factory,
-                    transport=transport, ai_client=ai_client, prepared_snapshot=row["config_snapshot"])
+                    transport=transport, prepared_snapshot=row["config_snapshot"])
         except (RunInProgress, ExecutionLost):
             # 重复投递或任务已取消，由数据库状态决定结果。
             return

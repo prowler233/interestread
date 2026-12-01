@@ -251,7 +251,7 @@ async def _collect_search_source(client, settings, source, lock, queries, on_err
     return _CollectedSource(items=items, summary=summary, failure=failures[0] if failures else None)
 
 
-async def collect_result(settings: CrawlSettings | None = None, *, transport=None, on_error=None, search_queries=None, on_source=None, search_plan=None) -> CollectionResult:
+async def collect_result(settings: CrawlSettings | None = None, *, transport=None, on_error=None, search_queries=None, on_source=None) -> CollectionResult:
     """返回本轮可用资讯、最终失败及无可用条目的来源。"""
     settings = settings or CrawlSettings.load()
     sources = [source for source in settings.iter_sources() if source.enabled]
@@ -260,11 +260,6 @@ async def collect_result(settings: CrawlSettings | None = None, *, transport=Non
     for index, source in enumerate(sources):
         group = feeds if isinstance(source, RAJSource) else other_sources
         group.append((index, source))
-    # 固定来源优先领取，避免等待搜索词的来源占满共享采集任务。
-    def waits_for_plan(source):
-        return (search_plan is not None and source.adapter == "platforms"
-                and source.needs_query and not (source.query or "").strip())
-    other_sources.sort(key=lambda entry: waits_for_plan(entry[1]))
     results: dict[int, _CollectedSource] = {}
     opencli_lock = asyncio.Lock()
     async with httpx.AsyncClient(
@@ -277,8 +272,6 @@ async def collect_result(settings: CrawlSettings | None = None, *, transport=Non
                 if position > 0 and settings.interval:
                     await asyncio.sleep(settings.interval)
                 queries = search_queries
-                if waits_for_plan(source):
-                    queries, _ = await search_plan
                 if queries is not None and source.id in queries:
                     results[index] = await _collect_search_source(
                         client, settings, source, opencli_lock, queries[source.id], on_error)

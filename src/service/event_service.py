@@ -4,7 +4,7 @@ import hashlib
 from uuid import UUID, uuid4, uuid5, NAMESPACE_URL
 from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
-from src.ai_client import AISettings, create_ai_client, load_ai_connection
+from src.ai_client import AIClient, AISettings, load_ai_connection
 from src.db.tables import (
     events,
     event_news,
@@ -55,8 +55,8 @@ async def create_event(sessions, body, ai_settings=None):
                 "max_candidates": body.max_candidates, "deadline_seconds": body.deadline_seconds}
     if body.mode == "ai":
         if ai_settings is None:
-            from src.news.filter import load_filter_settings
-            ai_settings = load_filter_settings().ai
+            from config.agent_settings import load_agent_settings
+            ai_settings = load_agent_settings().ai
         settings["ai"] = ai_settings.model_dump(mode="json", exclude={"url", "api_key"})
     async with sessions.begin() as session:
         seed = (await session.execute(select(news_items).where(news_items.c.id == body.news_item_id))).mappings().one_or_none()
@@ -166,7 +166,7 @@ async def update_event(sessions, run_id, snapshot, client=None):
             if snapshot["mode"] == "ai" and client is None:
                 connection = load_ai_connection()
                 settings = AISettings(**snapshot["ai"], url=connection.url, api_key=connection.api_key)
-                client = create_ai_client(settings, prompt=PROMPT)
+                client = AIClient(settings, prompt=PROMPT)
             async with sessions() as session:
                 event = (await session.execute(select(events).where(events.c.id == event_id))).mappings().one()
                 seed = (await session.execute(select(news_items).where(

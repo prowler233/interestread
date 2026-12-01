@@ -3,7 +3,7 @@
 from pydantic import HttpUrl, TypeAdapter
 
 from config.crawl_settings import CrawlSettings
-from src.ai_client import AISettings
+from config.filter_settings import FilterSettings
 
 
 def snapshot_settings(crawl, settings):
@@ -11,20 +11,18 @@ def snapshot_settings(crawl, settings):
         "api_url": TypeAdapter(HttpUrl).validate_python(crawl.newsnow.api_url)})})
     snapshot = {
         "crawl": crawl.model_dump(mode="json", exclude={"newsnow": {"headers"}}),
-        "filter": settings.model_dump(mode="json", exclude={"ai": {"api_key", "url"}}),
-        "interests": settings.ai.read_interests() if settings.mode == "ai" else None,
-        "prompt": settings.ai.read_prompt() if settings.mode == "ai" else None,
+        "filter": settings.model_dump(mode="json"),
     }
     return snapshot
 
 def restore_settings(snapshot, crawl, settings):
+    if snapshot["filter"].keys() - FilterSettings.model_fields.keys():
+        raise ValueError("任务快照包含已移除的筛选配置，请按当前配置新建任务")
     restored_crawl = crawl.model_copy(update={key: TypeAdapter(CrawlSettings.model_fields[key].annotation).validate_python(value)
         for key, value in snapshot["crawl"].items()})
     restored_crawl.newsnow.headers = crawl.newsnow.headers
-    ai_data = {**snapshot["filter"]["ai"], "api_key": settings.ai.api_key, "url": settings.ai.url}
     restored = settings.model_copy(update={
-        **{k: v for k, v in snapshot["filter"].items() if k not in ("ai", "keyword")},
-        "ai": AISettings.model_validate(ai_data),
+        **snapshot["filter"],
         "keyword": type(settings.keyword).model_validate(snapshot["filter"]["keyword"]),
     })
     return restored_crawl, restored
