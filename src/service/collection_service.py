@@ -17,6 +17,8 @@ class SupplementaryCollection:
     def settings(self):
         # 业务来源沿用快照；请求头凭据不持久化，执行时从服务器安全配置读取。
         crawl = CrawlSettings.model_validate(self.store.snapshot["collection"])
+        if self.store.owner_id is not None:
+            crawl = crawl.model_copy(update={"platforms": crawl.platforms.model_copy(update={"enabled": False})})
         current = CrawlSettings.load()
         return crawl.model_copy(update={"newsnow": crawl.newsnow.model_copy(
             update={"headers": current.newsnow.headers})})
@@ -66,7 +68,7 @@ class SupplementaryCollection:
             reason="Agent 补采关键词筛选") for i, item in enumerate(items)]
         accepted = [item for item, outcome in zip(items, outcomes) if outcome.status == "kept"]
         output = {"collection_run_id": str(run_id), "query": args.query,
-            "items": [{"news_item_id": str(item_identity(item)), "url": str(item.url),
+            "items": [{"news_item_id": str(item_identity(item, store.owner_id)), "url": str(item.url),
                 "title": item.title[:1000], "source_excerpt": item.source_excerpt[:500],
                 "content": item.content[:1500]} for item in accepted[:20]],
             "failures": [{"source_id": failure.source_id, "error_type": failure.error_type}

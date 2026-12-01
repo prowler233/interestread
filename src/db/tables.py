@@ -18,10 +18,50 @@ class Base(DeclarativeBase):
 metadata = Base.metadata
 
 
+class User(Base):
+    """账户基础资料；密码只保存带随机盐的派生哈希。"""
+    __tablename__ = 'users'
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    username: Mapped[str] = mapped_column(Text, nullable=False, unique=True)
+    password_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+users = User.__table__
+
+
+class UserSession(Base):
+    """可撤销的用户会话；数据库不保存原始访问令牌。"""
+    __tablename__ = 'user_sessions'
+
+    token_hash: Mapped[str] = mapped_column(Text, primary_key=True)
+    user_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('users.id', ondelete='CASCADE'), nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+
+
+user_sessions = UserSession.__table__
+
+
+class UserPreferences(Base):
+    """个人业务偏好与系统配置分开持久化。"""
+    __tablename__ = 'user_preferences'
+
+    user_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('users.id', ondelete='CASCADE'), primary_key=True)
+    preferences: Mapped[Any] = mapped_column(JSONB, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+user_preferences = UserPreferences.__table__
+
+
 class NewsItem(Base):
     __tablename__ = 'news_items'
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, nullable=False)
+    owner_id: Mapped[UUID | None] = mapped_column(Uuid, ForeignKey('users.id'), nullable=True, index=True)
     title: Mapped[str] = mapped_column(Text, nullable=False)
     url: Mapped[str] = mapped_column(Text, nullable=False)
     channel: Mapped[str] = mapped_column(Text, nullable=False)
@@ -85,7 +125,7 @@ collection_observations = CollectionObservation.__table__
 
 
 # 字段说明同时写入 PostgreSQL，数据库查看工具可直接显示。
-FIELD_COMMENTS = {'news_items': {'id': '资讯身份：按 URL 与标题生成 UUID5，不含来源；正文变化不改变身份。',
+FIELD_COMMENTS = {'news_items': {'id': '用户范围内按 URL 与标题生成 UUID5；系统范围保留既有身份。',
                 'title': '来源提供的标题。',
                 'url': '资讯链接；与标题共同确定身份。',
                 'channel': '最近一次观察的采集渠道：newsnow、feed 或 opencli。',
@@ -130,6 +170,7 @@ class ProcessingRun(Base):
     __tablename__ = 'processing_runs'
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, nullable=False)
+    owner_id: Mapped[UUID | None] = mapped_column(Uuid, ForeignKey('users.id'), nullable=True, index=True)
     status: Mapped[str] = mapped_column(Text, nullable=False)
     execution_version: Mapped[int] = mapped_column(Integer, nullable=False)
     lease_expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -172,6 +213,7 @@ class Event(Base):
     __tablename__ = 'events'
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, nullable=False)
+    owner_id: Mapped[UUID | None] = mapped_column(Uuid, ForeignKey('users.id'), nullable=True, index=True)
     seed_news_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('news_items.id'), nullable=False, unique=True)
     title: Mapped[str] = mapped_column(Text, nullable=False)
     identity: Mapped[Any | None] = mapped_column(JSONB, nullable=True)

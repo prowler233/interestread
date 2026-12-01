@@ -33,12 +33,14 @@ class AnalysisStore:
         self.session_id = uuid5(NAMESPACE_URL, f"{run_id}:analysis")
         self.snapshot = snapshot
         self.limits = snapshot["limits"]
+        self.owner_id = None
 
     @asynccontextmanager
     async def transaction(self):
         """开启写事务并核对执行权版本，防止旧执行者提交结果。"""
         async with self.sessions.begin() as session:
-            await guard(session, self.run_id, self.version)
+            run = await guard(session, self.run_id, self.version)
+            self.owner_id = run["owner_id"]
             yield session
 
     async def state(self, session=None):
@@ -395,7 +397,7 @@ class AnalysisStore:
             state = await self.state(session)
             evidence = dict(state["evidence"])
             for item in items:
-                key = str(item_identity(item))
+                key = str(item_identity(item, self.owner_id))
                 saved = dict(evidence.get(key, {"title": item.title, "url": str(item.url), "texts": []}))
                 saved["snapshot"] = item.model_dump(mode="json")
                 evidence[key] = saved

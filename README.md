@@ -99,7 +99,7 @@ task_type 可省略，使用 config/task.yaml 中的 default_task_type，默认 
 用户选择的 `task_type`、后端确定的 `resolved_mode` 和选择原因保存到配置快照的 `execution` 中；创建、状态、列表及恢复接口返回这两个字段。重复提交和恢复沿用已保存的选择。请求字段统一为 task_type，不接受旧的 mode 字段；事件接口的 mode: ai/rules 仍表示事件判定方法。
 
 不接受来源 URL、OpenCLI 命令、凭据或文件路径。
-请求允许覆盖的参数优先于环境变量，再优先于 YAML、默认值；覆盖只对本轮生效，不改写配置文件。
+个人任务的业务参数按请求 > 个人数据库偏好 > 环境变量 > YAML > 默认值覆盖；系统任务没有个人偏好层。覆盖只对本轮生效，不改写配置文件；模型凭据、提示词和执行上限不接受个人覆盖。
 AI 模式仍需先在服务器配置模型与凭据，API 不接收模型密钥。
 run_id 可用作客户端幂等 ID：重复 ID 返回已有任务，忽略新请求中的业务参数；要重新执行请使用新 ID。
 
@@ -281,9 +281,62 @@ TASK_QUEUE_LOW_WATERMARK=500
 
 `TASK_WORKER_CONCURRENCY` 控制每个 Celery worker 同时执行的任务数，默认 1。修改后要重启 worker。
 
-启用后，所有 /api 业务接口必须带 Authorization: Bearer <API_KEY>，Swagger 中使用 Authorize 输入密钥。
+启用后，任务、资讯、事件及分析追踪接口必须带 Bearer 凭据：用户登录令牌进入该用户的个人范围，共享 API_KEY 仅进入系统范围；共享密钥不能读取个人数据。Swagger 中使用 Authorize 输入相应凭据。下述个人账户接口只接受用户会话。
 /docs、OpenAPI 模式说明及健康检查不要求密钥，不包含运行配置或凭据。
-未启用认证时不要求密钥；启用却未设置 API_KEY 时服务拒绝启动。
+未启用认证时，无凭据访问只进入系统范围，携带有效用户令牌仍进入个人范围；无效/过期令牌返回 401，不退回匿名访问。启用却未设置 API_KEY 时服务拒绝启动。
+
+## 用户账户、数据隔离与个人配置
+
+账户与个人配置使用 PostgreSQL 保存。迁移 `20261201_13` 新增 `users`、`user_sessions`、`user_preferences`；`20261201_14` 为任务、资讯和事件增加 `owner_id`。已有数据的归属为空，保留在独立系统范围，不自动分配给新注册用户。API 启动自动迁移，也可执行 `uv run alembic upgrade head`。存在个人业务数据时，新迁移禁止降级移除隔离字段，避免把个人数据变为共享数据。
+
+在 `.env` 设置 `API_REGISTRATION_ENABLED=true` 后开放注册，默认关闭；关闭注册不影响已有用户登录。`API_SESSION_TTL_SECONDS` 控制会话有效期，默认 86400 秒，可配置 300～2592000 秒，修改不改变已有会话的过期时间。
+
+| 方法 | 路径 | 认证与行为 |
+|---|---|---|
+| POST | /api/auth/register | 无需令牌；注册开关开启时创建用户，成功返回 201，重名返回 409 |
+| POST | /api/auth/login | 无需令牌；正确凭据换取访问令牌和过期时间，错误返回 401 |
+| POST | /api/auth/logout | 用户 Bearer 令牌；撤销当前会话，返回 204，不影响其他登录会话 |
+| GET | /api/me | 用户 Bearer 令牌；返回当前用户 ID、用户名及创建时间 |
+| GET | /api/me/preferences | 用户 Bearer 令牌；读取本人的个人配置，未设置字段返回 null |
+| PUT | /api/me/preferences | 用户 Bearer 令牌；整体替换本人的配置，传 `{}` 清空个人覆盖 |
+
+注册和登录请求均为 `{"username":"alice","password":"自行设置至少12字符的密码"}`。用户名为 3～64 个 ASCII 字母、数字、下划线、点或连字符，首位为字母或数字，统一转小写；密码为 12～256 字符。密码使用随机盐及 PBKDF2-SHA256 派生保存，随机会话令牌仅在登录响应中返回，数据库只保存其 SHA256 摘要；过期、撤销或账户停用后返回 401。密码派生在线程中执行，不阻塞异步 HTTP 循环。
+
+登录返回 `access_token`、`token_type=bearer` 和 `expires_at`，访问个人接口时使用 `Authorization: Bearer <access_token>`。个人配置请求示例：
+
+```json
+{
+  "default_task_type": "workflow",
+  "source_ids": ["rss-huggingface"],
+  "keyword": {"include": ["agent -> AI"], "exclude": ["广告"]}
+}
+```
+
+配置所属用户从会话确定，不接收 `user_id`、模型密钥或其他系统字段；保存不会改写 YAML。创建 Workflow 时校验合并后的来源选择属于当前启用且允许使用的来源；保存个人选择本身不授予权限。统一来源目录和细分授权仍在下一阶段实现。
+
+任务、资讯与观察、事件、分析结果/错误/追踪及 Agent 查询工具均按用户限制访问；跨用户详情、取消、恢复及任务 ID 冲突返回 404，不返回他人记录。资讯身份在用户范围内按 URL + 标题生成，同一用户去重，不同用户互不覆盖正文和标签；事件种子也因资讯身份隔离而独立。后台执行与 Agent 补采从父任务数据库记录恢复归属，最终引用的新证据同事务写入对应用户范围。Redis 继续按分析会话隔离缓存。
+
+个人偏好在创建任务时生效：`default_task_type` 决定缺省模式，`source_ids` 和 `keyword` 只作用于 Workflow；Agent 不继承 Workflow 来源选择和关键词，而使用本任务全部允许来源。请求显式指定的模式、来源或关键词优先；空关键词列表可用于清空个人筛选，偏好字段 null 表示回退系统配置。合并后的配置和提示词保存为任务快照，后续修改个人配置或恢复任务不改变已创建任务；重复 run_id 在同一用户内返回原任务，跨用户不复用。
+
+服务器 OpenCLI 可能使用私有浏览器登录态。在设备绑定与来源授权完成前，普通用户的 Workflow 和 Agent 均不开放服务器 OpenCLI，仅可使用启用的 NewsNow 与 Feed 来源；个人配置不能解除这一限制。系统范围保留服务端受控采集能力。
+
+### 全局文件与个人数据库的边界
+
+| 内容 | 保存位置 | 覆盖与约束 |
+|---|---|---|
+| PostgreSQL/Redis 连接、共享 API 密钥、模型连接及密钥 | `.env` / 部署环境变量 | 仅服务端读取，不进入个人偏好或任务快照 |
+| 采集超时/重试/并发、NewsNow 固定目录、默认 RSS、系统来源开关及静态 OpenCLI 设置 | `config/crawl.yaml`，安全连接项用环境变量 | 用户只能选允许来源，不能提交任意 URL 或命令；来源管理后续扩展 |
+| 默认关键词与查询词拆分限制 | `config/filter.yaml` | 个人/请求可覆盖关键词；拆分限制保持系统设置 |
+| 默认运行模式 | `config/task.yaml` | 请求 > 个人 `default_task_type` > 系统环境/YAML/默认值 |
+| 模型、Agent 预算/超时/上下文、通用和阶段提示词 | `config/agent.yaml`、`config/prompts/`，连接密钥用环境变量 | 属于系统执行策略，不接受个人偏好覆盖 |
+| 注册开关、会话时长、worker 与 Outbox 投递策略 | `.env` / 部署环境变量 | 系统配置，不是个人订阅周期 |
+| 用户默认模式、Workflow 来源选择、包含/排除关键词 | PostgreSQL `user_preferences` | 按当前会话用户保存；只影响新任务，不修改全局文件 |
+| 用户身份、会话、个人任务及证据 | PostgreSQL 业务表及归属关系 | 身份由认证决定，客户端不能指定 owner_id |
+| 后续订阅周期、来源授权、设备绑定 | 后续个人业务表（尚未实现） | 不写共享 YAML；平台登录态留在本地环境 |
+
+系统示例配置可提交，实际 `.env` 和本地 YAML 不提交。个人选择与来源执行授权分开，不能把“勾选来源”解释为“获得平台账户访问权”。
+
+专项验证：`uv run python -m unittest discover -s tests -p test_accounts.py -v` 与 `uv run python -m unittest discover -s tests -p test_multiuser.py -v`。后者覆盖两用户及系统范围、跨用户操作、配置覆盖、后台采集、事件候选/工具、Agent 补采中断恢复及引用归属；使用隔离 PostgreSQL/Redis、模拟模型和来源，不调用外部模型或登录平台。
 
 ## 任务与持久化
 
@@ -444,7 +497,7 @@ exclude 只作用于关键词采集模式，命中后优先排除，不进入分
 
 筛选结束后、最终入库前，按排除理由统计 `excluded` 条数，写入本轮 `summary.excluded_by_reason`，通过 `GET /runs/{run_id}` 查看。`excluded` 不逐条写资讯主表或采集观察记录，新运行的结果接口也不返回其逐条明细。其余解析有效的候选（kept、insufficient、failed）仍更新资讯主表和采集观察记录。解析失败的数据保存错误原因和来源位置，不保存整份原始 HTTP 响应。原始凭据和请求头不入库。
 
-news_items 集中保存当前完整资讯，不同来源的相同 URL + 标题共用身份。正文、摘要等取最新非空内容，较旧执行结果不会覆盖更新的主表信息；来源字段标示最近一次观察，具体来源追踪见采集补充记录。采集补充记录通过 news_item_id 关联主表。URL 或标题变化会产生新身份，正文及排名变化不会改变身份。同一身份允许同轮多个来源或多轮采集记录。
+news_items 在各用户范围内保存当前完整资讯，同一范围内不同来源的相同 URL + 标题共用身份。正文、摘要等取最新非空内容，较旧执行结果不会覆盖更新的主表信息；来源字段标示最近一次观察，具体来源追踪见采集补充记录。采集补充记录通过 news_item_id 关联主表。URL 或标题变化会产生新身份，正文及排名变化不会改变身份。同一身份允许同轮多个来源或多轮采集记录，个人范围与系统范围互不覆盖。
 
 查看和后续分析直接查询 news_items，使用 filter_status = 'kept' 取得当前保留资讯；load_news_item() 返回一条完整记录。load_collection_result() 仍只返回保留资讯；load_run() 同时返回所有候选的筛选结果和本轮统计。
 

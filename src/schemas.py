@@ -3,7 +3,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 from config.filter_settings import KeywordSettings
 from config.task_settings import ExecutionMode
@@ -15,6 +15,57 @@ from src.news.filter import FilterOutcome
 RunStatus = Literal["queued", "running", "success", "partial", "failed", "cancelled"]
 ResolvedMode = Literal["workflow", "agent"]
 FilterStatus = Literal["kept", "excluded", "insufficient", "failed"]
+
+
+class AccountCredentials(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    username: str = Field(min_length=3, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+    password: SecretStr = Field(min_length=12, max_length=256)
+
+    @field_validator("username")
+    @classmethod
+    def normalize_username(cls, value):
+        return value.lower()
+
+
+class UserRead(BaseModel):
+    id: UUID
+    username: str
+    created_at: datetime
+
+
+class SessionRead(BaseModel):
+    access_token: str = Field(repr=False)
+    token_type: Literal["bearer"] = "bearer"
+    expires_at: datetime
+
+
+class UserPreferencesBody(BaseModel):
+    """仅保存个人选择；未设置的字段不覆盖未来任务的系统默认值。"""
+    model_config = ConfigDict(extra="forbid")
+    default_task_type: ExecutionMode | None = None
+    source_ids: list[str] | None = Field(default=None, min_length=1, max_length=200)
+    keyword: KeywordSettings | None = None
+
+    @field_validator("source_ids")
+    @classmethod
+    def validate_sources(cls, value):
+        if value is None:
+            return value
+        if any(not source.strip() or len(source) > 200 for source in value):
+            raise ValueError("来源 ID 不能为空或超过 200 字符")
+        return list(dict.fromkeys(source.strip() for source in value))
+
+    @field_validator("keyword")
+    @classmethod
+    def validate_keyword(cls, value):
+        if value is not None:
+            if len(value.include) + len(value.exclude) > 200 or any(
+                    not word.strip() or len(word) > 512 for word in value.include + value.exclude):
+                raise ValueError("关键词最多 200 条，每条必须为 1～512 字符")
+            value.groups()
+        return value
+
 
 class RunCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")

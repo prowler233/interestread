@@ -41,8 +41,8 @@ class CandidateCache:
                 return CandidateBatch.model_validate_json(values[-1])
         return await self._call(write)
 
-    async def items(self):
-        return {str(item_identity(item)): item for batch in (await self.batches()).values() for item in batch.items}
+    async def items(self, *, owner_id=None):
+        return {str(item_identity(item, owner_id)): item for batch in (await self.batches()).values() for item in batch.items}
 
     async def clear(self):
         await self._call(lambda client: client.delete(self.prefix))

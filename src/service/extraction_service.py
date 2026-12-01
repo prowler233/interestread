@@ -24,7 +24,7 @@ from src.news.filter import build_search_queries, filter_items, load_filter_sett
 from config.snapshot_settings import restore_settings, snapshot_settings
 from src.schemas import PipelineResult
 from src.db.save_run_results import finish_run
-from src.service.run_service import begin_run, get_run_record, maintain_run_lease, load_run, mark_terminated, require_run, submit_run
+from src.service.run_service import begin_run, get_run_execution, get_run_record, maintain_run_lease, load_run, mark_terminated, require_run, submit_run
 
 logger = logging.getLogger(__name__)
 
@@ -50,16 +50,31 @@ def require_workflow_mode(snapshot):
         raise ValueError("已保存的资讯查找模式无效")
 
 
-def prepare_run(body):
+def prepare_run(body, preferences=None, *, owner_id=None):
+    """业务参数按请求 > 个人偏好 > 环境 > YAML > 默认值合并，系统执行限制不开放个人覆盖。"""
+    preferences = preferences or {}
+    if hasattr(preferences, "model_dump"):
+        preferences = preferences.model_dump(exclude_none=True)
     from_default = body.task_type is None
-    task_type = TaskSettings.load().default_task_type if from_default else body.task_type
+    task_type = (preferences.get("default_task_type") or TaskSettings.load().default_task_type) if from_default else body.task_type
     # 补齐默认模式后重新校验模式所需参数，避免缺少 question 时偷偷切换流程。
     body = type(body).model_validate({**body.model_dump(), "task_type": task_type})
     selection = select_news_mode(task_type, from_default=from_default)
+    if from_default and preferences.get("default_task_type"):
+        selection["mode_reason"] = "使用个人默认执行方式"
     if selection["resolved_mode"] == "agent":
         from config.agent_settings import load_agent_snapshot
-        return {"execution": selection, "analysis": load_agent_snapshot(body.question)}
+        analysis = load_agent_snapshot(body.question)
+        if owner_id is not None:
+            # 服务器 OpenCLI 可能复用私有登录态；设备及来源授权完成前不对普通用户开放。
+            analysis["collection"]["platforms"]["enabled"] = False
+        return {"execution": selection, "analysis": analysis}
+    body = type(body).model_validate({**body.model_dump(), **{
+        field: preferences[field] for field in ("source_ids", "keyword")
+        if getattr(body, field) is None and preferences.get(field) is not None}})
     crawl = CrawlSettings.load()
+    if owner_id is not None:
+        crawl = crawl.model_copy(update={"platforms": crawl.platforms.model_copy(update={"enabled": False})})
     if body.source_ids is not None:
         selected = set(body.source_ids)
         allowed = {s.id for s in crawl.iter_sources() if s.enabled}
@@ -86,17 +101,22 @@ class InvalidRunSettings(ValueError):
     """任务请求参数或服务器业务配置未通过校验。"""
 
 
-async def schedule_extraction(sessions, body):
+async def schedule_extraction(sessions, body, *, owner_id=None):
     if body.run_id is not None:
-        existing = await get_run_record(sessions, body.run_id)
+        existing = await get_run_record(sessions, body.run_id, owner_id=owner_id)
         if existing is not None:
             return existing
     try:
-        snapshot = await asyncio.to_thread(prepare_run, body)
+        if owner_id is None:
+            snapshot = await asyncio.to_thread(prepare_run, body)
+        else:
+            from src.service.account_service import get_preferences
+            preferences = await get_preferences(sessions, owner_id)
+            snapshot = await asyncio.to_thread(prepare_run, body, preferences, owner_id=owner_id)
     except (ValueError, OSError, YAMLError):
         raise InvalidRunSettings from None
-    run_id = await submit_run(sessions, snapshot, body.run_id)
-    return await require_run(sessions, run_id)
+    run_id = await submit_run(sessions, snapshot, body.run_id, owner_id=owner_id)
+    return await require_run(sessions, run_id, owner_id=owner_id)
 
 
 async def run_pipeline(crawl_settings=None, filter_settings=None, *, run_id=None,
@@ -131,6 +151,8 @@ async def run_pipeline(crawl_settings=None, filter_settings=None, *, run_id=None
         failures = RunFailureRecorder(session_factory, run_id, version)
         require_workflow_mode(snapshot)
         crawl, settings = restore_settings(snapshot, crawl, settings)
+        execution = await get_run_execution(session_factory, run_id)
+        owner_id = execution["owner_id"]
         check_active = await cleanup.enter_async_context(
             maintain_run_lease(session_factory, run_id, version)
         )
@@ -144,7 +166,7 @@ async def run_pipeline(crawl_settings=None, filter_settings=None, *, run_id=None
         summary["execution"] = timing
         logger.info(json.dumps({"event": "statistics", "run_id": str(run_id), **summary}, ensure_ascii=False))
         stage = "enrich"
-        accepted, enrichment_summary = await enrich_news(collected, outcomes, enrich, failures.report)
+        accepted, enrichment_summary = await enrich_news(collected, outcomes, enrich, failures.report, owner_id=owner_id)
         stage = "statistics"
         errors, error_store_failed = await failures.summarize()
         result = build_run_result(

@@ -88,10 +88,10 @@ async def mark_terminated(sessions, run_id, version, status):
         await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
             status=status, finished_at=now()))
 
-async def cancel_run(sessions, run_id):
+async def cancel_run(sessions, run_id, *, owner_id=None):
     async with sessions.begin() as session:
         row = (await session.execute(select(processing_runs).where(
-            processing_runs.c.id == run_id).with_for_update())).mappings().one_or_none()
+            processing_runs.c.id == run_id, processing_runs.c.owner_id == owner_id).with_for_update())).mappings().one_or_none()
         if not row or row["status"] not in ("queued", "running"):
             return False
         error = ProcessingError(stage="run", error_type="Cancelled",
@@ -113,6 +113,7 @@ async def cancel_run(sessions, run_id):
 
 
 async def load_run(sessions, run_id):
+    """内部按已授权任务 ID 读取结果；HTTP 入口先通过 require_run 检查归属。"""
     async with sessions() as session:
         run = (await session.execute(select(processing_runs).where(
             processing_runs.c.id == run_id))).mappings().one_or_none()
@@ -133,24 +134,29 @@ async def load_run(sessions, run_id):
         errors=await errors_for(sessions, run_id), summary=run["summary"])
 
 
-async def submit_run(sessions, snapshot, run_id=None):
+async def submit_run(sessions, snapshot, run_id=None, *, owner_id=None):
     run_id = run_id or uuid4()
     async with sessions.begin() as session:
         timestamp = now()
         created = (await session.execute(pg_insert(processing_runs).values(
-            id=run_id, status="queued", execution_version=0,
+            id=run_id, owner_id=owner_id, status="queued", execution_version=0,
             started_at=timestamp, lease_expires_at=timestamp,
             config_snapshot=snapshot, summary={}
         ).on_conflict_do_nothing().returning(processing_runs.c.id))).scalar_one_or_none()
         if created is not None:
             await session.execute(pg_insert(task_outbox).values(
                 run_id=run_id, available_at=timestamp, pending_since=timestamp, dispatch_count=0))
+        else:
+            existing_owner = (await session.execute(select(processing_runs.c.owner_id).where(
+                processing_runs.c.id == run_id))).scalar_one()
+            if existing_owner != owner_id:
+                raise RunNotFound(run_id)
     return run_id
 
-async def resume_run(sessions, run_id):
+async def resume_run(sessions, run_id, *, owner_id=None):
     async with sessions.begin() as session:
         row = (await session.execute(select(processing_runs).where(
-            processing_runs.c.id == run_id).with_for_update())).mappings().one_or_none()
+            processing_runs.c.id == run_id, processing_runs.c.owner_id == owner_id).with_for_update())).mappings().one_or_none()
         if row is None:
             return "missing"
         if row["status"] == "queued":
@@ -210,9 +216,9 @@ def _run_query():
     ).outerjoin(task_outbox)
 
 
-async def get_run_record(sessions, run_id):
+async def get_run_record(sessions, run_id, *, owner_id=None):
     async with sessions() as session:
-        query = _run_query().where(processing_runs.c.id == run_id)
+        query = _run_query().where(processing_runs.c.id == run_id, processing_runs.c.owner_id == owner_id)
         row = (await session.execute(query)).mappings().one_or_none()
     return dict(row) if row is not None else None
 
@@ -224,15 +230,18 @@ async def get_run_status(sessions, run_id):
 
 
 async def get_run_execution(sessions, run_id):
+    """后台调度内部读取；执行者从数据库恢复归属，不信任模型或客户端身份字段。"""
     async with sessions() as session:
-        query = select(processing_runs.c.status, processing_runs.c.config_snapshot).where(
+        query = select(processing_runs.c.status, processing_runs.c.config_snapshot, processing_runs.c.owner_id).where(
             processing_runs.c.id == run_id,
         )
         return (await session.execute(query)).mappings().one_or_none()
 
 
-async def list_run_records(sessions, *, status, limit, offset):
-    conditions = [] if status is None else [processing_runs.c.status == status]
+async def list_run_records(sessions, *, status, limit, offset, owner_id=None):
+    conditions = [processing_runs.c.owner_id == owner_id]
+    if status is not None:
+        conditions.append(processing_runs.c.status == status)
     query = _run_query().where(*conditions).order_by(processing_runs.c.started_at.desc(), processing_runs.c.id)
     count = select(func.count()).select_from(processing_runs).where(*conditions)
     return await fetch_page(sessions, query, count, limit=limit, offset=offset)
@@ -346,33 +355,33 @@ class RunCannotCancel(RuntimeError):
     """任务已经结束。"""
 
 
-async def require_run(sessions, run_id):
-    row = await get_run_record(sessions, run_id)
+async def require_run(sessions, run_id, *, owner_id=None):
+    row = await get_run_record(sessions, run_id, owner_id=owner_id)
     if row is None:
         raise RunNotFound(run_id)
     return row
 
 
-async def get_completed_result(sessions, run_id):
-    row = await require_run(sessions, run_id)
+async def get_completed_result(sessions, run_id, *, owner_id=None):
+    row = await require_run(sessions, run_id, owner_id=owner_id)
     if row["status"] in ("queued", "running"):
         raise RunResultUnavailable("任务尚未结束，请继续查询状态")
     if row["resolved_mode"] == "agent":
         from src.service.analysis_service import analysis_result
-        return await analysis_result(sessions, run_id, run=row)
+        return await analysis_result(sessions, run_id, run=row, owner_id=owner_id)
     result = await load_run(sessions, run_id)
     if result is None:
         raise RunResultUnavailable("任务已恢复执行，请继续查询状态")
     return result
 
 
-async def get_run_failures(sessions, run_id, *, limit, offset):
-    await require_run(sessions, run_id)
+async def get_run_failures(sessions, run_id, *, limit, offset, owner_id=None):
+    await require_run(sessions, run_id, owner_id=owner_id)
     return await list_failures(sessions, run_id, limit=limit, offset=offset)
 
 
-async def request_cancellation(sessions, run_id):
-    row = await require_run(sessions, run_id)
-    if row["status"] != "cancelled" and not await cancel_run(sessions, run_id):
+async def request_cancellation(sessions, run_id, *, owner_id=None):
+    row = await require_run(sessions, run_id, owner_id=owner_id)
+    if row["status"] != "cancelled" and not await cancel_run(sessions, run_id, owner_id=owner_id):
         raise RunCannotCancel(run_id)
-    return await require_run(sessions, run_id)
+    return await require_run(sessions, run_id, owner_id=owner_id)

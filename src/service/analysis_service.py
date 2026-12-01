@@ -46,7 +46,9 @@ def build_analysis_hooks(limits):
 
 def build_analysis_tools(sessions, store=None):
     """在业务服务组装首批工具，循环本身不依赖资讯或事件业务。"""
-    registries = (NewsTools(sessions, store if store and store.snapshot.get("collection") is not None else None), EventTools(sessions))
+    owner_id = store.owner_id if store else None
+    registries = (NewsTools(sessions, store if store and store.snapshot.get("collection") is not None else None,
+                            owner_id=owner_id), EventTools(sessions, owner_id=owner_id))
     if store is not None and store.snapshot.get("collection") is not None:
         for registry in registries:
             for tool in registry.tools.values():
@@ -126,19 +128,19 @@ async def execute_analysis(sessions, run_id, snapshot, *, client=None, tools=Non
         raise
 
 
-async def analysis_state(sessions, run_id):
-    await require_run(sessions, run_id)
+async def analysis_state(sessions, run_id, *, owner_id=None):
+    await require_run(sessions, run_id, owner_id=owner_id)
     async with sessions() as session:
         row = (await session.execute(select(analysis_sessions).where(
             analysis_sessions.c.run_id == run_id))).mappings().one_or_none()
     return dict(row) if row else None
 
 
-async def analysis_result(sessions, run_id, *, run=None):
-    run = run or await require_run(sessions, run_id)
+async def analysis_result(sessions, run_id, *, run=None, owner_id=None):
+    run = run or await require_run(sessions, run_id, owner_id=owner_id)
     if run["status"] in ("queued", "running"):
         raise RunResultUnavailable("分析尚未结束，请继续查询状态")
-    state = await analysis_state(sessions, run_id)
+    state = await analysis_state(sessions, run_id, owner_id=owner_id)
     return AnalysisResult(run_id=run_id, analysis_session_id=state["id"] if state else None,
         status=run["status"], analysis=state["final_result"] if state and run["status"] in ("success", "partial") else None,
         sources=run["summary"].get("sources", []),
@@ -146,8 +148,8 @@ async def analysis_result(sessions, run_id, *, run=None):
         usage=state["usage"] if state else {})
 
 
-async def analysis_trace(sessions, run_id, kind, *, limit, offset):
-    state = await analysis_state(sessions, run_id)
+async def analysis_trace(sessions, run_id, kind, *, limit, offset, owner_id=None):
+    state = await analysis_state(sessions, run_id, owner_id=owner_id)
     if not state or state["expires_at"] <= now():
         return {"items": [], "total": 0, "limit": limit, "offset": offset,
                 "expired": bool(state), "analysis_session_id": state["id"] if state else None}

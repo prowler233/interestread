@@ -9,6 +9,8 @@ class APISettings(BaseSettings):
     model_config = SettingsConfigDict(env_file=ENV_FILE, env_prefix="API_", extra="ignore", hide_input_in_errors=True)
     auth_enabled: bool = False
     key: SecretStr = SecretStr("")
+    registration_enabled: bool = False
+    session_ttl_seconds: int = Field(default=86400, ge=300, le=2592000)
 
     @model_validator(mode="after")
     def require_key(self):

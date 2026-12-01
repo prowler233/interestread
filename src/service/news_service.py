@@ -5,7 +5,7 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db.database import fetch_page
-from src.db.tables import collection_observations, news_items
+from src.db.tables import collection_observations, news_items, processing_runs
 from src.news.filter import FilterOutcome
 from src.news.parse import NewsItem
 
@@ -37,15 +37,16 @@ async def load_filter_outcomes(session: AsyncSession, run_id: UUID) -> list[Filt
         identity=str(row["news_item_id"]) if row["filter_status"] == "kept" else None) for row in rows]
 
 
-async def load_news_item(session: AsyncSession, news_item_id: UUID) -> dict | None:
+async def load_news_item(session: AsyncSession, news_item_id: UUID, *, owner_id=None) -> dict | None:
     """查看及后续分析的完整资讯入口，不需要连接采集记录表。"""
-    row = (await session.execute(select(news_items).where(news_items.c.id == news_item_id))).mappings().one_or_none()
+    row = (await session.execute(select(news_items).where(news_items.c.id == news_item_id,
+        news_items.c.owner_id == owner_id))).mappings().one_or_none()
     return dict(row) if row is not None else None
 
 
 async def list_news(sessions, *, status, source_id, q, limit, offset, search_field="title",
-                    published_after=None, published_before=None, exclude_ids=None):
-    conditions = []
+                    published_after=None, published_before=None, exclude_ids=None, owner_id=None):
+    conditions = [news_items.c.owner_id == owner_id]
     if exclude_ids:
         conditions.append(news_items.c.id.not_in([UUID(str(value)) for value in exclude_ids]))
     if status is not None:
@@ -70,19 +71,21 @@ async def list_news(sessions, *, status, source_id, q, limit, offset, search_fie
     return await fetch_page(sessions, query, count, limit=limit, offset=offset)
 
 
-async def list_news_sources(sessions, *, limit, offset):
+async def list_news_sources(sessions, *, limit, offset, owner_id=None):
     """列出实际采集过的来源及覆盖范围，不读取可能含凭据的来源配置。"""
     grouped = select(collection_observations.c.source_id,
         func.count(func.distinct(collection_observations.c.news_item_id)).label("news_count"),
         func.min(collection_observations.c.observed_at).label("first_observed_at"),
         func.max(collection_observations.c.observed_at).label("last_observed_at")
-    ).group_by(collection_observations.c.source_id).subquery()
+    ).join(processing_runs).where(processing_runs.c.owner_id == owner_id).group_by(
+        collection_observations.c.source_id).subquery()
     return await fetch_page(sessions, select(grouped).order_by(grouped.c.source_id),
         select(func.count()).select_from(grouped), limit=limit, offset=offset)
 
 
-async def list_observations(sessions, news_item_id, *, source_id, limit, offset):
-    conditions = [collection_observations.c.news_item_id == news_item_id]
+async def list_observations(sessions, news_item_id, *, source_id, limit, offset, owner_id=None):
+    conditions = [collection_observations.c.news_item_id == news_item_id,
+        collection_observations.c.run_id.in_(select(processing_runs.c.id).where(processing_runs.c.owner_id == owner_id))]
     if source_id is not None:
         conditions.append(collection_observations.c.source_id == source_id)
     query = select(collection_observations).where(*conditions).order_by(
@@ -93,15 +96,15 @@ async def list_observations(sessions, news_item_id, *, source_id, limit, offset)
     return await fetch_page(sessions, query, count, limit=limit, offset=offset)
 
 
-async def require_news_item(sessions, news_item_id):
+async def require_news_item(sessions, news_item_id, *, owner_id=None):
     async with sessions() as session:
-        row = await load_news_item(session, news_item_id)
+        row = await load_news_item(session, news_item_id, owner_id=owner_id)
     if row is None:
         raise NewsNotFound(news_item_id)
     return row
 
 
-async def get_news_history(sessions, news_item_id, *, source_id, limit, offset):
-    await require_news_item(sessions, news_item_id)
+async def get_news_history(sessions, news_item_id, *, source_id, limit, offset, owner_id=None):
+    await require_news_item(sessions, news_item_id, owner_id=owner_id)
     return await list_observations(sessions, news_item_id, source_id=source_id,
-                                   limit=limit, offset=offset)
+                                   limit=limit, offset=offset, owner_id=owner_id)

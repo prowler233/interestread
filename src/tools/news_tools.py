@@ -47,9 +47,10 @@ class HistoryArgs(NewsArgs):
 
 
 class NewsTools(ToolRegistry):
-    def __init__(self, sessions, store=None):
+    def __init__(self, sessions, store=None, *, owner_id=None):
         self.sessions = sessions
         self.store = store
+        self.owner_id = owner_id
         super().__init__((
             Tool(name="search_news", description="按关键词检索已入库资讯的标题、摘要和正文；可限定来源和发布时间，支持分页。发布时间未知的资讯不会命中时间条件。",
                  arguments=SearchArgs, execute=self.search),
@@ -68,7 +69,7 @@ class NewsTools(ToolRegistry):
             return await self.search_candidates(args)
         page = await list_news(self.sessions, status=None, source_id=args.source_id, q=args.query,
             limit=args.limit, offset=args.offset, search_field=args.search_field,
-            published_after=args.published_after, published_before=args.published_before)
+            published_after=args.published_after, published_before=args.published_before, owner_id=self.owner_id)
         return {**page, "items": [{
             "news_item_id": row["id"], "url": row["url"], "title": row["title"][:1000],
             "source_excerpt": row["source_excerpt"][:500], "published_at": row["published_at"],
@@ -76,7 +77,7 @@ class NewsTools(ToolRegistry):
         } for row in page["items"]], "scope": "本站已采集资讯，非全网搜索"}
 
     async def sources(self, args):
-        page = await list_news_sources(self.sessions, limit=args.limit, offset=args.offset)
+        page = await list_news_sources(self.sessions, limit=args.limit, offset=args.offset, owner_id=self.owner_id)
         return {**page, "scope": "实际采集记录；不代表来源当前可用，观察时间不等于发布时间"}
 
     async def read(self, args):
@@ -90,7 +91,7 @@ class NewsTools(ToolRegistry):
 
     async def history(self, args):
         page = await get_news_history(self.sessions, args.news_item_id, source_id=args.source_id,
-                                     limit=args.limit, offset=args.offset)
+                                     limit=args.limit, offset=args.offset, owner_id=self.owner_id)
         fields = ("run_id", "source_id", "observed_at", "rank", "source_position", "content_hash")
         return {**page, "items": [{k: row[k] for k in fields} for row in page["items"]],
                 "scope": "采集观察时间不等于发布时间；正文指纹不能还原历史正文"}
@@ -110,7 +111,7 @@ class NewsTools(ToolRegistry):
         from src.news.parse import NewsItem
         if self.store is None:
             return {}
-        items = await CandidateCache(self.store.session_id).items()
+        items = await CandidateCache(self.store.session_id).items(owner_id=self.owner_id)
         state = await self.store.state()
         for key, value in state["evidence"].items():
             if key not in items and value.get("snapshot"):
@@ -120,7 +121,7 @@ class NewsTools(ToolRegistry):
     async def news_row(self, news_item_id):
         item = (await self.candidate_items()).get(str(news_item_id))
         if item is None:
-            return await require_news_item(self.sessions, news_item_id)
+            return await require_news_item(self.sessions, news_item_id, owner_id=self.owner_id)
         await self.store.retain_candidate_evidence([item])
         return {**item.model_dump(), "id": news_item_id, "url": str(item.url),
             "content_length": len(item.content), "first_seen_at": item.observed_at}
@@ -141,7 +142,7 @@ class NewsTools(ToolRegistry):
         # 暂存候选优先，数据库分页保持稳定；按身份去重，最终总数排除重复身份。
         page = await list_news(self.sessions, status=None, source_id=args.source_id, q=args.query,
             limit=args.limit, offset=max(0, args.offset-len(matching)), search_field=args.search_field,
-            published_after=args.published_after, published_before=args.published_before, exclude_ids=items.keys())
+            published_after=args.published_after, published_before=args.published_before, exclude_ids=items.keys(), owner_id=self.owner_id)
         staged = [{"news_item_id": key, "url": str(item.url), "title": item.title[:1000],
             "source_excerpt": item.source_excerpt[:500], "published_at": item.published_at,
             "filter_status": "candidate", "source_id": item.source} for key, item in matching]

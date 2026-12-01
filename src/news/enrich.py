@@ -8,12 +8,12 @@ from src.db.failures import ProcessingError
 from src.news.parse import NewsItem
 
 
-def item_identity(item: NewsItem) -> UUID:
+def item_identity(item: NewsItem, owner_id: UUID | None = None) -> UUID:
     key = json.dumps([str(item.url), item.title], separators=(",", ":"))
-    return uuid5(NAMESPACE_URL, key)
+    return uuid5(NAMESPACE_URL if owner_id is None else UUID(str(owner_id)), key)
 
 
-async def enrich_news(collected, outcomes, enrich, report):
+async def enrich_news(collected, outcomes, enrich, report, *, owner_id=None):
     accepted = []
     identities = set()
     enrichment_failures = 0
@@ -28,7 +28,7 @@ async def enrich_news(collected, outcomes, enrich, report):
             # 不允许补字段改变资讯所属来源。
             if candidate.source != item.source or candidate.channel != item.channel:
                 raise ValueError("补字段不能改变来源")
-            outcome.identity = str(item_identity(candidate))
+            outcome.identity = str(item_identity(candidate, owner_id))
             identities.add(outcome.identity)
             accepted.append(candidate)
             kept_by_index[outcome.index] = candidate
@@ -44,7 +44,7 @@ async def enrich_news(collected, outcomes, enrich, report):
         "enrich_failed_count": enrichment_failures,
         "stored_observations": len(outcomes),
         "stored_unique_identities": len({
-            str(item_identity(kept_by_index.get(outcome.index, collected.items[outcome.index])))
+            str(item_identity(kept_by_index.get(outcome.index, collected.items[outcome.index]), owner_id))
             for outcome in outcomes
         }),
         "kept_observations": len(accepted),

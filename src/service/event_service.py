@@ -15,7 +15,7 @@ from src.db.tables import (
 )
 from src.db.database import now, guard, fetch_page, ExecutionLost
 from src.db.failures import ProcessingError, save_run_failure
-from src.service.run_service import begin_run, maintain_run_lease, mark_terminated
+from src.service.run_service import RunNotFound, begin_run, maintain_run_lease, mark_terminated
 from src.service.news_service import NewsNotFound
 from src.events.extract_event import Identity, PROMPT, extract_event
 from src.events.find_candidates import find_candidates, evidence_input, fingerprint
@@ -36,21 +36,23 @@ async def enqueue(session, event, run_id=None):
     snapshot = {"kind": "event_refresh", "event_id": str(event["id"]), **event["settings"]}
     timestamp = now()
     created = (await session.execute(insert(processing_runs).values(
-        id=run_id, status="queued", execution_version=0, started_at=timestamp, lease_expires_at=timestamp,
+        id=run_id, owner_id=event["owner_id"], status="queued", execution_version=0, started_at=timestamp, lease_expires_at=timestamp,
         config_snapshot=snapshot, summary={}).on_conflict_do_nothing().returning(
             processing_runs.c.id))).scalar_one_or_none()
     if created:
         await session.execute(insert(task_outbox).values(run_id=run_id, available_at=timestamp,
             pending_since=timestamp, dispatch_count=0))
     else:
-        existing = (await session.execute(select(processing_runs.c.config_snapshot).where(
-            processing_runs.c.id == run_id))).scalar_one()
-        if existing != snapshot:
+        existing = (await session.execute(select(processing_runs).where(
+            processing_runs.c.id == run_id))).mappings().one()
+        if existing["owner_id"] != event["owner_id"]:
+            raise RunNotFound(run_id)
+        if existing["config_snapshot"] != snapshot:
             raise EventConflict("任务 ID 已被其他参数使用")
     return run_id
 
 
-async def create_event(sessions, body, ai_settings=None):
+async def create_event(sessions, body, ai_settings=None, *, owner_id=None):
     settings = {"mode": body.mode, "expected_sources": body.expected_sources,
                 "max_candidates": body.max_candidates, "deadline_seconds": body.deadline_seconds}
     if body.mode == "ai":
@@ -59,7 +61,8 @@ async def create_event(sessions, body, ai_settings=None):
             ai_settings = load_agent_settings().ai
         settings["ai"] = ai_settings.model_dump(mode="json", exclude={"url", "api_key"})
     async with sessions.begin() as session:
-        seed = (await session.execute(select(news_items).where(news_items.c.id == body.news_item_id))).mappings().one_or_none()
+        seed = (await session.execute(select(news_items).where(news_items.c.id == body.news_item_id,
+            news_items.c.owner_id == owner_id))).mappings().one_or_none()
         if not seed:
             raise NewsNotFound(body.news_item_id)
         event_id = uuid5(NAMESPACE_URL, "interestread:event:" + str(body.news_item_id))
@@ -70,7 +73,7 @@ async def create_event(sessions, body, ai_settings=None):
             text = "\n".join(seed[k] for k in ("title", "source_excerpt", "content")).casefold()
             if len(identity["anchors"]) < 2 or any(a.casefold() not in text for a in identity["anchors"]):
                 raise EventConflict("事件锚点必须出现在种子原文")
-        await session.execute(insert(events).values(id=event_id, seed_news_id=seed["id"],
+        await session.execute(insert(events).values(id=event_id, owner_id=owner_id, seed_news_id=seed["id"],
             title=seed["title"], identity=identity, settings=settings, created_at=now(), updated_at=now()
         ).on_conflict_do_nothing())
         event = (await session.execute(select(events).where(events.c.id == event_id))).mappings().one()
@@ -80,24 +83,28 @@ async def create_event(sessions, body, ai_settings=None):
     return event_id, run_id
 
 
-async def refresh_event(sessions, event_id, run_id=None):
+async def refresh_event(sessions, event_id, run_id=None, *, owner_id=None):
     async with sessions.begin() as session:
-        event = (await session.execute(select(events).where(events.c.id == event_id))).mappings().one_or_none()
+        event = (await session.execute(select(events).where(events.c.id == event_id,
+            events.c.owner_id == owner_id))).mappings().one_or_none()
         if not event:
             raise EventNotFound(event_id)
         return await enqueue(session, event, run_id)
 
 
-async def list_events(sessions, limit, offset, *, query=None):
-    conditions = [] if query is None else [events.c.title.icontains(query, autoescape=True)]
+async def list_events(sessions, limit, offset, *, query=None, owner_id=None):
+    conditions = [events.c.owner_id == owner_id]
+    if query is not None:
+        conditions.append(events.c.title.icontains(query, autoescape=True))
     return await fetch_page(sessions, select(events).where(*conditions).order_by(events.c.created_at.desc(), events.c.id),
         select(func.count()).select_from(events).where(*conditions), limit=limit, offset=offset)
 
 
-async def get_event_evidence(sessions, event_id, *, limit, offset):
+async def get_event_evidence(sessions, event_id, *, limit, offset, owner_id=None):
     """分页读取已保存的相关证据版本；不触发事件刷新或额外模型调用。"""
     async with sessions() as session:
-        event = (await session.execute(select(events).where(events.c.id == event_id))).mappings().one_or_none()
+        event = (await session.execute(select(events).where(events.c.id == event_id,
+            events.c.owner_id == owner_id))).mappings().one_or_none()
     if event is None:
         raise EventNotFound(event_id)
     conditions = [event_news.c.event_id == event_id, event_news.c.decision["related"].as_boolean().is_(True)]
@@ -107,15 +114,17 @@ async def get_event_evidence(sessions, event_id, *, limit, offset):
     return {**page, "event": {key: event[key] for key in ("id", "title", "identity", "updated_at")}}
 
 
-async def event_detail(sessions, event_id):
+async def event_detail(sessions, event_id, *, owner_id=None):
     async with sessions() as session:
-        event = (await session.execute(select(events).where(events.c.id == event_id))).mappings().one_or_none()
+        event = (await session.execute(select(events).where(events.c.id == event_id,
+            events.c.owner_id == owner_id))).mappings().one_or_none()
         if not event:
             raise EventNotFound(event_id)
         rows = (await session.execute(select(event_news).where(
             event_news.c.event_id == event_id).order_by(event_news.c.analyzed_at))).mappings().all()
         runs = (await session.execute(select(processing_runs).where(
-            processing_runs.c.collected_at.is_not(None)).order_by(processing_runs.c.collected_at))).mappings().all()
+            processing_runs.c.collected_at.is_not(None), processing_runs.c.owner_id == owner_id
+        ).order_by(processing_runs.c.collected_at))).mappings().all()
     statuses = {s: {"status": "uncovered", "last_attempt_at": None} for s in event["settings"]["expected_sources"]}
     for run in runs:
         for source in run["source_results"]:
@@ -132,7 +141,12 @@ async def event_detail(sessions, event_id):
 
 async def attach_news(sessions, run_id, version, event_id, row, evidence, decision, fp):
     async with sessions.begin() as session:
-        await guard(session, run_id, version)
+        run = await guard(session, run_id, version)
+        event = (await session.execute(select(events).where(events.c.id == event_id))).mappings().one()
+        stored_owner = (await session.execute(select(news_items.c.owner_id).where(
+            news_items.c.id == row["id"]))).scalar_one()
+        if run["owner_id"] != event["owner_id"] or stored_owner != event["owner_id"]:
+            raise ExecutionLost("事件、运行及资讯归属不一致")
         # 只有观察记录的正文指纹与当前版本一致时，才能将该版本的出现时间追溯到更早的记录。
         observations = (await session.execute(select(collection_observations).where(
             collection_observations.c.news_item_id == row["id"]))).mappings().all()
@@ -168,9 +182,11 @@ async def update_event(sessions, run_id, snapshot, client=None):
                 settings = AISettings(**snapshot["ai"], url=connection.url, api_key=connection.api_key)
                 client = AIClient(settings, prompt=PROMPT)
             async with sessions() as session:
-                event = (await session.execute(select(events).where(events.c.id == event_id))).mappings().one()
+                run = (await session.execute(select(processing_runs).where(processing_runs.c.id == run_id))).mappings().one()
+                event = (await session.execute(select(events).where(events.c.id == event_id,
+                    events.c.owner_id == run["owner_id"]))).mappings().one()
                 seed = (await session.execute(select(news_items).where(
-                    news_items.c.id == event["seed_news_id"]))).mappings().one()
+                    news_items.c.id == event["seed_news_id"], news_items.c.owner_id == run["owner_id"]))).mappings().one()
             identity = Identity.model_validate(event["identity"]) if event["identity"] else await extract_event(
                 evidence_input(seed), client)
             async with sessions.begin() as session:

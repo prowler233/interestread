@@ -21,8 +21,9 @@ class EventReadArgs(StrictModel):
 
 
 class EventTools(ToolRegistry):
-    def __init__(self, sessions):
+    def __init__(self, sessions, *, owner_id=None):
         self.sessions = sessions
+        self.owner_id = owner_id
         super().__init__((
             Tool(name="search_events", description="按事件标题关键词查询本站已有事件；不创建或刷新事件，支持分页。",
                  arguments=EventSearchArgs, execute=self.search),
@@ -31,12 +32,12 @@ class EventTools(ToolRegistry):
         ))
 
     async def search(self, args):
-        page = await list_events(self.sessions, args.limit, args.offset, query=args.query)
+        page = await list_events(self.sessions, args.limit, args.offset, query=args.query, owner_id=self.owner_id)
         return {**page, "items": [{"event_id": row["id"], "title": row["title"][:1000],
             "updated_at": row["updated_at"]} for row in page["items"]], "scope": "本站已建立的事件"}
 
     async def read(self, args):
-        page = await get_event_evidence(self.sessions, args.event_id, limit=args.limit, offset=args.offset)
+        page = await get_event_evidence(self.sessions, args.event_id, limit=args.limit, offset=args.offset, owner_id=self.owner_id)
         items = []
         for row in page["items"]:
             evidence = row["evidence"]

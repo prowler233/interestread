@@ -6,7 +6,7 @@ import hashlib
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import case, func, insert, update
+from sqlalchemy import case, func, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,15 +22,17 @@ async def save_collected_news(session: AsyncSession, run_id: UUID, collected_at:
         raise ValueError("筛选结果没有完整对应候选资讯")
     if sum(o.status == "kept" for o in outcomes) != len(accepted):
         raise ValueError("保留资讯数量与筛选结果不一致")
+    owner_id = (await session.execute(select(processing_runs.c.owner_id).where(
+        processing_runs.c.id == run_id))).scalar_one()
 
     identities = {}
     observations = []
     kept = iter(accepted)
     for outcome in sorted(outcomes, key=lambda o: o.index):
         item = next(kept) if outcome.status == "kept" else originals[outcome.index]
-        item_id = item_identity(item)
+        item_id = item_identity(item, owner_id)
         values = {
-            "id": item_id, **item.model_dump(exclude={"source", "url", "observed_at"}),
+            "id": item_id, "owner_id": owner_id, **item.model_dump(exclude={"source", "url", "observed_at"}),
             "url": str(item.url), "source_id": item.source,
             "filter_status": outcome.status, "filter_reason": outcome.reason,
             "tags": outcome.tags, "ai_summary": outcome.summary, "last_run_id": run_id,
@@ -69,7 +71,7 @@ async def save_collected_news(session: AsyncSession, run_id: UUID, collected_at:
         preserve_nonempty = {"content", "source_excerpt", "author", "published_at", "source_updated_at", "version_summary"}
         for column in news_items.columns:
             name = column.name
-            if name in ("id", "first_seen_at", "last_seen_at", "content_length"):
+            if name in ("id", "owner_id", "first_seen_at", "last_seen_at", "content_length"):
                 continue
             incoming = statement.excluded[name]
             if name in preserve_nonempty:

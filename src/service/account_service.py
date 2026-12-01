@@ -1,0 +1,123 @@
+"""账户、会话及个人偏好服务；用户会话尚不授予共享业务数据访问权。"""
+import asyncio
+import hashlib
+import secrets
+from datetime import datetime, timedelta
+from uuid import UUID, uuid4
+
+from pydantic import BaseModel, ConfigDict
+from sqlalchemy import delete, insert, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+
+from src.db.database import now
+from src.db.tables import user_preferences, user_sessions, users
+from src.schemas import UserPreferencesBody, UserRead
+
+PASSWORD_ITERATIONS = 600000
+
+
+class UsernameTaken(ValueError):
+    """规范化后的用户名已被占用。"""
+
+
+class InvalidSession(ValueError):
+    """凭据错误、会话过期或账户不可用。"""
+
+
+class SessionIdentity(BaseModel):
+    model_config = ConfigDict(frozen=True)
+    user: UserRead
+    token_hash: str
+    expires_at: datetime
+
+
+def hash_password(password, *, salt=None):
+    salt = salt or secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PASSWORD_ITERATIONS)
+    return f"pbkdf2_sha256${PASSWORD_ITERATIONS}${salt.hex()}${digest.hex()}"
+
+
+def verify_password(password, encoded):
+    algorithm, iterations, salt, expected = encoded.split("$")
+    if algorithm != "pbkdf2_sha256" or int(iterations) != PASSWORD_ITERATIONS:
+        return False
+    actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), int(iterations))
+    return secrets.compare_digest(actual.hex(), expected)
+
+
+# 未知用户仍执行相同成本的校验，避免直接通过处理时间区分用户名。
+DUMMY_PASSWORD_HASH = f"pbkdf2_sha256${PASSWORD_ITERATIONS}${'00' * 16}${'00' * 32}"
+
+
+def token_digest(token):
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+async def register_user(sessions, credentials):
+    password_hash = await asyncio.to_thread(hash_password, credentials.password.get_secret_value())
+    async with sessions.begin() as session:
+        row = (await session.execute(pg_insert(users).values(id=uuid4(), username=credentials.username,
+            password_hash=password_hash, created_at=now()).on_conflict_do_nothing(
+                index_elements=[users.c.username]).returning(users))).mappings().one_or_none()
+        if row is None:
+            raise UsernameTaken
+        return UserRead.model_validate(row)
+
+
+async def login(sessions, credentials, ttl_seconds):
+    async with sessions() as session:
+        user = (await session.execute(select(users).where(
+            users.c.username == credentials.username))).mappings().one_or_none()
+    valid = await asyncio.to_thread(verify_password, credentials.password.get_secret_value(),
+                                   user["password_hash"] if user else DUMMY_PASSWORD_HASH)
+    if not valid or user is None or user["disabled_at"] is not None:
+        raise InvalidSession
+    token = secrets.token_urlsafe(32)
+    timestamp = now()
+    expires = timestamp + timedelta(seconds=ttl_seconds)
+    async with sessions.begin() as session:
+        # 与账户停用并发时重新核对账户状态，再发放会话。
+        active = (await session.execute(select(users).where(users.c.id == user["id"],
+            users.c.disabled_at.is_(None)).with_for_update())).first()
+        if active is None:
+            raise InvalidSession
+        await session.execute(delete(user_sessions).where(user_sessions.c.user_id == user["id"],
+                                                         user_sessions.c.expires_at <= timestamp))
+        await session.execute(insert(user_sessions).values(token_hash=token_digest(token), user_id=user["id"],
+            created_at=timestamp, expires_at=expires))
+    return {"access_token": token, "expires_at": expires}
+
+
+async def authenticate_session(sessions, token):
+    if not token or len(token) > 256:
+        raise InvalidSession
+    digest = token_digest(token)
+    async with sessions() as session:
+        row = (await session.execute(select(users, user_sessions.c.expires_at).join(user_sessions).where(
+            user_sessions.c.token_hash == digest, user_sessions.c.expires_at > now(),
+            users.c.disabled_at.is_(None)))).mappings().one_or_none()
+    if row is None:
+        raise InvalidSession
+    return SessionIdentity(user=UserRead.model_validate(row), token_hash=digest, expires_at=row["expires_at"])
+
+
+async def logout(sessions, identity):
+    async with sessions.begin() as session:
+        await session.execute(delete(user_sessions).where(user_sessions.c.token_hash == identity.token_hash,
+                                                         user_sessions.c.user_id == identity.user.id))
+
+
+async def get_preferences(sessions, user_id: UUID):
+    async with sessions() as session:
+        preferences = (await session.execute(select(user_preferences.c.preferences).where(
+            user_preferences.c.user_id == user_id))).scalar_one_or_none()
+    return UserPreferencesBody.model_validate(preferences or {})
+
+
+async def save_preferences(sessions, user_id: UUID, preferences: UserPreferencesBody):
+    values = preferences.model_dump(mode="json", exclude_none=True)
+    async with sessions.begin() as session:
+        await session.execute(pg_insert(user_preferences).values(user_id=user_id, preferences=values,
+            updated_at=now()).on_conflict_do_update(index_elements=[user_preferences.c.user_id],
+                set_={"preferences": values, "updated_at": now()}))
+    return preferences
