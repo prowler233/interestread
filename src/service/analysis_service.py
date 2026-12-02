@@ -55,6 +55,9 @@ def build_analysis_tools(sessions, store=None):
                 tool.cache_scope = store.collection_revision
         from src.tools.collection_tools import CollectionTools
         registries = (*registries, CollectionTools(store))
+    if store is not None:
+        from src.tools.web_tools import WebTools
+        registries = (*registries, WebTools(store))
     return ToolRegistry(tool for registry in registries for tool in registry.tools.values())
 
 

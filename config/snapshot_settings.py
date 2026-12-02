@@ -15,12 +15,21 @@ def snapshot_settings(crawl, settings):
     }
     return snapshot
 
+def restore_crawl_settings(snapshot, crawl):
+    """直接校验来源快照字段，避免 BaseSettings 重新应用环境变量改写任务来源。"""
+    if snapshot.keys() - CrawlSettings.model_fields.keys():
+        raise ValueError("采集快照包含未知字段")
+    restored_crawl = crawl.model_copy(update={key: TypeAdapter(CrawlSettings.model_fields[key].annotation).validate_python(value)
+        for key, value in snapshot.items()})
+    restored_crawl.unique_ids()
+    restored_crawl.newsnow.headers = crawl.newsnow.headers
+    return restored_crawl
+
+
 def restore_settings(snapshot, crawl, settings):
     if snapshot["filter"].keys() - FilterSettings.model_fields.keys():
         raise ValueError("任务快照包含已移除的筛选配置，请按当前配置新建任务")
-    restored_crawl = crawl.model_copy(update={key: TypeAdapter(CrawlSettings.model_fields[key].annotation).validate_python(value)
-        for key, value in snapshot["crawl"].items()})
-    restored_crawl.newsnow.headers = crawl.newsnow.headers
+    restored_crawl = restore_crawl_settings(snapshot["crawl"], crawl)
     restored = settings.model_copy(update={
         **snapshot["filter"],
         "keyword": type(settings.keyword).model_validate(snapshot["filter"]["keyword"]),

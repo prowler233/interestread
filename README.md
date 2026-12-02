@@ -109,7 +109,57 @@ run_id 可用作客户端幂等 ID：重复 ID 返回已有任务，忽略新请
 
 ### 分析中的补充采集
 
-任务创建时保存服务器的采集来源快照，请求头凭据执行时重新读取。Agent 通过 list_collection_sources 获取本任务允许使用的来源，使用 collect_news(source_ids, query, limit) 补采；模型不能传入任意 URL、Shell 或采集命令。OpenCLI 搜索来源使用 query；RSS/热榜刷新后按标题、摘要和正文做大小写无关的关键词匹配，不增加 AI 筛选模型调用。新资讯写入原有资讯表及采集观察记录，返回可引用的资讯 ID、原文片段和来源，随后可以继续调用 read_news/search_news 分析。
+四个渠道通过三个信息获取工具提供给 Agent：热榜/RSS 使用 `refresh_sources`，OpenCLI 平台搜索使用 `search_sources`，全网搜索使用 `web_search`。目录查询、库内检索和正文读取等辅助工具仍保留，“三个工具”仅指外部信息获取入口。
+
+工具定义只描述功能、参数、返回内容及限制；如何调查统一由系统提示词决定。`config/prompts/common.txt` 定义通用调查方法，`planning.txt` 负责可验证计划，`executing.txt` 负责当前任务的取证与补查。热榜和 RSS 同样是事件调查来源，按问题相关性和预算考虑拉取一次检查；相关内容可直接作为证据，不能只把它们当热点发现入口。用户可直接指定事件，无需先走热点发现；不固定渠道顺序，也不机械遍历全部来源。
+
+Agent 的采集工具直接由现有来源配置和授权规则生成，不维护第二份“给 LLM 开放哪些来源”的设置。新任务按来源能力分别生成 `refresh_sources.source_ids` 和 `search_sources.source_ids` 的严格枚举：全局、渠道、单来源都启用且当前身份有权使用时才能进入对应工具。没有某类来源时不注册该工具；无可采来源或 `max_collection_calls=0` 时不注册采集及目录工具，库内查询仍保留。
+
+`list_collection_sources` 查询当前仍可执行的来源，返回 source_id、名称、渠道、operation（refresh/search）、是否支持平台搜索及每次采集的条数上限；不向模型公开连接 URL、Shell 参数或请求头。Workflow 的个人来源选择不控制此目录，当前授权仍沿用用户与系统范围：个人可使用启用的 NewsNow/Feed，服务器 OpenCLI 只供系统范围使用。
+
+| 工具 | 获取方式 | 参数语义 |
+|---|---|---|
+| `refresh_sources` | 拉取 RSS、热榜或 OpenCLI 固定列表 | `source_ids` 选择来源，`limit` 限制每个来源条数；`keyword` 可选，只在拉取后匹配标题/摘要/正文，null 表示不过滤；没有 query 参数 |
+| `search_sources` | 调用已配置 OpenCLI 的原生平台搜索 | `source_ids` 只能选支持搜索的来源，`query` 必填且不能全为空白，`limit` 限制每个来源条数；不再用完整查询词对平台命中做二次逐字筛选 |
+| `search_news` / `read_news` | 查询库内及当前任务候选、读取已取得的正文 | 保留关键词检索与分段读取能力，不自动访问任意网页 |
+| `fetch_news_content` | 分析时按资讯 ID 补取缺失的公开网页正文 | 复用已有正文，只接受当前任务候选或本人可访问资讯 ID；不接受任意 URL，平台登录详情暂未接入 |
+| `web_search` | 调用 DeepSeek 官方 Search API 搜索公开网页 | `query` 必填，1～128 字符；`limit` 为 1～10。复用当前模型连接的 DeepSeek API Key，不需要第三方搜索 Key |
+
+两种采集工具共用 `max_collection_calls`，切换工具不会重新获得采集配额；每次最多选择 3 个来源，每来源最多 20 条，每次向模型交付最多 20 条。结果提供来源、渠道、发布时间、来源内排名以及 `source_results`、`statistics.fetched_count/matched_count/returned_count`、`has_more` 和失败摘要，帮助模型区分采集失败、来源为空、过滤无命中及候选输出截断。排名仍只在同一来源内有意义，发布时间未知时保留 null。
+
+工具调用参数示例（来源必须已启用且已授权）：
+
+```json
+{"name":"refresh_sources","arguments":{"source_ids":["zhihu"],"keyword":null,"limit":10}}
+```
+
+```json
+{"name":"search_sources","arguments":{"source_ids":["reddit-machinelearning-search"],"query":"agent memory","limit":10}}
+```
+
+工具协议使用任务快照，恢复时不会因为新启用来源而扩大范围；执行前再次核对当前配置，关闭来源、关闭渠道/总开关或更换采集目标会阻止旧任务继续调用该来源。当前配置降低条数上限时取较小值；新增来源或来源 URL/OpenCLI 命令变更需新建任务才能使用。此处是执行权限复核，不改写原业务快照、预算或已保存证据。配置读取失败不会回退到旧快照继续联网采集。
+
+来源采集复用 `service/source_service.py` 和原有工具注册机制；全网搜索通过独立 `web_search` 调用当前模型服务商的搜索 API。本地设备授权与 OpenCLI 动态发现尚未接入，当前不会把任意 OpenCLI 命令自动交给模型。
+
+### 使用模型服务商自身的全网搜索
+
+全网搜索与 OpenCLI 的区别在获取入口：前者检索公开网页，后者执行所选平台的原生命令。二者都可能取得事实或观点，热榜/RSS 也可能直接命中相关报道或公告；由系统调查指令根据证据缺口选择来源，不按结论类型固定分配工具。涉及平台观点时仍需明确实际覆盖，平台能力不可用应报告缺口。全网也可能索引平台页面，同一帖子、转载或链接不能因路径不同就算独立证据。
+
+结果的 `retrieval_scope` 分别标识 `public_web`（公开网页检索）、`platform_native`（所选平台原生检索）和 `source_refresh`（来源刷新），结合各条 `channel`、`source_id` 及原始 URL 追踪证据。OpenCLI 实际可读内容取决于已配置命令与授权，不默认具备评论、全文或登录内容读取能力；检索无命中不证明平台无人讨论，少量命中也不代表平台整体观点。规划和执行提示词已加入这些分工与覆盖约束，但仍需真实模型评测验证选工具的质量。
+
+当前接入 DeepSeek 的官方 Search API：`POST https://api.deepseek.com/v1/tools/search`，不是网页抓取第三方搜索引擎，也不是调用模型后假定它已经联网。模型配置为 `deepseek`、`FILTER_AI__URL` 指向 HTTPS 的 `api.deepseek.com`、已有 Key 可用时，新任务自动保存 `provider_search` 能力并注册 `web_search`。不新增另一份搜索密钥或 LLM 来源开关；代理地址、其他服务商及旧快照不会被自动推断为支持此接口。执行时重新检查官方主机，模型不能指定请求地址或凭据。
+
+`CRAWL_ENABLED` 和渠道开关控制 NewsNow/Feed/OpenCLI 来源采集，全网搜索的可用性由上述模型平台条件决定；`max_collection_calls=0` 同时禁用来源补采和全网搜索。
+
+接口及同 Key 认证依据 [DeepSeek Search API](https://api-docs.deepseek.com/api/search/) 和 [Search & Fetch 官方说明](https://api-docs.deepseek.com/guides/search/)。新任务发送 `query`、`count` 及 `need_content=false`，先取得标题、链接和搜索摘要；旧快照保留原有请求行为。支持服务商的站点、语言与时间限定语法，返回标题、链接、搜索摘要与可用正文。服务商额外生成的 `summary` 不作为原文证据；搜索摘要仍未经原网页独立核验。缺少正文时保持空值，不编造全文；有正文时可用 `read_news` 继续分段读取。分析阶段选中候选后，可用辅助工具 `fetch_news_content(news_item_id)` 调用同 Key 的 [DeepSeek Fetch API](https://api-docs.deepseek.com/api/fetch/) 补正文，再核对和引用；不会在 Workflow 初筛中逐条抓取。正文复用现有证据快照及最终引用事务，补取后刷新读取缓存，保留原标题与 URL 身份；重复调用复用已有正文。RSS、热榜及全网搜索的公开链接均可按需补取；缺少正文的 OpenCLI 资讯需要已授权详情命令，当前拒绝发送到公开网页服务。
+
+结果沿用 Redis 会话候选缓存、PostgreSQL 已交付证据快照及最终引用事务，使用用户范围的资讯身份，正式入库渠道为 `web`、来源为 `deepseek-web`。中断恢复复用已完成结果，最终提交前缓存丢失时仍可使用证据快照。`web_search`、`fetch_news_content` 与刷新/平台搜索共用 `max_collection_calls`，整体时限、工具重试、执行权及取消检查继续生效；HTTP 429/5xx 按现有策略有限重试，401 等永久错误不重复使用相同凭据重试。
+
+Search 与 Fetch API 按次计费，不能把模型 Token 费用当作全部调查费用；搜索或正文补取执行后总费用保持未知，`usage.external_cost_unknown=true`，`usage.cost_usd=null`，保留已知模型成本。当前未接入按次费用预算结算，因此配置 `cost_budget_usd` 的任务暂不注册全网搜索和正文补取工具，执行层也拒绝绕过。尚未真实验证账户对该搜索接口的访问权限、余额或搜索质量；专项及回归使用模拟响应，不发出付费请求。
+
+### 候选证据与恢复
+
+任务创建时保存服务器的采集来源、提示词和工具协议快照，请求头凭据执行时重新读取。新任务由服务端写入 `collection_tool_protocol=search_refresh_v2`，不是需要用户配置的开关。此前任务保留 `collect_news` 的原参数和筛选语义，恢复不会切换工具名称或幂等范围；新任务自动使用拆分工具。模型不能传入任意 URL、Shell 或采集命令，候选返回可引用的资讯 ID、原文片段及来源，之后可用 read_news/search_news 继续分析。
 
 Agent 补采候选先进入按会话隔离的 Redis，24 小时 TTL。任务、检查点和已交付的证据快照仍持久化到 PostgreSQL。分析结束时，最终引用的新资讯、采集观察及分析终态同事务提交；其他候选不进入正式库。成功后清理缓存，失败保留至 TTL。缓存丢失时可以使用已交付证据快照恢复；从未交付的候选可能需要重新采集。固定关键词流程保留原有最终入库方式。
 
@@ -121,7 +171,7 @@ Agent 补采候选先进入按会话隔离的 Redis，24 小时 TTL。任务、�
 
 工具分别用 Pydantic 声明参数，注册表据此生成模型的严格输出结构；新增工具不需要修改 Agent 核心的参数字段。上下文压缩保留近期完整消息，并从早期记录提取带资讯 ID、URL 的逐字证据、已查参数和待核实问题；原文摘录不经过模型改写，不代表已经独立核实。完整消息和原始证据仍可从追踪记录读取。
 
-查询工具读取本站数据；collect_news 允许按配置来源联网补采并入库。检索支持标题、摘要和正文关键词，尚无语义检索；论文与事件工具读取已存数据，不触发事件刷新。引用校验仍只保证原文与来源对应，不保证结论在语义上成立。
+查询工具读取本站数据；刷新和平台搜索工具允许按配置来源联网补采，最终引用的新资讯才正式入库。库内检索支持标题、摘要和正文关键词，尚无语义检索；论文与事件工具读取已存数据，不触发事件刷新。引用校验仍只保证原文与来源对应，不保证结论在语义上成立。
 
 ```bash
 curl -X POST http://127.0.0.1:8000/api/runs \
@@ -134,7 +184,8 @@ curl -X POST http://127.0.0.1:8000/api/runs \
 Agent 逐轮提交经过结构校验的行动，程序顺序执行工具并将结果回填，再由模型选择下一步或结束。复用现有模型结构化输出适配层，不依赖模型服务商原生多工具协议。首批七个基本工具：
 
 - search_news：默认搜索标题、来源摘要和正文，包含非 kept 记录；search_field 可选 title/content/all，可限定 source_id 和带时区的 published_after/published_before，并支持分页。发布时间未知的资讯不会命中时间条件。
-- read_news：分段读取已存正文，不访问原网页。
+- read_news：分段读取已取得的正文，不访问原网页。
+- fetch_news_content：分析中按资讯 ID 补取缺失的公开正文，沿用官方连接校验、共享预算和费用未知标记；固定费用预算任务不开放。
 - news_history：查询采集观察时间、来源内排名及正文指纹，不提供历史正文。
 - paper_info：读取已存 arXiv/DOI 论文元数据，不调用外部论文服务，不推断同行评审状态。
 - list_sources：分页列出实际采集过的来源、资讯数量和最早/最近观察时间，不读取来源连接配置。

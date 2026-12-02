@@ -33,6 +33,7 @@ class PromptSettingsTests(unittest.TestCase):
                  patch("src.news.filter.load_filter_settings", side_effect=AssertionError("Agent 不读取关键词规则")):
                 snapshot = load_agent_snapshot("核实资讯")
             self.assertEqual(snapshot["ai"]["models"], ["unified-model"])
+            self.assertEqual(snapshot["collection_tool_protocol"], "search_refresh_v2")
             self.assertNotIn("ai", snapshot["settings"])
             self.assertNotIn("private-fixture", json.dumps(snapshot))
             self.assertNotIn("interests", snapshot)

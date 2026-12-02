@@ -152,7 +152,7 @@ class AnalysisStore:
                     cost = (prompt * prices[0] + completion * prices[1]) / 1000000
                     totals["known_cost_usd"] += cost
                     totals["budget_cost_usd"] += cost - call["usage"].get("reserved_cost_usd", 0)
-            totals["cost_usd"] = (totals["known_cost_usd"] if not totals["unknown_calls"]
+            totals["cost_usd"] = (totals["known_cost_usd"] if not totals["unknown_calls"] and not totals.get("external_cost_unknown")
                                    and all(p is not None for p in prices) else None)
             await session.execute(update(sessions_table).where(sessions_table.c.id == self.session_id).values(usage=totals))
             await session.execute(update(models).where(models.c.id == call_id).values(status=status,
@@ -242,7 +242,14 @@ class AnalysisStore:
         """补采提交后改变查询缓存范围；旧结果保留在审计记录中。"""
         if self.snapshot.get("collection") is not None:
             from src.db.candidate_cache import CandidateCache
-            return str(len(await CandidateCache(self.session_id).batches()))
+            revision = str(len(await CandidateCache(self.session_id).batches()))
+            if self.snapshot.get("content_fetch"):
+                # 正文保存在证据快照，补取后即使 Redis 批次数未变，也要刷新读取缓存。
+                state = await self.state()
+                bodies = {key: value["snapshot"].get("content", "") for key, value in state["evidence"].items()
+                          if value.get("snapshot")}
+                revision += ":" + hashlib.sha256(json.dumps(bodies, sort_keys=True).encode()).hexdigest()
+            return revision
         async with self.sessions() as session:
             return str((await session.execute(select(func.count()).select_from(processing_runs).where(
                 processing_runs.c.config_snapshot["kind"].astext == "agent_collection",
@@ -402,6 +409,13 @@ class AnalysisStore:
                 saved["snapshot"] = item.model_dump(mode="json")
                 evidence[key] = saved
             await session.execute(update(sessions_table).where(sessions_table.c.id == self.session_id).values(evidence=evidence))
+
+    async def mark_external_cost_unknown(self):
+        """外部按次计费缺少实际账单时，不把模型费用误报为整次调查总费用。"""
+        async with self.transaction() as session:
+            state = await self.state(session)
+            usage = {**state["usage"], "external_cost_unknown": True, "cost_usd": None}
+            await session.execute(update(sessions_table).where(sessions_table.c.id == self.session_id).values(usage=usage))
 
 
 async def purge_expired_traces(sessions):

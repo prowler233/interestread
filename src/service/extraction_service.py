@@ -25,6 +25,7 @@ from config.snapshot_settings import restore_settings, snapshot_settings
 from src.schemas import PipelineResult
 from src.db.save_run_results import finish_run
 from src.service.run_service import begin_run, get_run_execution, get_run_record, maintain_run_lease, load_run, mark_terminated, require_run, submit_run
+from src.service.source_service import authorized_crawl, snapshot_crawl
 
 logger = logging.getLogger(__name__)
 
@@ -65,16 +66,14 @@ def prepare_run(body, preferences=None, *, owner_id=None):
     if selection["resolved_mode"] == "agent":
         from config.agent_settings import load_agent_snapshot
         analysis = load_agent_snapshot(body.question)
-        if owner_id is not None:
-            # 服务器 OpenCLI 可能复用私有登录态；设备及来源授权完成前不对普通用户开放。
-            analysis["collection"]["platforms"]["enabled"] = False
+        if analysis.get("collection") is not None:
+            analysis["collection"] = snapshot_crawl(analysis["collection"], owner_id).model_dump(
+                mode="json", exclude={"newsnow": {"headers"}})
         return {"execution": selection, "analysis": analysis}
     body = type(body).model_validate({**body.model_dump(), **{
         field: preferences[field] for field in ("source_ids", "keyword")
         if getattr(body, field) is None and preferences.get(field) is not None}})
-    crawl = CrawlSettings.load()
-    if owner_id is not None:
-        crawl = crawl.model_copy(update={"platforms": crawl.platforms.model_copy(update={"enabled": False})})
+    crawl = authorized_crawl(CrawlSettings.load(), owner_id)
     if body.source_ids is not None:
         selected = set(body.source_ids)
         allowed = {s.id for s in crawl.iter_sources() if s.enabled}

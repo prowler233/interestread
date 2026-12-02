@@ -54,7 +54,7 @@ class NewsTools(ToolRegistry):
         super().__init__((
             Tool(name="search_news", description="按关键词检索已入库资讯的标题、摘要和正文；可限定来源和发布时间，支持分页。发布时间未知的资讯不会命中时间条件。",
                  arguments=SearchArgs, execute=self.search),
-            Tool(name="read_news", description="分段读取已入库资讯的正文，offset 和 length 单位为字符；不访问原网页。",
+            Tool(name="read_news", description="分段读取本人可访问资讯或当前任务候选已取得的正文，offset 和 length 单位为字符；不访问原网页。",
                  arguments=ReadArgs, execute=self.read),
             Tool(name="news_history", description="查询本站采集观察记录与来源内排名；不提供历史正文。",
                  arguments=HistoryArgs, execute=self.history),
@@ -111,10 +111,14 @@ class NewsTools(ToolRegistry):
         from src.news.parse import NewsItem
         if self.store is None:
             return {}
-        items = await CandidateCache(self.store.session_id).items(owner_id=self.owner_id)
+        from redis.exceptions import RedisError
+        try:
+            items = await CandidateCache(self.store.session_id).items(owner_id=self.owner_id)
+        except (RedisError, OSError, TimeoutError):
+            items = {}
         state = await self.store.state()
         for key, value in state["evidence"].items():
-            if key not in items and value.get("snapshot"):
+            if value.get("snapshot"):
                 items[key] = NewsItem.model_validate(value["snapshot"])
         return items
 

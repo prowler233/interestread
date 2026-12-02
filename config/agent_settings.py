@@ -108,7 +108,13 @@ def load_agent_snapshot(question):
     from config.crawl_settings import CrawlSettings
     crawl = CrawlSettings.load()
     collection = crawl.model_dump(mode="json", exclude={"newsnow": {"headers"}})
-    return {"question": question, "architecture": "plan_execute", "limits": settings.effective_limits(), "collection": collection,
+    provider_search = ({"provider": "deepseek"} if ai.provider == "deepseek" and ai.url and
+        ai.url.scheme == "https" and ai.url.host == "api.deepseek.com" and
+        ai.url.port in (None, 443) and ai.api_key.get_secret_value() else None)
+    return {"question": question, "architecture": "plan_execute", "collection_tool_protocol": "search_refresh_v2",
+            "provider_search": provider_search,
+            "content_fetch": provider_search,
+            "limits": settings.effective_limits(), "collection": collection,
             "settings": settings.model_dump(mode="json", exclude={"ai", "prompt_file", "phase_prompt_files"}),
             "ai": ai.model_dump(mode="json", exclude={"url", "api_key"}),
             "prompt": prompt, "phase_prompts": phase_prompts}

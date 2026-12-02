@@ -22,7 +22,7 @@ class SourceError(ValueError):
 
 
 logger = logging.getLogger(__name__)
-Channel = Literal["newsnow", "feed", "opencli"]
+Channel = Literal["newsnow", "feed", "opencli", "web"]
 
 
 class ParseStats(BaseModel):

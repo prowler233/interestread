@@ -1037,6 +1037,8 @@ class AgentPostgresTests(unittest.IsolatedAsyncioTestCase):
                     await execute_run(run_id, session_factory=self.sessions, ai_client=model, hooks=hooks)
                 self.assertEqual((await require_run(self.sessions, run_id))["status"], "success")
                 self.assertEqual(len(requests), 1)
+                declaration = next(tool for tool in model.calls[0]["tools"] if tool["name"] == "collect_news")
+                self.assertEqual(declaration["parameters"]["properties"]["source_ids"]["items"]["const"], "wire")
                 searches = [row for row in await self.rows(analysis_tool_calls, run_id) if row["name"] == "search_news"]
                 self.assertTrue(all(row["reused"] == 0 for row in searches))
                 self.assertTrue(all(row["result"]["total"] == 1 for row in searches if row["result"]["total"]))
