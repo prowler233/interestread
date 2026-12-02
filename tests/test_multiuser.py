@@ -14,7 +14,6 @@ from sqlalchemy import func, select, text, update
 
 from config.crawl_settings import CrawlSettings, NewsNowSettings, PlatformSettings, PlatformSource, RAJSettings, RAJSource
 from config.agent_settings import AgentSettings
-from config.task_settings import TaskSettings
 from src.agent.models import AgentAction
 from src.agent.hooks import HookRegistry
 from src.ai_client import AISettings
@@ -49,19 +48,22 @@ class MultiUserTests(AccountDatabaseFixture):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.filter_path = Path(self.directory.name) / "filter.yaml"
-        self.filter_path.write_text('keyword: {include: [], exclude: []}\n', encoding="utf-8")
+        self.filter_path.write_text('search_max_terms: 4\nsearch_max_chars: 200\n', encoding="utf-8")
         self.crawl = CrawlSettings(newsnow=NewsNowSettings(enabled=False), interval=0,
             platforms=PlatformSettings(enabled=True, sources=[PlatformSource(id="private", name="private",
                 site="reddit", command="search", args=["{query}"], fields={"title": "title", "url": "url"})]),
             RAJ=RAJSettings(feeds=[RAJSource(id="wire", name="Wire", url="https://wire.example/feed"),
                                   RAJSource(id="other", name="Other", url="https://other.example/feed")]))
         self.enterContext(patch("src.service.extraction_service.CrawlSettings.load", return_value=self.crawl))
-        self.enterContext(patch("src.service.extraction_service.TaskSettings.load", return_value=TaskSettings(
-            _env_file=None, default_task_type="workflow")))
+        for headers in (self.ah, self.bh):
+            await self.client.put("/api/me/preferences", headers=headers,
+                json={"default_task_type": "workflow", "source_ids": ["wire", "other"], "keyword": {"include": [], "exclude": []}})
         self.enterContext(patch("src.service.extraction_service.load_filter_settings",
                                 side_effect=lambda **kw: load_filter_settings(self.filter_path, **kw)))
 
     async def new_run(self, headers=None, **body):
+        if headers == self.sh:
+            body.setdefault("task_type", "workflow")
         response = await self.client.post("/api/runs", json=body, headers=headers or self.ah)
         self.assertEqual(response.status_code, 202, response.text)
         return UUID(response.json()["run_id"])
@@ -86,7 +88,7 @@ class MultiUserTests(AccountDatabaseFixture):
                 self.assertEqual((await self.client.get(path, headers=headers)).status_code, 404, path)
             for suffix in ("cancel", "resume"):
                 self.assertEqual((await self.client.post(f"/api/runs/{run}/{suffix}", headers=headers)).status_code, 404)
-            collision = await self.client.post("/api/runs", json={"run_id": str(run)}, headers=headers)
+            collision = await self.client.post("/api/runs", json={"run_id": str(run), "task_type": "workflow"}, headers=headers)
             self.assertEqual(collision.status_code, 404)
             self.assertEqual((await self.client.get("/api/runs", headers=headers)).json()["total"], 0)
         self.assertEqual((await require_run(self.sessions, run, owner_id=self.aid))["status"], "queued")
@@ -144,7 +146,7 @@ class MultiUserTests(AccountDatabaseFixture):
             override = (await get_run_execution(self.sessions, explicit))["config_snapshot"]
             self.assertEqual(override["filter"]["keyword"]["include"], [])
             bob_run = await self.new_run(headers=self.bh)
-            self.assertEqual((await get_run_execution(self.sessions, bob_run))["config_snapshot"]["filter"]["keyword"]["include"], ["environment"])
+            self.assertEqual((await get_run_execution(self.sessions, bob_run))["config_snapshot"]["filter"]["keyword"]["include"], [])
         # 偏好变更、环境变更及恢复不重写已创建任务快照，旧执行者不能提交。
         version, _ = await begin_run(self.sessions, run, {})
         async with self.sessions.begin() as session:
@@ -177,7 +179,7 @@ class MultiUserTests(AccountDatabaseFixture):
         sid, _, _, _ = await self.seed(None, source="system-only")
         tools = NewsTools(self.sessions, owner_id=self.aid)
         found = await tools.search(SearchArgs(query="Nova"))
-        self.assertEqual([row["news_item_id"] for row in found["items"]], [aid])
+        self.assertEqual([str(row["news_item_id"]) for row in found["items"]], [str(aid)])
         sources = await tools.sources(SourcesArgs())
         self.assertEqual([row["source_id"] for row in sources["items"]], ["wire"])
         for news_id in (bid, sid):

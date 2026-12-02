@@ -19,10 +19,10 @@ class CatalogArgs(StrictModel):
 
 
 class RefreshArgs(StrictModel):
-    source_ids: list[str] = Field(min_length=1, max_length=3)
+    source_ids: list[str] = Field(min_length=1, max_length=3, description="从本工具公开的来源 ID 中选择 1～3 个。")
     keyword: str | None = Field(default=None, min_length=1, max_length=200,
         description="可选：拉取后对标题、摘要及正文做子串过滤；null 表示直接获取最新列表。")
-    limit: int = Field(default=10, ge=1, le=20)
+    limit: int = Field(default=10, ge=1, le=20, description="每个来源最多获取的条数，默认 10，最多 20；实际还受来源上限限制。")
 
     @field_validator("keyword", mode="before")
     @classmethod
@@ -31,9 +31,9 @@ class RefreshArgs(StrictModel):
 
 
 class SearchSourceArgs(StrictModel):
-    source_ids: list[str] = Field(min_length=1, max_length=3)
+    source_ids: list[str] = Field(min_length=1, max_length=3, description="从本工具公开的来源 ID 中选择 1～3 个。")
     query: str = Field(min_length=1, max_length=200, description="传给来源原生搜索接口的查询词。")
-    limit: int = Field(default=10, ge=1, le=20)
+    limit: int = Field(default=10, ge=1, le=20, description="每个来源最多获取的条数，默认 10，最多 20；实际还受来源上限限制。")
 
     @field_validator("query", mode="before")
     @classmethod
@@ -63,9 +63,9 @@ class CollectionTools(ToolRegistry):
                           arguments=CatalogArgs, execute=catalog)]
             for operation, name, base, execute, description in (
                 ("refresh", "refresh_sources", RefreshArgs, service.refresh,
-                 "按 source_ids 拉取 RSS/Atom/JSON Feed、NewsNow 热榜或 OpenCLI 固定列表，不需要 query。keyword 可选，仅用于拉取后标题/摘要/正文子串过滤，null 表示不过滤；limit 为每来源条数。返回资讯 ID、标题、URL、内容片段、来源、可用时间/排名、来源状态及过滤前后统计，内容可能截断。"),
+                 "获取指定 RSS、热榜或固定来源的资讯列表。keyword 可选，仅作拉取后的字面子串过滤，不是搜索接口。返回资讯 ID、标题、URL、可用内容片段、来源状态、过滤统计和截断标记；时间、排名及正文可能缺失。"),
                 ("search", "search_sources", SearchSourceArgs, service.search,
-                 "按 source_ids 调用已授权 OpenCLI 命令执行平台原生检索。query 必填，limit 为每来源条数。返回命令实际可读的资讯 ID、标题、URL、内容片段、来源及统计，不对命中做完整查询词二次过滤。评论、全文和登录内容是否可读取决于命令及授权；不能保证平台全部讨论覆盖，少量结果不代表平台整体观点。"),
+                 "在指定平台内按 query 搜索，使用已授权的 OpenCLI 适配器与执行环境。返回资讯 ID、标题、URL、实际可读内容片段、来源及统计。平台命中不会再按完整 query 做字面过滤；正文、评论和登录内容的可读范围取决于适配器与授权，不代表平台全部讨论。"),
             ):
                 available = [item for item in capabilities if item.operation == operation]
                 if not available:
@@ -73,10 +73,10 @@ class CollectionTools(ToolRegistry):
                 ids = tuple(item.source_id for item in available)
                 arguments = create_model(f"Available{base.__name__}", __base__=base,
                     source_ids=(list[Literal[ids]], Field(min_length=1, max_length=3,
-                        description="仅可选择此工具列出的已启用且已授权来源。")))
+                        description="选择本工具列出的 1～3 个已启用且已授权来源 ID；不可填写 URL 或命令。")))
                 tools.append(Tool(name=name, arguments=arguments, execute=unavailable, execute_with_context=execute,
                     timeout_seconds=store.limits.get("collection_timeout", 120), description=description +
-                    " 结果为待引用候选，最终引用后入库。可选来源：" + "；".join(f"{item.source_id}（{item.name}）" for item in available)))
+                    f" 每次合计最多交付 {store.limits.get('candidate_batch_size', 20)} 条候选，有已取得正文时一起返回片段；其余已采候选可用 search_news 按关键词检索。结果为待引用候选，最终引用后入库。可选来源：" + "；".join(f"{item.source_id}（{item.name}）" for item in available)))
             super().__init__(tools)
             return
         # 已持久化任务继续使用原调用协议，避免工具名称及规范化参数改变使检查点无法恢复。

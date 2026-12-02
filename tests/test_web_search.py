@@ -3,7 +3,7 @@ import asyncio
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
 import httpx
@@ -11,7 +11,7 @@ from pydantic import SecretStr, ValidationError
 from sqlalchemy import select
 
 from config.agent_settings import AgentSettings, load_agent_snapshot
-from config.crawl_settings import CrawlSettings, RAJSettings, RAJSource
+from config.crawl_settings import CrawlSettings, RAJSettings, RAJSource, PlatformSettings, PlatformSource, PlatformDetail
 from src.agent.hooks import HookRegistry
 from src.agent.models import AgentAction, ToolExecutionContext
 from src.ai_client import AIConnectionSettings, AISettings
@@ -20,9 +20,9 @@ from src.db.candidate_cache import CandidateCache
 from src.db.tables import analysis_sessions, analysis_tool_calls
 from src.news.enrich import item_identity
 from src.news.parse import NewsItem
-from src.service.run_service import require_run, resume_run, submit_run
+from src.service.run_service import begin_run, require_run, resume_run, submit_run
 from src.service.web_search_service import ProviderWebSearch
-from src.service.content_service import ContentService
+from src.service.content_service import ContentService, ContentFetchArgs
 from src.tools.web_tools import WebSearchArgs, WebTools
 from src.worker import execute_run
 from test_accounts import AccountDatabaseFixture
@@ -97,7 +97,7 @@ class WebSearchPostgresTests(AccountDatabaseFixture):
 
     def snapshot(self, **limits):
         return {"execution": {"task_type": "agent", "resolved_mode": "agent"}, "analysis": {
-            "provider_search": {"provider": "deepseek"}, "question": "What happened?", "prompt": "fixture",
+            "provider_search": {"provider": "deepseek"}, "content_output_protocol": "content_only_v1", "question": "What happened?", "prompt": "fixture",
             "collection": CrawlSettings(_env_file=None).model_dump(mode="json", exclude={"newsnow": {"headers"}}),
             "ai": AISettings(provider="deepseek", models=["fixture"], max_tokens=512).model_dump(
                 mode="json", exclude={"url", "api_key"}),
@@ -115,10 +115,10 @@ class WebSearchPostgresTests(AccountDatabaseFixture):
     async def test_search_then_fetch_and_read_body_before_final_citation(self):
         """先用摘要选候选，再补正文；后续读取不能被旧搜索缓存覆盖。"""
         body = self.item.content
-        self.item = self.item.model_copy(update={"content": ""})
+        self.item = self.item.model_copy(update={"content": "Partial body"})
         identity = str(item_identity(self.item, self.owner))
         snapshot = self.snapshot()
-        snapshot["analysis"]["content_fetch"] = {"provider": "deepseek"}
+        snapshot["analysis"]["content_fetch"] = {"protocol": "content_v2", "public_provider": "deepseek"}
 
         def respond(request):
             if request.url.path.endswith("/search"):
@@ -132,9 +132,9 @@ class WebSearchPostgresTests(AccountDatabaseFixture):
         model = ScriptedModel(
             AgentAction(tool_calls=[{"name": "web_search", "arguments": {"query": "Nova recall"}}]),
             AgentAction(tool_calls=[{"name": "read_news", "arguments": {"news_item_id": identity}}]),
-            AgentAction(tool_calls=[{"name": "fetch_news_content", "arguments": {"news_item_id": identity}}]),
+            AgentAction(tool_calls=[{"name": "fetch_news_content", "arguments": {"news_item_id": identity, "refresh": True}}]),
             AgentAction(tool_calls=[{"name": "read_news", "arguments": {"news_item_id": identity}}]),
-            AgentAction(tool_calls=[{"name": "fetch_news_content", "arguments": {"news_item_id": identity}}]),
+            AgentAction(tool_calls=[{"name": "fetch_news_content", "arguments": {"news_item_id": identity, "refresh": True}}]),
             AgentAction(final={"summary": "Recall", "findings": [{"text": "Recall", "citations": [{
                 "news_item_id": identity, "quote": body}]}], "limitations": []}))
         run = await submit_run(self.sessions, snapshot, owner_id=self.owner)
@@ -155,6 +155,95 @@ class WebSearchPostgresTests(AccountDatabaseFixture):
         reads = [call for call in calls if call["name"] == "read_news"]
         self.assertEqual(len(reads), 2)
         self.assertTrue(any(body in json.dumps(dict(call), default=str) for call in reads))
+
+    async def content_store(self, *, system=False, crawl=None, public=True):
+        snapshot = self.snapshot()
+        snapshot["analysis"]["content_fetch"] = {
+            "protocol": "content_v2", "public_provider": "deepseek" if public else None}
+        if crawl is not None:
+            snapshot["analysis"]["collection"] = crawl.model_dump(mode="json", exclude={"newsnow": {"headers"}})
+        run = await submit_run(self.sessions, snapshot, owner_id=None if system else self.owner)
+        version, _ = await begin_run(self.sessions, run, snapshot)
+        store = AnalysisStore(self.sessions, run, version, snapshot["analysis"])
+        await store.open()
+        return store
+
+    async def test_content_url_fallback_reuse_and_user_isolation(self):
+        store = await self.content_store()
+        item = self.item.model_copy(update={"channel": "opencli", "content": "Partial body"})
+        await store.retain_candidate_evidence([item])
+        requests = []
+        def respond(request):
+            requests.append(request)
+            return httpx.Response(200, json={"title": "Page title", "content": "Complete page body"})
+        service = ContentService(store, transport=httpx.MockTransport(respond))
+        args = ContentFetchArgs(url=item.url)
+        context = ToolExecutionContext(idempotency_key="reuse", tool_call_id=uuid4())
+        reused = await service.fetch(args, context)
+        self.assertEqual(reused["retrieval_method"], "existing")
+        self.assertEqual(requests, [])
+        args = args.model_copy(update={"refresh": True})
+        context = ToolExecutionContext(idempotency_key="fetch-public", tool_call_id=uuid4())
+        result = await service.fetch(args, context)
+        self.assertEqual(result["retrieval_method"], "public_web")
+        self.assertEqual(result["content"], "Complete page body")
+        self.assertEqual(await service.fetch(args, context), result)
+        self.assertEqual(len(requests), 1)
+        # 外部 URL 可以读取；他人的资讯 ID 不得回退成无归属读取。
+        other = await self.content_store(system=True)
+        with self.assertRaises(LookupError):
+            await ContentService(other).fetch(ContentFetchArgs(news_item_id=UUID(result["news_item_id"])),
+                ToolExecutionContext(idempotency_key="foreign", tool_call_id=uuid4()))
+        for url in ("http://127.0.0.1/page", "https://user:secret@news.example/page"):
+            with self.assertRaises(ValueError):
+                await service.fetch(ContentFetchArgs(url=url, refresh=True),
+                    ToolExecutionContext(idempotency_key=url, tool_call_id=uuid4()))
+        self.assertEqual(len(requests), 1)
+
+    async def test_authorized_detail_preferred_and_revocation_falls_back_publicly(self):
+        crawl = CrawlSettings(_env_file=None, platforms=PlatformSettings(sources=[
+            PlatformSource(id="platform", name="平台搜索", site="fixture", command="search",
+                args=["{query}"], fields={"title": "title", "url": "url"},
+                detail=PlatformDetail(command="detail", args=["{url}"], url_hosts=["news.example"],
+                    fields={"content": "body", "author": "author", "version_summary": "details"}))]))
+        store = await self.content_store(system=True, crawl=crawl, public=False)
+        self.assertIn("fetch_news_content", WebTools(store).tools)
+        item = self.item.model_copy(update={"content": "Partial body"})
+        await store.retain_candidate_evidence([item])
+        args = ContentFetchArgs(url=item.url, refresh=True)
+        runner = AsyncMock(return_value=json.dumps({"ok": True, "data": {
+            "body": "Platform full body", "author": "Platform author", "details": "Related details"}}).encode())
+        context = ToolExecutionContext(idempotency_key="platform-detail", tool_call_id=uuid4())
+        with patch("src.service.content_service.CrawlSettings.load", return_value=crawl), \
+             patch("src.news.collect._opencli", runner), \
+             patch("src.service.content_service.request_provider") as public:
+            result = await ContentService(store).fetch(args, context)
+            self.assertEqual(result["retrieval_method"], "opencli_detail")
+            self.assertEqual(result["author"], "Platform author")
+            self.assertEqual(result["version_summary"], "Related details")
+            self.assertEqual(runner.call_args.args[1].command, "detail")
+            self.assertEqual(runner.call_args.args[1].args, [str(item.url)])
+            public.assert_not_called()
+        # 普通用户没有服务器登录态授权，即使 URL 和原始渠道匹配也只能读取公开网页。
+        personal = await self.content_store(crawl=crawl)
+        requests = []
+        def respond(request):
+            requests.append(request)
+            return httpx.Response(200, json={"content": "Public body"})
+        with patch("src.news.collect._opencli", runner):
+            result = await ContentService(personal, transport=httpx.MockTransport(respond)).fetch(
+                args, ToolExecutionContext(idempotency_key="personal", tool_call_id=uuid4()))
+        self.assertEqual(result["retrieval_method"], "public_web")
+        self.assertEqual(runner.await_count, 1)
+        # 系统权限撤回后不执行旧快照命令；有公开读取授权时回退公开网页。
+        system = await self.content_store(system=True, crawl=crawl)
+        revoked = crawl.model_copy(update={"platforms": crawl.platforms.model_copy(update={"enabled": False})})
+        with patch("src.service.content_service.CrawlSettings.load", return_value=revoked), \
+             patch("src.news.collect._opencli", runner):
+            result = await ContentService(system, transport=httpx.MockTransport(respond)).fetch(
+                args, ToolExecutionContext(idempotency_key="revoked", tool_call_id=uuid4()))
+        self.assertEqual(result["retrieval_method"], "public_web")
+        self.assertEqual(runner.await_count, 1)
 
     async def test_search_evidence_survives_interruption_and_stays_private(self):
         snapshot = self.snapshot()

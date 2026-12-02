@@ -7,10 +7,10 @@ from pydantic import AwareDatetime, Field, model_validator
 
 from src.agent.models import StrictModel
 from src.agent.tools import Tool, ToolRegistry
-from src.service.news_service import get_news_history, list_news, list_news_sources, require_news_item
+from src.service.news_service import get_news_history, list_news, list_news_sources, require_news_item, search_news_ranked
 
 
-class SearchArgs(StrictModel):
+class LegacySearchArgs(StrictModel):
     query: str = Field(min_length=1, max_length=200)
     limit: int = Field(default=5, ge=1, le=10)
     offset: int = Field(default=0, ge=0, le=10000)
@@ -26,34 +26,57 @@ class SearchArgs(StrictModel):
         return self
 
 
+class SearchArgs(LegacySearchArgs):
+    query: str = Field(min_length=1, max_length=200,
+        description="1～12 个查询词，用空格或逗号分隔；任一词命中即可召回，覆盖更多词排序靠前。不做同义词或语义匹配。")
+    limit: int = Field(default=5, ge=1, le=10, description="每页条数，默认 5，最多 10。")
+    offset: int = Field(default=0, ge=0, le=10000, description="跳过的结果条数；下一页使用 offset + limit。")
+    search_field: Literal["title", "content", "all"] = Field(default="all",
+        description="匹配字段：title 仅标题，content 仅正文，all 为标题、来源摘要与正文。")
+    source_id: str | None = Field(default=None, min_length=1, max_length=200,
+        description="限定已采集来源 ID；null 表示不限定来源。")
+    published_after: AwareDatetime | None = Field(default=None, description="发布时间下界，含端点，须带时区；未知发布时间不命中。")
+    published_before: AwareDatetime | None = Field(default=None, description="发布时间上界，含端点，须带时区；未知发布时间不命中。")
+
+    @model_validator(mode="after")
+    def valid_query(self):
+        from src.news.search import query_terms
+        query_terms(self.query)
+        return self
+
+
 class SourcesArgs(StrictModel):
-    limit: int = Field(default=10, ge=1, le=20)
-    offset: int = Field(default=0, ge=0, le=10000)
+    limit: int = Field(default=10, ge=1, le=20, description="每页最多条数，默认 10，上限 20。")
+    offset: int = Field(default=0, ge=0, le=10000, description="跳过的结果条数，默认 0。")
 
 
 class NewsArgs(StrictModel):
-    news_item_id: UUID
+    news_item_id: UUID = Field(description="工具返回的资讯 UUID；必须属于本人可访问资讯或当前任务候选。")
 
 
 class ReadArgs(NewsArgs):
-    offset: int = Field(default=0, ge=0, le=2000000)
-    length: int = Field(default=3000, ge=1, le=5000)
+    offset: int = Field(default=0, ge=0, le=2000000, description="从第几个字符开始，0 为开头；有后续内容时继续增加 offset。")
+    length: int = Field(default=3000, ge=1, le=5000, description="最多读取的字符数，默认 3000，最多 5000。")
 
 
 class HistoryArgs(NewsArgs):
-    source_id: str | None = Field(default=None, min_length=1, max_length=200)
-    limit: int = Field(default=10, ge=1, le=20)
+    source_id: str | None = Field(default=None, min_length=1, max_length=200, description="限定采集来源 ID；null 表示全部已观察来源。")
+    limit: int = Field(default=10, ge=1, le=20, description="每页最多条数，默认 10，上限 20。")
     offset: int = Field(default=0, ge=0, le=10000)
 
 
 class NewsTools(ToolRegistry):
-    def __init__(self, sessions, store=None, *, owner_id=None):
+    def __init__(self, sessions, store=None, *, owner_id=None, search_protocol="terms_v2"):
         self.sessions = sessions
         self.store = store
         self.owner_id = owner_id
+        self.modern_search = search_protocol == "terms_v2"
+        self.content_only = store is None or store.snapshot.get("content_output_protocol") == "content_only_v1"
         super().__init__((
-            Tool(name="search_news", description="按关键词检索已入库资讯的标题、摘要和正文；可限定来源和发布时间，支持分页。发布时间未知的资讯不会命中时间条件。",
-                 arguments=SearchArgs, execute=self.search),
+            Tool(name="search_news", version="2" if self.modern_search else "1",
+                 description=("检索本人已入库资讯和当前任务候选，不联网。支持多词字面匹配、来源和发布时间过滤。返回资讯 ID、标题、URL、原文命中片段、命中词、排序分数及分页信息；覆盖更多词、标题命中的结果优先。同分按最近观察时间排序。不是语义检索，分数不代表事实可信度，未知发布时间不命中时间条件。"
+                    if self.modern_search else "按关键词检索已入库资讯的标题、摘要和正文；可限定来源和发布时间，支持分页。发布时间未知的资讯不会命中时间条件。"),
+                 arguments=SearchArgs if self.modern_search else LegacySearchArgs, execute=self.search),
             Tool(name="read_news", description="分段读取本人可访问资讯或当前任务候选已取得的正文，offset 和 length 单位为字符；不访问原网页。",
                  arguments=ReadArgs, execute=self.read),
             Tool(name="news_history", description="查询本站采集观察记录与来源内排名；不提供历史正文。",
@@ -63,8 +86,26 @@ class NewsTools(ToolRegistry):
             Tool(name="list_sources", description="列出实际采集过的来源、资讯数量和观察时间范围；用于确认本站数据覆盖范围，支持分页。",
                  arguments=SourcesArgs, execute=self.sources),
         ))
+        if self.modern_search and store is not None and "candidate_batch_size" in store.limits:
+            self.tools["search_news"].description += f" 本次最多交付 {store.limits['candidate_batch_size']} 条，仍受 limit 上限约束；有已取得正文时一起返回片段。"
 
     async def search(self, args):
+        if self.modern_search:
+            from src.news.search import search_fields, search_hit
+            from src.news.parse import NewsItem
+            page = await search_news_ranked(self.sessions, query=args.query,
+                limit=min(args.limit, self.store.limits.get("candidate_batch_size", 20)) if self.store else args.limit,
+                offset=args.offset, search_field=args.search_field,
+                source_id=args.source_id, published_after=args.published_after,
+                published_before=args.published_before, candidates=await self.candidate_items(),
+                owner_id=self.owner_id)
+            if self.store is not None:
+                await self.store.retain_candidate_evidence([NewsItem.model_validate({
+                    **row, "source": row["source_id"], "observed_at": row.get("last_seen_at")
+                }) for row in page["items"]])
+            return {**page, "items": [search_hit(row, page["terms"], search_fields(args.search_field), content_only=self.content_only)
+                                     for row in page["items"]],
+                    "scope": "本人已采集资讯与当前任务候选；字面多词检索，不联网"}
         if self.store is not None:
             return await self.search_candidates(args)
         page = await list_news(self.sessions, status=None, source_id=args.source_id, q=args.query,

@@ -28,13 +28,12 @@ class KeywordSettings(BaseModel):
         return {category: list(dict.fromkeys(clauses)) for category, clauses in groups.items()}
 
 
-class FilterSettings(BaseSettings):
+class FilterSystemSettings(BaseSettings):
     model_config = SettingsConfigDict(
         env_file=ROOT.parent / ".env", env_file_encoding="utf-8",
         extra="ignore", hide_input_in_errors=True, env_prefix="FILTER_",
         env_nested_delimiter="__",
     )
-    keyword: KeywordSettings = Field(default_factory=KeywordSettings)
     search_max_terms: int = Field(default=4, ge=1, le=20)
     search_max_chars: int = Field(default=200, ge=32, le=512)
 
@@ -43,16 +42,24 @@ class FilterSettings(BaseSettings):
                                    dotenv_settings, file_secret_settings):
         return env_settings, dotenv_settings, init_settings, file_secret_settings
 
-    @model_validator(mode="after")
-    def validate_keywords(self):
-        if any(not word.strip() for word in self.keyword.include + self.keyword.exclude):
-            raise ValueError("关键词不能是空字符串")
-        self.keyword.groups()
-        return self
-
     @classmethod
     def load(cls, path: Path = ROOT / "filter.yaml"):
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict) or data.keys() - cls.model_fields.keys():
             raise ValueError("筛选 YAML 格式错误或包含未知字段")
         return cls(**data)
+
+
+class FilterSettings(BaseModel):
+    """单次 Workflow 的运行配置；关键词仅由用户、请求或历史快照提供。"""
+    model_config = ConfigDict(extra="forbid")
+    keyword: KeywordSettings = Field(default_factory=KeywordSettings)
+    search_max_terms: int = Field(default=4, ge=1, le=20)
+    search_max_chars: int = Field(default=200, ge=32, le=512)
+
+    @model_validator(mode="after")
+    def validate_keywords(self):
+        if any(not word.strip() for word in self.keyword.include + self.keyword.exclude):
+            raise ValueError("关键词不能是空字符串")
+        self.keyword.groups()
+        return self

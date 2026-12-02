@@ -2,10 +2,9 @@
 from pathlib import Path
 from typing import Literal
 
-import yaml
 from pydantic import BaseModel, Field
 
-from config.filter_settings import FilterSettings, ROOT
+from config.filter_settings import FilterSettings, FilterSystemSettings, ROOT
 from src.db.failures import ProcessingError
 from src.news.parse import NewsItem
 
@@ -20,18 +19,10 @@ class FilterOutcome(BaseModel):
 
 
 def load_filter_settings(path: Path = ROOT / "filter.yaml", *, overrides: dict | None = None) -> FilterSettings:
-    # YAML 只保存关键词规则；请求允许覆盖的字段优先于环境配置。
-    data = yaml.safe_load(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict) or data.keys() - FilterSettings.model_fields.keys():
-        raise ValueError("筛选 YAML 格式错误或包含未知字段")
-    if not overrides:
-        return FilterSettings(**data)
-    class RequestSettings(FilterSettings):
-        @classmethod
-        def settings_customise_sources(cls, settings_cls, init_settings, env_settings,
-                                       dotenv_settings, file_secret_settings):
-            return lambda: overrides, env_settings, dotenv_settings, init_settings, file_secret_settings
-    return RequestSettings(**data)
+    # 系统文件仅提供查询拆分限制；个人关键词不再从 YAML 或环境变量读取。
+    if overrides and overrides.keys() - {"keyword"}:
+        raise ValueError("个人或请求只能覆盖关键词，不允许修改系统查询限制")
+    return FilterSettings(**{**FilterSystemSettings.load(path).model_dump(), **(overrides or {})})
 
 def keyword_outcome(item: NewsItem, index: int, settings: FilterSettings) -> FilterOutcome:
     text = "\n".join((item.title, item.source_excerpt, item.content)).casefold()

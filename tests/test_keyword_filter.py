@@ -19,7 +19,7 @@ class KeywordFilterTests(unittest.IsolatedAsyncioTestCase):
                              newsnow={"enabled": False}, RAJ={"enabled": False})
 
     async def test_keyword_queries_and_decisions_do_not_call_model(self):
-        settings = FilterSettings(_env_file=None, keyword={
+        settings = FilterSettings(keyword={
             "include": ["Agent&开源, 模型 -> AI"], "exclude": ["广告"]})
         with patch("src.ai_client.AIClient", side_effect=AssertionError("采集不得调用模型")):
             queries = await build_search_queries(self.crawl(), settings)
@@ -32,7 +32,7 @@ class KeywordFilterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcomes[0].tags, ["AI"])
 
     async def test_independent_categories_combined_terms_and_exclusions(self):
-        settings = FilterSettings(_env_file=None, keyword={
+        settings = FilterSettings(keyword={
             "include": ["Agent&开源, 模型 -> AI", "LOL，Dota -> 游戏"], "exclude": ["广告"]})
         titles = ("新模型发布", "LOL 更新", "开源 AGENT 支持 Dota", "Agent 发布", "模型广告")
         items = [NewsItem(channel="feed", source="wire", title=title,
@@ -51,16 +51,16 @@ class KeywordFilterTests(unittest.IsolatedAsyncioTestCase):
         errors = []
         async def report(error):
             errors.append(error)
-        queries = await build_search_queries(self.crawl(), FilterSettings(_env_file=None), on_error=report)
+        queries = await build_search_queries(self.crawl(), FilterSettings(), on_error=report)
         self.assertEqual(queries, {"search": []})
         self.assertEqual([e.source_id for e in errors], ["search"])
 
     def test_resume_keeps_saved_keywords_despite_current_environment(self):
         crawl = self.crawl()
-        original = FilterSettings(_env_file=None, keyword={"include": ["Agent -> AI"]})
+        original = FilterSettings(keyword={"include": ["Agent -> AI"]})
         snapshot = snapshot_settings(crawl, original)
         with patch.dict(os.environ, {"FILTER_KEYWORD__INCLUDE": '["天气"]'}):
-            current = FilterSettings(_env_file=None)
+            current = FilterSettings()
             _, restored = restore_settings(snapshot, crawl, current)
         self.assertEqual(restored.keyword.include, ["Agent -> AI"])
         self.assertNotIn("ai", snapshot["filter"])
@@ -68,7 +68,7 @@ class KeywordFilterTests(unittest.IsolatedAsyncioTestCase):
 
     def test_retired_ai_snapshot_is_rejected_instead_of_silently_changing_behavior(self):
         crawl = self.crawl()
-        current = FilterSettings(_env_file=None)
+        current = FilterSettings()
         snapshot = snapshot_settings(crawl, current)
         snapshot["filter"]["mode"] = "ai"
         with self.assertRaisesRegex(ValueError, "已移除"):

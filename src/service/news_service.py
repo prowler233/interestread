@@ -1,7 +1,7 @@
 """资讯读取、筛选结果及采集观察历史查询；供 API、工作流和 Agent 工具共用。"""
 from uuid import UUID
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db.database import fetch_page
@@ -42,6 +42,15 @@ async def load_news_item(session: AsyncSession, news_item_id: UUID, *, owner_id=
     row = (await session.execute(select(news_items).where(news_items.c.id == news_item_id,
         news_items.c.owner_id == owner_id))).mappings().one_or_none()
     return dict(row) if row is not None else None
+
+
+async def find_news_url(sessions, url, *, owner_id=None):
+    """只在当前用户范围内按 URL 查找可复用的最新资讯。"""
+    async with sessions() as session:
+        row = (await session.execute(select(news_items).where(
+            news_items.c.owner_id == owner_id, news_items.c.url == url
+        ).order_by(news_items.c.last_seen_at.desc(), news_items.c.id).limit(1))).mappings().one_or_none()
+        return dict(row) if row is not None else None
 
 
 async def list_news(sessions, *, status, source_id, q, limit, offset, search_field="title",
@@ -108,3 +117,58 @@ async def get_news_history(sessions, news_item_id, *, source_id, limit, offset, 
     await require_news_item(sessions, news_item_id, owner_id=owner_id)
     return await list_observations(sessions, news_item_id, source_id=source_id,
                                    limit=limit, offset=offset, owner_id=owner_id)
+
+
+async def search_news_ranked(sessions, *, query, search_field="all", source_id=None,
+                             published_after=None, published_before=None, limit=5, offset=0,
+                             candidates=None, owner_id=None):
+    """合并本人库内资讯与本次候选，按词覆盖、字段权重、观察时间和 ID 稳定分页。"""
+    from src.news.search import FIELD_WEIGHTS, query_terms, rank_key, relevance, search_fields
+    terms, fields = query_terms(query), search_fields(search_field)
+    staged = {}
+    for key, item in (candidates or {}).items():
+        row = {**item.model_dump(), "id": key, "url": str(item.url), "source_id": item.source,
+               "filter_status": "candidate", "last_seen_at": item.observed_at}
+        if source_id is not None and item.source != source_id:
+            continue
+        if published_after and (item.published_at is None or item.published_at < published_after):
+            continue
+        if published_before and (item.published_at is None or item.published_at > published_before):
+            continue
+        row["relevance"] = relevance(row, terms, fields)
+        if row["relevance"]:
+            staged[key] = row
+    conditions = [news_items.c.owner_id == owner_id]
+    # 仅排除实际匹配的候选，避免残缺候选遮蔽数据库中相同 ID 的完整正文。
+    if staged:
+        conditions.append(news_items.c.id.not_in([UUID(key) for key in staged]))
+    if source_id is not None:
+        conditions.append(select(collection_observations.c.news_item_id).where(
+            collection_observations.c.news_item_id == news_items.c.id,
+            collection_observations.c.source_id == source_id).exists())
+    if published_after is not None:
+        conditions.append(news_items.c.published_at >= published_after)
+    if published_before is not None:
+        conditions.append(news_items.c.published_at <= published_before)
+    score = 0
+    for term in terms:
+        matches = [(func.lower(news_items.c[field]).contains(term, autoescape=True), FIELD_WEIGHTS[field])
+                   for field in fields]
+        score += case((or_(*(match for match, _ in matches)), 1000), else_=0)
+        score += sum(case((match, weight), else_=0) for match, weight in matches)
+    conditions.append(score > 0)
+    ranking = select(news_items.c.id, news_items.c.last_seen_at, score.label("relevance")).where(
+        *conditions).order_by(score.desc(), news_items.c.last_seen_at.desc(), news_items.c.id)
+    async with sessions() as session:
+        total = (await session.execute(select(func.count()).select_from(news_items).where(*conditions))).scalar_one()
+        # 大偏移只读取排名元数据，完整正文仅为最终选中的至多 limit 条读取。
+        saved = [dict(row) for row in (await session.execute(ranking.limit(offset + limit))).mappings()]
+        ranked = sorted([*staged.values(), *saved], key=rank_key)[offset:offset + limit]
+        ids = [row["id"] for row in ranked if str(row["id"]) not in staged]
+        rows = (await session.execute(select(news_items).where(
+            news_items.c.owner_id == owner_id, news_items.c.id.in_(ids)))).mappings().all() if ids else []
+    saved_items = {str(row["id"]): dict(row) for row in rows}
+    items = [row if str(row["id"]) in staged else {**saved_items[str(row["id"])],
+             "relevance": row["relevance"]} for row in ranked]
+    return {"items": items, "total": total + len(staged), "limit": limit, "offset": offset,
+            "terms": terms, "search_mode": "any_terms", "order": "relevance_then_observed_time"}

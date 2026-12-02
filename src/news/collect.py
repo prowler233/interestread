@@ -73,6 +73,28 @@ async def _opencli(settings, source):
             await process.communicate()
 
 
+async def read_platform_detail(settings, source, url):
+    """复用 OpenCLI 执行器和资讯解析，只读取已配置的单个 URL 详情。"""
+    detail = source.detail
+    target = source.model_copy(update={
+        "command": detail.command, "args": [url if arg == "{url}" else arg for arg in detail.args],
+        "query": None, "limit_flag": None, "limit": 1, "title_limit": None,
+        "fields": {**detail.fields, "title": "_interestread_title", "url": "_interestread_url"}})
+    payload = json.loads(await _opencli(settings, target))
+    data = payload.get("data") if isinstance(payload, dict) and payload.get("ok") is True else None
+    rows = [data] if isinstance(data, dict) else data
+    if not isinstance(rows, list) or len(rows) != 1 or not isinstance(rows[0], dict):
+        raise SourceError("详情命令须返回单个成功条目")
+    row = rows[0]
+    if "url" in detail.fields and row.get(detail.fields["url"]) not in (None, "", url):
+        raise SourceError("详情命令返回了不同 URL 的内容")
+    payload = {"ok": True, "data": [{**row, "_interestread_title": url, "_interestread_url": url}]}
+    items = parse_source(target, json.dumps(payload).encode(), None, stats=ParseStats())
+    if not items or not items[0].content.strip():
+        raise SourceError("详情命令未返回可用正文")
+    return items[0]
+
+
 async def fetch_source(client, settings, source, opencli_lock) -> tuple[bytes, str | None, int]:
     """返回来源响应正文、可获取时的实际响应地址，以及请求尝试次数。"""
     if isinstance(source, NewsNowSource):

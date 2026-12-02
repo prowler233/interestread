@@ -48,7 +48,8 @@ def build_analysis_tools(sessions, store=None):
     """在业务服务组装首批工具，循环本身不依赖资讯或事件业务。"""
     owner_id = store.owner_id if store else None
     registries = (NewsTools(sessions, store if store and store.snapshot.get("collection") is not None else None,
-                            owner_id=owner_id), EventTools(sessions, owner_id=owner_id))
+                            owner_id=owner_id, search_protocol=store.snapshot.get(
+                                "news_search_protocol", "literal_v1") if store else "terms_v2"), EventTools(sessions, owner_id=owner_id))
     if store is not None and store.snapshot.get("collection") is not None:
         for registry in registries:
             for tool in registry.tools.values():
@@ -57,7 +58,11 @@ def build_analysis_tools(sessions, store=None):
         registries = (*registries, CollectionTools(store))
     if store is not None:
         from src.tools.web_tools import WebTools
-        registries = (*registries, WebTools(store))
+        from src.tools.statistics_tools import StatisticsTools
+        registries = (*registries, WebTools(store), StatisticsTools(store))
+    if store is not None and store.snapshot.get("screening_protocol") == "relevance_v1":
+        from src.tools.screening_tools import ScreeningTools
+        registries = (*registries, ScreeningTools(store))
     return ToolRegistry(tool for registry in registries for tool in registry.tools.values())
 
 
@@ -147,6 +152,7 @@ async def analysis_result(sessions, run_id, *, run=None, owner_id=None):
     return AnalysisResult(run_id=run_id, analysis_session_id=state["id"] if state else None,
         status=run["status"], analysis=state["final_result"] if state and run["status"] in ("success", "partial") else None,
         sources=run["summary"].get("sources", []),
+        presentation=run["summary"].get("presentation"),
         termination_reason=state["termination_reason"] if state else "not_started",
         usage=state["usage"] if state else {})
 

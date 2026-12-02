@@ -31,7 +31,7 @@ class AccountUnitTests(unittest.TestCase):
 
     def test_preferences_reject_secrets_unknown_fields_and_invalid_keywords(self):
         for body in ({"user_id": str(uuid4())}, {"api_key": "secret"},
-                     {"source_ids": []}, {"source_ids": [" "]},
+                     {"source_ids": [" "]},
                      {"keyword": {"include": ["a& -> tag"]}},
                      {"keyword": {"exclude": [""]}}):
             with self.subTest(body=body), self.assertRaises(ValueError):
@@ -151,20 +151,21 @@ class AccountPostgresTests(AccountDatabaseFixture):
         bob = await self.register("bob")
         alice_token, bob_token = await self.login(), await self.login("bob")
         alice_headers, bob_headers = self.headers(alice_token), self.headers(bob_token)
-        empty = {"default_task_type": None, "source_ids": None, "keyword": None}
-        self.assertEqual((await self.client.get("/api/me/preferences", headers=bob_headers)).json(), empty)
+        empty = {"default_task_type": None, "source_ids": None, "keyword": None, "notification_email": None}
+        neutral = {"default_task_type": "agent", "source_ids": [], "keyword": {"include": [], "exclude": []}, "notification_email": None}
+        self.assertEqual((await self.client.get("/api/me/preferences", headers=bob_headers)).json(), neutral)
         body = {"default_task_type": "workflow", "source_ids": ["rss-huggingface"],
-                "keyword": {"include": ["agent -> AI"], "exclude": ["广告"]}}
+                "keyword": {"include": ["agent -> AI"], "exclude": ["广告"]}, "notification_email": None}
         saved = await self.client.put("/api/me/preferences", json=body, headers=alice_headers)
         self.assertEqual(saved.status_code, 200, saved.text)
         self.assertEqual((await self.client.get("/api/me/preferences", headers=alice_headers)).json(), body)
-        self.assertEqual((await self.client.get("/api/me/preferences", headers=bob_headers)).json(), empty)
+        self.assertEqual((await self.client.get("/api/me/preferences", headers=bob_headers)).json(), neutral)
         self.assertEqual((await self.client.put("/api/me/preferences", json={"user_id": bob["id"]},
                                                headers=alice_headers)).status_code, 422)
         await self.client.put("/api/me/preferences", json={}, headers=alice_headers)
         self.assertEqual((await self.client.get("/api/me/preferences", headers=alice_headers)).json(), empty)
         async with self.sessions() as session:
-            self.assertEqual((await session.execute(select(func.count()).select_from(user_preferences))).scalar_one(), 1)
+            self.assertEqual((await session.execute(select(func.count()).select_from(user_preferences))).scalar_one(), 2)
         self.assertEqual({path: path.read_bytes() for path in original}, original)
 
     async def test_validation_does_not_echo_password_and_unknown_fields_are_rejected(self):

@@ -52,6 +52,7 @@ class SupplementaryCollection:
         if not context or not context.idempotency_key:
             raise ValueError("缺少采集幂等上下文")
         store = self.store
+        batch_size = store.limits.get("candidate_batch_size", 20)
         if store.limits.get("max_collection_calls", 3) == 0:
             raise ValueError("补充采集次数预算已耗尽")
         crawl = self.settings()
@@ -72,7 +73,7 @@ class SupplementaryCollection:
         batches = await cache.batches()
         if context.idempotency_key in batches:
             batch = batches[context.idempotency_key]
-            await store.retain_candidate_evidence(batch.items[:20])
+            await store.retain_candidate_evidence(batch.items[:batch_size])
             return batch.output
         await check_collection_budget(store)
         def sources(values):
@@ -97,10 +98,10 @@ class SupplementaryCollection:
                 "title": item.title[:1000], "source_excerpt": item.source_excerpt[:500],
                 "content": item.content[:1500], "source_id": item.source, "channel": item.channel,
                 "published_at": item.published_at.isoformat() if item.published_at else None,
-                "rank": item.rank} for item in accepted[:20]],
+                "rank": item.rank} for item in accepted[:batch_size]],
             "statistics": {"fetched_count": len(items), "matched_count": len(accepted),
-                           "returned_count": min(len(accepted), 20)},
-            "has_more": len(accepted) > 20,
+                           "returned_count": min(len(accepted), batch_size)},
+            "has_more": len(accepted) > batch_size,
             "source_results": [source.model_dump(mode="json") for source in result.source_results],
             "failures": [{"source_id": failure.source_id, "error_type": failure.error_type}
                          for failure in result.failures],
@@ -109,5 +110,5 @@ class SupplementaryCollection:
         async with store.transaction():
             pass  # 写入缓存前先检查父任务执行权，正式提交时仍会再次检查。
         batch = await cache.put(context.idempotency_key, CandidateBatch(items=accepted, output=output))
-        await store.retain_candidate_evidence(batch.items[:20])
+        await store.retain_candidate_evidence(batch.items[:batch_size])
         return batch.output

@@ -6,13 +6,13 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 
 from config.filter_settings import KeywordSettings
-from config.task_settings import ExecutionMode
 from src.db.failures import ProcessingError
 from src.news.collect import CollectionResult
 from src.news.filter import FilterOutcome
 
 
 RunStatus = Literal["queued", "running", "success", "partial", "failed", "cancelled"]
+ExecutionMode = Literal["workflow", "agent"]
 ResolvedMode = Literal["workflow", "agent"]
 FilterStatus = Literal["kept", "excluded", "insufficient", "failed"]
 
@@ -41,11 +41,13 @@ class SessionRead(BaseModel):
 
 
 class UserPreferencesBody(BaseModel):
-    """仅保存个人选择；未设置的字段不覆盖未来任务的系统默认值。"""
+    """个人设置仅存用户表；null 重置到应用中性值，不从文件继承个人偏好。"""
     model_config = ConfigDict(extra="forbid")
     default_task_type: ExecutionMode | None = None
-    source_ids: list[str] | None = Field(default=None, min_length=1, max_length=200)
+    source_ids: list[str] | None = Field(default=None, max_length=200)
     keyword: KeywordSettings | None = None
+    notification_email: str | None = Field(default=None, min_length=3, max_length=320,
+        pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$", description="个人通知收件邮箱；当前仅保存设置，通知投递尚未实现。")
 
     @field_validator("source_ids")
     @classmethod
@@ -67,14 +69,42 @@ class UserPreferencesBody(BaseModel):
         return value
 
 
+class SettingLocation(BaseModel):
+    key: str
+    scope: Literal["user", "server", "device"]
+    storage: str
+    edit_via: str
+
+
+class SettingsSource(BaseModel):
+    id: str
+    name: str
+    channel: Literal["newsnow", "feed", "opencli"]
+    enabled: bool
+    authorized: bool
+    selected: bool
+    unavailable_reason: str | None = None
+
+
+class UserSettingsRead(BaseModel):
+    """个人设置、应用中性初值和安全系统摘要，不返回连接凭据。"""
+    preferences: UserPreferencesBody
+    defaults: UserPreferencesBody
+    effective: UserPreferencesBody
+    origins: dict[str, str]
+    sources: list[SettingsSource]
+    server: dict
+    locations: list[SettingLocation]
+
+
 class RunCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    task_type: ExecutionMode | None = Field(default=None, description="workflow 关键词采集；agent 自主调查；省略时使用 task.yaml 的默认模式，仅覆盖本次任务")
+    task_type: ExecutionMode | None = Field(default=None, description="workflow 关键词采集；agent 自主调查；省略时使用个人数据库模式，未设置采用应用缺省 agent")
     question: str | None = Field(default=None, min_length=1, max_length=4000,
                                 description="Agent 调查问题；第一版基于本站已入库资讯")
     run_id: UUID | None = Field(default=None, description="可选幂等 ID；同一 ID 重复提交只返回已有任务")
     source_ids: list[str] | None = Field(default=None, min_length=1, max_length=200,
-                                        description="从服务器已启用来源中选择；省略使用全部已启用来源")
+                                        description="从已启用且授权来源中选择；个人任务省略时使用个人来源选择，未选择时不能运行 Workflow")
     keyword: KeywordSettings | None = None
 
     @model_validator(mode="after")

@@ -15,7 +15,6 @@ from yaml import YAMLError
 from config.connect_settings import DatabaseSettings
 from config.crawl_settings import CrawlSettings
 from config.filter_settings import FilterSettings
-from config.task_settings import TaskSettings
 from src.news.collect import collect_result
 from src.db.database import ExecutionLost
 from src.news.enrich import enrich_news
@@ -26,6 +25,7 @@ from src.schemas import PipelineResult
 from src.db.save_run_results import finish_run
 from src.service.run_service import begin_run, get_run_execution, get_run_record, maintain_run_lease, load_run, mark_terminated, require_run, submit_run
 from src.service.source_service import authorized_crawl, snapshot_crawl
+from src.service.account_service import resolve_preferences
 
 logger = logging.getLogger(__name__)
 
@@ -38,7 +38,7 @@ def select_news_mode(task_type, *, from_default=False):
     if task_type not in ("workflow", "agent"):
         raise ValueError("未知的任务类型")
     return {"task_type": task_type, "resolved_mode": task_type,
-            "mode_reason": "使用配置默认执行方式" if from_default else "用户指定执行方式"}
+            "mode_reason": "使用应用缺省执行方式" if from_default else "用户指定执行方式"}
 
 
 def require_workflow_mode(snapshot):
@@ -52,16 +52,15 @@ def require_workflow_mode(snapshot):
 
 
 def prepare_run(body, preferences=None, *, owner_id=None):
-    """业务参数按请求 > 个人偏好 > 环境 > YAML > 默认值合并，系统执行限制不开放个人覆盖。"""
-    preferences = preferences or {}
-    if hasattr(preferences, "model_dump"):
-        preferences = preferences.model_dump(exclude_none=True)
+    """个人字段按请求 > 用户表 > 中性初值合并；系统策略独立读取服务端配置。"""
+    raw_preferences = preferences.model_dump(exclude_none=True) if hasattr(preferences, "model_dump") else (preferences or {})
+    preferences = resolve_preferences(preferences).model_dump(exclude_none=True)
     from_default = body.task_type is None
-    task_type = (preferences.get("default_task_type") or TaskSettings.load().default_task_type) if from_default else body.task_type
+    task_type = preferences["default_task_type"] if from_default else body.task_type
     # 补齐默认模式后重新校验模式所需参数，避免缺少 question 时偷偷切换流程。
     body = type(body).model_validate({**body.model_dump(), "task_type": task_type})
     selection = select_news_mode(task_type, from_default=from_default)
-    if from_default and preferences.get("default_task_type"):
+    if from_default and raw_preferences.get("default_task_type"):
         selection["mode_reason"] = "使用个人默认执行方式"
     if selection["resolved_mode"] == "agent":
         from config.agent_settings import load_agent_snapshot
@@ -72,7 +71,7 @@ def prepare_run(body, preferences=None, *, owner_id=None):
         return {"execution": selection, "analysis": analysis}
     body = type(body).model_validate({**body.model_dump(), **{
         field: preferences[field] for field in ("source_ids", "keyword")
-        if getattr(body, field) is None and preferences.get(field) is not None}})
+        if getattr(body, field) is None and (owner_id is not None or field == "keyword")}})
     crawl = authorized_crawl(CrawlSettings.load(), owner_id)
     if body.source_ids is not None:
         selected = set(body.source_ids)
@@ -91,6 +90,8 @@ def prepare_run(body, preferences=None, *, owner_id=None):
     if "keyword" in updates:
         updates["keyword"] = updates["keyword"].model_dump()
     settings = load_filter_settings(overrides=updates)
+    if owner_id is not None and not any(source.enabled for source in crawl.iter_sources()):
+        raise ValueError("请先在个人设置或本次请求中选择可用的 Workflow 来源")
     snapshot = snapshot_settings(crawl, settings)
     snapshot["execution"] = selection
     return snapshot
@@ -138,7 +139,7 @@ async def run_pipeline(crawl_settings=None, filter_settings=None, *, run_id=None
             settings = filter_settings or load_filter_settings()
         else:
             # worker 仅使用已保存的业务快照，不读取当前筛选文件。
-            settings = FilterSettings(_env_file=None)
+            settings = FilterSettings()
         snapshot = prepared_snapshot
         if snapshot is None:
             snapshot = snapshot_settings(crawl, settings)

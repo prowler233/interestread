@@ -11,5 +11,4 @@ __pycache__/
 !/config/crawl.example.yaml
 !/config/filter.example.yaml
 !/config/agent.example.yaml
-!/config/task.example.yaml
 AGENTS.md

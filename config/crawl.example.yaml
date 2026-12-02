@@ -170,6 +170,13 @@ platforms:
     args: ['{query}', '--sort', new, '--subreddit', MachineLearning]  # 去掉 --subreddit 和社区名即可全站搜索。
     # query: machine learning
     fields: *reddit_fields
+    # 已安装适配器确有只读详情命令时，才在此声明；命令及字段以本地实际能力为准。
+    # detail:
+    #   command: 实际详情子命令
+    #   args: ['{url}']          # 必须是独立参数，不执行 Shell；可附固定参数。
+    #   url_hosts: [reddit.com, www.reddit.com]  # 精确主机，不接受通配符。
+    #   fields: {content: 实际正文字段, author: 实际作者字段}
+    # 成功响应须是 {ok: true, data: 单个对象或单元素列表}，content 映射为正文文本。
     limit: 20
   - id: x-ai
     name: X 关键词搜索

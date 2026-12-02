@@ -79,6 +79,28 @@ class InformationToolsTests(AccountDatabaseFixture):
                 analysis_sessions.c.run_id == run).order_by(analysis_tool_calls.c.position,
                     analysis_tool_calls.c.started_at))).mappings().all()
 
+    async def test_candidate_batch_limit_keeps_unreturned_items_searchable(self):
+        """批次限制只约束交付，未返回正文候选仍可检索，无需重复联网采集。"""
+        item = NewsItem(channel="feed", source="feed", title="Battery notice",
+                       url="https://news.example/battery", content="Battery replacement announced.")
+        snapshot = self.snapshot(candidate_batch_size=1)
+        snapshot["analysis"]["news_search_protocol"] = "terms_v2"
+        run = await submit_run(self.sessions, snapshot, owner_id=self.user_id)
+        model = ScriptedModel(
+            self.action("refresh_sources", source_ids=["feed", "hot"]),
+            self.action("search_news", query="Battery", limit=10),
+            self.final(item, self.user_id))
+        await execute_run(run, session_factory=self.sessions, ai_client=model)
+        self.assertEqual((await require_run(self.sessions, run, owner_id=self.user_id))["status"], "success")
+        rows = {row["name"]: row for row in await self.tool_rows(run)}
+        refresh, search = rows["refresh_sources"]["result"], rows["search_news"]["result"]
+        self.assertEqual(refresh["statistics"], {"fetched_count": 3, "matched_count": 3, "returned_count": 1})
+        self.assertTrue(refresh["has_more"])
+        self.assertEqual(len(search["items"]), 1)
+        self.assertEqual(search["items"][0]["content"], item.content)
+        self.assertEqual(search["limit"], 1)
+        self.assertEqual(len(self.requests), 2)
+
     async def test_rss_and_hotlist_refresh_do_not_require_or_send_search_query(self):
         item = NewsItem(channel="feed", source="feed", title="Battery notice", url="https://news.example/battery",
                         content="Battery replacement announced.")

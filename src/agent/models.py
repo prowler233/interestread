@@ -2,6 +2,7 @@
 from typing import Annotated, Any, Literal
 from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from src.reports.visualization import Visualization
 
 
 class StrictModel(BaseModel):
@@ -28,6 +29,7 @@ class Analysis(StrictModel):
     summary: str = Field(min_length=1, max_length=4000)
     findings: list[Finding] = Field(default_factory=list, max_length=30)
     limitations: list[str] = Field(default_factory=list, max_length=20)
+    visualizations: list[Visualization] = Field(default_factory=list, max_length=8)
 
 
 class PlanItem(StrictModel):
@@ -104,6 +106,7 @@ class AnalysisResult(BaseModel):
     sources: list[dict] = Field(default_factory=list)
     termination_reason: str | None
     usage: dict = Field(default_factory=dict)
+    presentation: dict | None = None
 
 
 class ToolClaim(StrictModel):

@@ -135,6 +135,9 @@ class AgentLoop:
 
     async def validate_completion(self, action):
         state = await self.store.state()
+        validator = getattr(self.store, "validate_action", None)
+        if validator is not None:
+            await validator(action, state)
         if state["plan_state"] is not None:
             PlanManager.advance(PlanState.model_validate(state["plan_state"]), action, state["evidence"], self.settings)
             return

@@ -5,6 +5,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.responses import HTMLResponse
 
 from src.service.extraction_service import InvalidRunSettings, schedule_extraction
 from src.agent.models import AnalysisResult
@@ -27,7 +28,7 @@ from src.service.run_service import (
 )
 from src.schemas import (
     ErrorRead, FilterStatus, NewsRead, ObservationRead, Page, PipelineResult, RunAccepted,
-    RunCreate, RunRead, RunStatus, AccountCredentials, SessionRead, UserPreferencesBody, UserRead,
+    RunCreate, RunRead, RunStatus, AccountCredentials, SessionRead, UserPreferencesBody, UserRead, UserSettingsRead,
 )
 from src.service import account_service
 
@@ -96,6 +97,15 @@ async def replace_preferences(request: Request, body: UserPreferencesBody, ident
     return await account_service.save_preferences(request.app.state.sessions, identity.user.id, body)
 
 
+@account_router.get("/me/settings", response_model=UserSettingsRead)
+async def read_settings(request: Request, identity: CurrentSession):
+    from src.service.settings_service import get_user_settings, SettingsUnavailable
+    try:
+        return await get_user_settings(request.app.state.sessions, identity.user.id)
+    except SettingsUnavailable:
+        raise HTTPException(503, "服务器设置暂不可读取，请联系部署者检查配置") from None
+
+
 async def authenticate(request: Request, response: Response,
                        credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]):
     settings = request.app.state.api_settings
@@ -160,6 +170,22 @@ async def run_result(request: Request, run_id: UUID):
         raise HTTPException(404, "任务不存在") from None
     except RunResultUnavailable as error:
         raise HTTPException(409, str(error), headers={"Retry-After": "2"}) from None
+
+@router.get("/runs/{run_id}/report", response_class=HTMLResponse, tags=["分析"])
+async def run_report(request: Request, run_id: UUID, download: bool = False):
+    from src.service.report_service import get_analysis_report, report_csp
+    try:
+        content = await get_analysis_report(request.app.state.sessions, run_id, owner_id=request.state.owner_id)
+    except RunNotFound:
+        raise HTTPException(404, "任务不存在") from None
+    except RunResultUnavailable as error:
+        raise HTTPException(409, str(error)) from None
+    headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+               "Content-Security-Policy": report_csp()}
+    if download:
+        headers["Content-Disposition"] = f'attachment; filename="interestread-{run_id}.html"'
+    return HTMLResponse(content, headers=headers)
+
 
 @router.get("/runs/{run_id}/errors", response_model=Page[ErrorRead], tags=["任务"])
 async def run_errors(request: Request, run_id: UUID, limit: Limit = 20, offset: Offset = 0):

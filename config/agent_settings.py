@@ -32,6 +32,7 @@ class RuntimeSettings(BaseModel):
     completion_retries: int = Field(default=2, ge=0, le=5)
     max_collection_calls: int = Field(default=3, ge=0, le=20)
     collection_timeout: float = Field(default=120, gt=0, le=600)
+    candidate_batch_size: int = Field(default=20, ge=1, le=60)
 
     @model_validator(mode="after")
     def require_prices_for_cost_limit(self):
@@ -112,8 +113,13 @@ def load_agent_snapshot(question):
         ai.url.scheme == "https" and ai.url.host == "api.deepseek.com" and
         ai.url.port in (None, 443) and ai.api_key.get_secret_value() else None)
     return {"question": question, "architecture": "plan_execute", "collection_tool_protocol": "search_refresh_v2",
+            "news_search_protocol": "terms_v2",
+            "content_output_protocol": "content_only_v1",
+            "screening_protocol": "relevance_v1",
+            "conclusion_protocol": "brief_v1",
+            "presentation_protocol": "evidence_views_v1",
             "provider_search": provider_search,
-            "content_fetch": provider_search,
+            "content_fetch": {"protocol": "content_v2", "public_provider": "deepseek" if provider_search else None},
             "limits": settings.effective_limits(), "collection": collection,
             "settings": settings.model_dump(mode="json", exclude={"ai", "prompt_file", "phase_prompt_files"}),
             "ai": ai.model_dump(mode="json", exclude={"url", "api_key"}),

@@ -75,11 +75,12 @@ class ProviderWebSearch:
             await store.retain_candidate_evidence(batch.items)
             return batch.output
         await check_collection_budget(store)
-        payload = {"query": args.query, "count": args.limit, "need_content": not bool(store.snapshot.get("content_fetch"))}
+        result_limit = min(args.limit, store.limits.get("candidate_batch_size", 20))
+        payload = {"query": args.query, "count": result_limit, "need_content": not bool(store.snapshot.get("content_fetch"))}
         reply = SearchResponse.model_validate(await request_provider(store, SEARCH_ENDPOINT, payload, transport=self.transport))
         items, skipped, seen = [], 0, set()
         observed_at = now()
-        for raw in reply.results[:args.limit]:
+        for raw in reply.results[:result_limit]:
             try:
                 hit = SearchHit.model_validate(raw)
                 if hit.url.username or hit.url.password:
@@ -97,7 +98,8 @@ class ProviderWebSearch:
             "news_item_id": str(item_identity(item, store.owner_id)), "url": str(item.url), "title": item.title[:1000],
             "source_excerpt": item.source_excerpt[:1000], "content": item.content[:3000], "source_id": item.source,
             "channel": item.channel, "published_at": item.published_at.isoformat() if item.published_at else None,
-            "content_available": bool(item.content)} for item in items],
+            **({} if store.snapshot.get("content_output_protocol") == "content_only_v1"
+               else {"content_available": bool(item.content)})} for item in items],
             "skipped_count": skipped, "billing": {"basis": "per_request", "cost_usd": None},
             "scope": "DeepSeek 全网搜索；摘要由搜索服务提供，未经原网页独立核验；正文可能缺失或截断，不能把摘要当作已核验全文。"}
         async with store.transaction():

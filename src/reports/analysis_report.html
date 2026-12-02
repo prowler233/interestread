@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>$page_title · InterestRead</title>
+<style>$css</style>
+</head>
+<body>
+<header class="masthead"><div class="brand"><span class="mark" aria-hidden="true">i</span>InterestRead</div><div class="edition">调查与分析报告</div></header>
+<div class="layout">
+<aside class="sidebar" aria-label="报告目录"><p class="nav-title">本篇目录</p><nav class="toc">$toc</nav><div class="sidebar-note">依据实际取得的资料整理<br>参考来源可追溯</div></aside>
+<main class="report">
+$preview
+<div class="eyebrow">事件调查 · 分析报告</div>
+<h1>$question</h1>
+<div class="metadata">$badge<span>生成于 $generated_at</span><span>$finding_count 项发现</span><span>$source_count 篇参考来源</span></div>
+$notice
+<details class="mobile-toc"><summary>查看报告目录</summary><nav class="toc">$toc</nav></details>
+<section id="overview" class="section"><h2><span class="section-number">01</span>核心结论</h2><div class="summary-box"><div class="prose">$summary</div></div></section>
+$visualizations
+$details_open
+<section id="findings" class="section"><h2><span class="section-number">02</span>分析发现</h2>$findings</section>
+<section id="limitations" class="section"><h2><span class="section-number">03</span>信息缺口与分析限制</h2>$limitations</section>
+<section id="references" class="section"><h2><span class="section-number">04</span>参考来源</h2><p class="section-intro">仅列出本报告实际引用的资料。标题与链接对应原始来源。</p>$references</section>
+$details_close
+<footer class="report-footer"><span>InterestRead · 调查记录</span><span>文内编号对应参考来源</span></footer>
+</main>
+</div>
+<footer class="page-footer">InterestRead · 让信息有据可循</footer>
+</body>
+</html>

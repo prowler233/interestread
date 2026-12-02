@@ -16,6 +16,17 @@ from src.schemas import UserPreferencesBody, UserRead
 PASSWORD_ITERATIONS = 600000
 
 
+def neutral_preferences():
+    """新账户的中性初值；不读取文件、环境或其他用户的偏好。"""
+    return UserPreferencesBody(default_task_type="agent", source_ids=[], keyword={"include": [], "exclude": []})
+
+
+def resolve_preferences(preferences):
+    personal = preferences.model_dump(mode="json", exclude_none=True) if hasattr(preferences, "model_dump") else {
+        key: value for key, value in (preferences or {}).items() if value is not None}
+    return UserPreferencesBody.model_validate({**neutral_preferences().model_dump(mode="json"), **personal})
+
+
 class UsernameTaken(ValueError):
     """规范化后的用户名已被占用。"""
 
@@ -61,6 +72,8 @@ async def register_user(sessions, credentials):
                 index_elements=[users.c.username]).returning(users))).mappings().one_or_none()
         if row is None:
             raise UsernameTaken
+        await session.execute(insert(user_preferences).values(user_id=row["id"],
+            preferences=neutral_preferences().model_dump(mode="json", exclude_none=True), updated_at=now()))
         return UserRead.model_validate(row)
 
 

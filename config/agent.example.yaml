@@ -9,6 +9,7 @@ ai:
   max_tokens: 4096
   format_retries: 1           # 事件信息提取等结构化调用的格式修正上限。Agent 使用 runtime.format_retries。
 runtime:
+  candidate_batch_size: 20    # 每次获取工具最多交付多少条候选；不足不等待，正文片段一起初筛。
   max_collection_calls: 3      # 每次分析最多发起的不同补采操作数，0 表示禁用。
   collection_timeout: 120     # 补采工具独立超时，整体任务时限仍生效。
   max_turns: 24               # 规划、ReAct、独立复核与最终综合均计入轮数。

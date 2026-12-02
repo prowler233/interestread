@@ -17,7 +17,6 @@ cp .env.example .env
 cp config/crawl.example.yaml config/crawl.yaml
 cp config/filter.example.yaml config/filter.yaml
 cp config/agent.example.yaml config/agent.yaml
-cp config/task.example.yaml config/task.yaml
 ```
 
 已有本地配置时跳过对应的复制命令，避免覆盖。`.env` 和实际 YAML 配置已被 Git 忽略；示例文件可提交。使用 Agent 调查前，在 `.env` 中设置 `FILTER_AI__URL` 和 `FILTER_AI__API_KEY`，并在 `agent.yaml` 的 `ai` 段中选择模型。
@@ -88,7 +87,7 @@ POST /api/runs 的允许参数示例：
 }
 ```
 
-task_type 可省略，使用 config/task.yaml 中的 default_task_type，默认 agent；agent 必须提供 question。source_ids 只能从服务器已启用来源中选取，示例 ID 也须在配置中启用。
+task_type 可省略，使用本人数据库中的 default_task_type；未设置采用应用中性初值 agent，必须提供 question。个人 Workflow 的 source_ids 来自个人设置或本次请求，未选择来源时返回 422；只能选择服务器启用且已授权的来源。
 `task_type` 选择执行方式；采集流程仅使用关键词规则，AI 调查统一由 AgentLoop 执行：
 
 | task_type | 选择含义 | 当前行为 |
@@ -99,7 +98,7 @@ task_type 可省略，使用 config/task.yaml 中的 default_task_type，默认 
 用户选择的 `task_type`、后端确定的 `resolved_mode` 和选择原因保存到配置快照的 `execution` 中；创建、状态、列表及恢复接口返回这两个字段。重复提交和恢复沿用已保存的选择。请求字段统一为 task_type，不接受旧的 mode 字段；事件接口的 mode: ai/rules 仍表示事件判定方法。
 
 不接受来源 URL、OpenCLI 命令、凭据或文件路径。
-个人任务的业务参数按请求 > 个人数据库偏好 > 环境变量 > YAML > 默认值覆盖；系统任务没有个人偏好层。覆盖只对本轮生效，不改写配置文件；模型凭据、提示词和执行上限不接受个人覆盖。
+个人模式、来源选择和关键词按请求 > 本人数据库偏好 > 应用中性初值合并，不再读取 YAML 或环境变量中的个人默认值。系统任务没有个人层，Workflow 需显式指定模式，可从本次请求提供关键词；来源省略时使用系统启用目录。模型凭据、提示词、来源能力开关和执行上限始终独立从服务端配置读取，不接受个人覆盖。已有任务继续按原快照恢复。
 AI 模式仍需先在服务器配置模型与凭据，API 不接收模型密钥。
 run_id 可用作客户端幂等 ID：重复 ID 返回已有任务，忽略新请求中的业务参数；要重新执行请使用新 ID。
 
@@ -121,11 +120,40 @@ Agent 的采集工具直接由现有来源配置和授权规则生成，不维�
 |---|---|---|
 | `refresh_sources` | 拉取 RSS、热榜或 OpenCLI 固定列表 | `source_ids` 选择来源，`limit` 限制每个来源条数；`keyword` 可选，只在拉取后匹配标题/摘要/正文，null 表示不过滤；没有 query 参数 |
 | `search_sources` | 调用已配置 OpenCLI 的原生平台搜索 | `source_ids` 只能选支持搜索的来源，`query` 必填且不能全为空白，`limit` 限制每个来源条数；不再用完整查询词对平台命中做二次逐字筛选 |
-| `search_news` / `read_news` | 查询库内及当前任务候选、读取已取得的正文 | 保留关键词检索与分段读取能力，不自动访问任意网页 |
-| `fetch_news_content` | 分析时按资讯 ID 补取缺失的公开网页正文 | 复用已有正文，只接受当前任务候选或本人可访问资讯 ID；不接受任意 URL，平台登录详情暂未接入 |
+| `search_news` | 检索本人库内及当前任务候选 | 新任务支持空格/逗号分隔多词，任一词召回；按词覆盖、字段权重和观察时间排序，返回可引用的命中片段，支持来源/发布时间过滤和分页 |
+| `read_news` | 分段读取已取得正文 | offset/length 使用字符单位，不访问原网页 |
+| `fetch_news_content` | 按资讯 URL 获取正文和可用详情 | `news_item_id` 与 `url` 二选一；已有内容默认复用，`refresh=true` 允许继续补取部分正文；优先已授权 OpenCLI 详情命令，否则读取公开网页，不按原始渠道限制 |
 | `web_search` | 调用 DeepSeek 官方 Search API 搜索公开网页 | `query` 必填，1～128 字符；`limit` 为 1～10。复用当前模型连接的 DeepSeek API Key，不需要第三方搜索 Key |
 
-两种采集工具共用 `max_collection_calls`，切换工具不会重新获得采集配额；每次最多选择 3 个来源，每来源最多 20 条，每次向模型交付最多 20 条。结果提供来源、渠道、发布时间、来源内排名以及 `source_results`、`statistics.fetched_count/matched_count/returned_count`、`has_more` 和失败摘要，帮助模型区分采集失败、来源为空、过滤无命中及候选输出截断。排名仍只在同一来源内有意义，发布时间未知时保留 null。
+两种采集工具共用 `max_collection_calls`，切换工具不会重新获得采集配额；每次最多选择 3 个来源，每来源最多 20 条。每次获取工具交付候选的条数由 `runtime.candidate_batch_size` 控制，默认 20、范围 1～60；库内搜索与 Web Search 同样受此上限和各自 limit 约束。结果提供来源、渠道、发布时间、来源内排名以及 `source_results`、`statistics.fetched_count/matched_count/returned_count`、`has_more` 和失败摘要，帮助模型区分采集失败、来源为空、过滤无命中及候选输出截断。排名仍只在同一来源内有意义，发布时间未知时保留 null。
+
+新任务将相关性筛选单独记录：
+
+| 工具 | 作用 |
+|---|---|
+| `screen_news` | 批量提交已交付资讯的 keep（保留）、skip（跳过）、defer（待定）和简短相关性理由；不接受分析结论字段，不联网 |
+| `list_screening` | 按 pending/keep/skip/defer/all 分页查看本次候选、已交付内容和筛选数量，用于恢复或继续筛选 |
+
+每批获取结果真正交付模型后，程序在 PostgreSQL 分析会话登记未筛项；未交付的缓存候选不视为已筛。AI 结合标题、摘要和已有正文判断相关性，程序只校验记录和执行边界。有 pending 时，下一次模型行动只能先提交筛选或查看筛选列表，不能直接继续补采、读取详情、重规划跳过筛选或提交分析。筛选完再进入原有子任务分析与独立复核，不增加另一套 Agent Loop。
+
+正文读取在命中旧工具缓存前也检查当前状态：skip 项先改为 keep/defer 才能补读；defer 可补读澄清，分析及复核引用只接受 keep 项。仍有待定候选时，分析须说明未纳入的范围限制。程序不替模型判断事实或相关性，keep 不等于事实已经证实。既有逐字引用、预算、执行权及来源授权检查继续生效。
+
+“保留”只是进入可用证据池，不要求每条资讯分别写结论，也不把全部全文一次传给模型。执行阶段按子问题选择相关保留项，复用已取得文字，必要时读取或补取详情，比较事实、观点、冲突和缺口；子任务分析仍经独立复核，最终综合输出 `summary/findings/limitations`。实际使用的引用由 findings.citations 关联资讯 ID 和原文摘录。
+
+最终后端结果的 `sources` 已提供参考来源列表，每条含资讯 ID、标题 `title` 和原文链接 `url`，服务器从实际引用证据生成，不要求模型拼写标题/URL。按资讯 ID 去重，保留但未引用、跳过及待定项不列入参考来源；无可引用证据时保持空列表并说明限制，不编造参考文献。该结构可直接以“文章标题 — 原文 URL”展示，现已提供下述 HTML 报告查看及下载，完整业务 Web 前端仍待后续实现。
+
+### HTML 调查报告
+
+新任务最终结论固定为三行：**结论 / 依据 / 待确认**。每行尽量 40 字以内，程序限制标签后的内容最多 80 字，拒绝额外前言或长段格式，沿原有纠错机制要求模型修正。summary 仍为同一字符串字段，详细发现、完整限制及标题/URL 参考来源保留；不新增一套分析或模型调用。内部 conclusion_protocol=brief_v1 固定在新任务快照，旧任务仍接受原 summary 并兼容展示。
+
+
+`GET /api/runs/{run_id}/report` 返回完整 HTML；追加 `?download=true` 下载单文件报告。沿用现有 Bearer 认证和用户范围，当前账户只能读取自己的报告；系统共享密钥只能读取系统范围。任务尚未完成、没有分析结果或属于 Workflow 时返回 409，跨用户任务返回 404。现有 JSON 结果接口保留。
+
+报告直接渲染已保存的 `summary/findings/limitations/sources`，不调用模型，不发起补采，不新增报告表或迁移。采用浅灰白、低饱和绿灰配色，结论前置、分析发现、可展开原文摘录、限制及标题/URL 参考来源；引用编号可跳转与返回。来源按实际引用顺序编号并按资讯 ID 去重，未引用资料不展示；无证据不生成虚假时间线或图表。桌面侧边目录、手机折叠目录，支持离线阅读和浏览器打印。
+
+服务编排位于 `src/service/report_service.py`，模板与自包含 CSS 位于 `src/reports/`。模型文字作为纯文本转义，外链仅允许无凭据的 HTTP(S)，不引用外部字体、脚本或样式资源。响应禁止缓存，报告文件不包含登录令牌；已有客户端以认证请求获取 HTML 后可展示或下载，浏览器直接访问认证接口仍需按现有认证机制提供凭据。
+
+内部 `screening_protocol=relevance_v1` 仅为新任务快照协议，旧任务缺省不启用，恢复继续沿用原流程。取舍、理由、更新时间和关联工具调用保存在现有证据 JSON，调用历史沿用分析追踪，不新增业务表或迁移；修改可逆，同参数 keep→skip→keep 能再次生效，同一调用的中断重放不重复覆盖结果。调查上下文独立注入各状态数量，压缩后仍能用 `list_screening` 找回候选与取舍。
 
 工具调用参数示例（来源必须已启用且已授权）：
 
@@ -151,11 +179,17 @@ Agent 的采集工具直接由现有来源配置和授权规则生成，不维�
 
 `CRAWL_ENABLED` 和渠道开关控制 NewsNow/Feed/OpenCLI 来源采集，全网搜索的可用性由上述模型平台条件决定；`max_collection_calls=0` 同时禁用来源补采和全网搜索。
 
-接口及同 Key 认证依据 [DeepSeek Search API](https://api-docs.deepseek.com/api/search/) 和 [Search & Fetch 官方说明](https://api-docs.deepseek.com/guides/search/)。新任务发送 `query`、`count` 及 `need_content=false`，先取得标题、链接和搜索摘要；旧快照保留原有请求行为。支持服务商的站点、语言与时间限定语法，返回标题、链接、搜索摘要与可用正文。服务商额外生成的 `summary` 不作为原文证据；搜索摘要仍未经原网页独立核验。缺少正文时保持空值，不编造全文；有正文时可用 `read_news` 继续分段读取。分析阶段选中候选后，可用辅助工具 `fetch_news_content(news_item_id)` 调用同 Key 的 [DeepSeek Fetch API](https://api-docs.deepseek.com/api/fetch/) 补正文，再核对和引用；不会在 Workflow 初筛中逐条抓取。正文复用现有证据快照及最终引用事务，补取后刷新读取缓存，保留原标题与 URL 身份；重复调用复用已有正文。RSS、热榜及全网搜索的公开链接均可按需补取；缺少正文的 OpenCLI 资讯需要已授权详情命令，当前拒绝发送到公开网页服务。
+接口及同 Key 认证依据 [DeepSeek Search API](https://api-docs.deepseek.com/api/search/) 和 [Search & Fetch 官方说明](https://api-docs.deepseek.com/guides/search/)。新任务发送 `query`、`count` 及 `need_content=false`，先取得标题、链接和搜索摘要；旧快照保留原有请求行为。支持服务商的站点、语言与时间限定语法，返回标题、链接、搜索摘要与可用正文。服务商额外生成的 `summary` 不作为原文证据；搜索摘要仍未经原网页独立核验。缺少正文时保持空值，不编造全文；有正文时可用 `read_news` 继续分段读取。分析阶段选中候选后，可用辅助工具 `fetch_news_content` 获取正文和详情，再核对和引用；不会在 Workflow 初筛中逐条抓取。新任务使用 `content_v2` 协议，参数为 `news_item_id` 或 `url`（二选一）和 `refresh`（默认 false）。已有内容足够时直接复用；部分正文不足或还需详情时设为 true，允许再次获取。
+
+读取路径按 URL 主机和授权能力决定，与资讯最初来自 RSS、热榜、Web Search 或 OpenCLI 无关。先检查原任务快照中已启用、已授权且当前仍有效的 OpenCLI 详情命令；没有对应能力时，通过同 Key 的 [DeepSeek Fetch API](https://api-docs.deepseek.com/api/fetch/) 读取公开内容。当前配置读取失败不会回退旧快照执行平台命令；详情命令执行失败按既有错误/重试机制报告。公开读取不具备平台登录态，不保证评论和完整正文覆盖。
+
+OpenCLI 详情复用原有执行器、超时、输出大小限制和字段解析，在已有平台来源下可选声明 `detail.command/args/url_hosts/fields`；必须使用实际存在的只读适配器命令，URL 主机精确匹配，`{url}` 为独立参数。见配置示例中的注释说明，不新增另一份适配器目录。普通用户仍无服务器 OpenCLI 登录态权限，设备授权及动态发现尚未接入。OpenCLI 详情可独立于 DeepSeek 搜索开放；公开网页回退才要求可用的官方连接及费用预算。
+
+资讯 ID 只读取本人范围或本次候选；直接 URL 先在同一范围查找可复用资讯，否则创建本次候选，最终引用才入库。拒绝带凭据和显式私有地址。正文及可用作者/时间等元数据进入现有 PostgreSQL 证据快照，补取后刷新读取缓存，保持已有标题和 URL 身份。成功请求的结果按工具幂等键保存，主动补取后的中断重试也能复用结果；旧任务继续沿用原参数和恢复协议。
 
 结果沿用 Redis 会话候选缓存、PostgreSQL 已交付证据快照及最终引用事务，使用用户范围的资讯身份，正式入库渠道为 `web`、来源为 `deepseek-web`。中断恢复复用已完成结果，最终提交前缓存丢失时仍可使用证据快照。`web_search`、`fetch_news_content` 与刷新/平台搜索共用 `max_collection_calls`，整体时限、工具重试、执行权及取消检查继续生效；HTTP 429/5xx 按现有策略有限重试，401 等永久错误不重复使用相同凭据重试。
 
-Search 与 Fetch API 按次计费，不能把模型 Token 费用当作全部调查费用；搜索或正文补取执行后总费用保持未知，`usage.external_cost_unknown=true`，`usage.cost_usd=null`，保留已知模型成本。当前未接入按次费用预算结算，因此配置 `cost_budget_usd` 的任务暂不注册全网搜索和正文补取工具，执行层也拒绝绕过。尚未真实验证账户对该搜索接口的访问权限、余额或搜索质量；专项及回归使用模拟响应，不发出付费请求。
+Search 与 Fetch API 按次计费，不能把模型 Token 费用当作全部调查费用；搜索或正文补取执行后总费用保持未知，`usage.external_cost_unknown=true`，`usage.cost_usd=null`，保留已知模型成本。当前未接入按次费用预算结算，因此配置 `cost_budget_usd` 的任务不开放全网搜索及付费公开网页读取；已授权 OpenCLI 详情与已有内容复用不受该外部费用限制。尚未真实验证账户对该搜索接口的访问权限、余额或搜索质量；专项及回归使用模拟响应，不发出付费请求。
 
 ### 候选证据与恢复
 
@@ -171,7 +205,7 @@ Agent 补采候选先进入按会话隔离的 Redis，24 小时 TTL。任务、�
 
 工具分别用 Pydantic 声明参数，注册表据此生成模型的严格输出结构；新增工具不需要修改 Agent 核心的参数字段。上下文压缩保留近期完整消息，并从早期记录提取带资讯 ID、URL 的逐字证据、已查参数和待核实问题；原文摘录不经过模型改写，不代表已经独立核实。完整消息和原始证据仍可从追踪记录读取。
 
-查询工具读取本站数据；刷新和平台搜索工具允许按配置来源联网补采，最终引用的新资讯才正式入库。库内检索支持标题、摘要和正文关键词，尚无语义检索；论文与事件工具读取已存数据，不触发事件刷新。引用校验仍只保证原文与来源对应，不保证结论在语义上成立。
+查询工具读取本站数据；刷新和平台搜索工具允许按配置来源联网补采，最终引用的新资讯才正式入库。库内检索支持标题、摘要和正文的多词字面匹配、相关性排序及命中片段，尚无语义检索；论文与事件工具读取已存数据，不触发事件刷新。引用校验仍只保证原文与来源对应，不保证结论在语义上成立。
 
 ```bash
 curl -X POST http://127.0.0.1:8000/api/runs \
@@ -179,13 +213,13 @@ curl -X POST http://127.0.0.1:8000/api/runs \
   -d '{"task_type":"agent","question":"Nova 召回事件有哪些证据，来源时间有何差异？"}'
 ```
 
-省略 task_type 时使用 config/task.yaml 的 default_task_type（默认 agent），可用 TASK_DEFAULT_TASK_TYPE 覆盖配置；传入 task_type 只影响本次任务，不改写 YAML。缺少 agent 所需 question 时返回 422，不自动切换模式。独立分析不接受 source_ids、keyword 等采集参数；workflow 接收现有来源和筛选配置，自主调查问题使用 agent。
+省略 task_type 时使用本人数据库保存的 default_task_type，未设置采用 agent；传入 task_type 只影响本次任务。已移除 task.yaml 和 TASK_DEFAULT_TASK_TYPE 的运行时读取。缺少 agent 所需 question 时返回 422，不自动切换模式。独立分析不接受 source_ids、keyword 等采集参数；Workflow 使用个人或本次请求的来源与关键词，自主调查问题使用 agent。
 
 Agent 逐轮提交经过结构校验的行动，程序顺序执行工具并将结果回填，再由模型选择下一步或结束。复用现有模型结构化输出适配层，不依赖模型服务商原生多工具协议。首批七个基本工具：
 
-- search_news：默认搜索标题、来源摘要和正文，包含非 kept 记录；search_field 可选 title/content/all，可限定 source_id 和带时区的 published_after/published_before，并支持分页。发布时间未知的资讯不会命中时间条件。
+- search_news：新任务检索本人已入库资讯及本次候选，包含非 kept 记录。query 按空白或中英文逗号等分隔成 1～12 个去重词，大小写不敏感，任一词命中召回；search_field 可选 title/content/all，后者涵盖标题、来源摘要和正文。覆盖更多词优先，同覆盖数时标题匹配权重大于摘要、正文，再按最近观察时间和 ID 排序。可限定 source_id 和带时区的 published_after/published_before，并对合并去重后的结果统一分页；发布时间未知不命中时间条件。不做隐式中文分词、同义词扩展或向量检索。
 - read_news：分段读取已取得的正文，不访问原网页。
-- fetch_news_content：分析中按资讯 ID 补取缺失的公开正文，沿用官方连接校验、共享预算和费用未知标记；固定费用预算任务不开放。
+- fetch_news_content：分析中按资讯 ID 或 URL 获取正文及详情，可用 refresh=true 补取部分正文；优先已授权 OpenCLI 详情，无对应能力时读取公开网页；共用采集预算，付费公开读取标记费用未知。
 - news_history：查询采集观察时间、来源内排名及正文指纹，不提供历史正文。
 - paper_info：读取已存 arXiv/DOI 论文元数据，不调用外部论文服务，不推断同行评审状态。
 - list_sources：分页列出实际采集过的来源、资讯数量和最早/最近观察时间，不读取来源连接配置。
@@ -197,6 +231,21 @@ Agent 逐轮提交经过结构校验的行动，程序顺序执行工具并将�
 最终 finding 必须引用实际工具结果中的资讯 ID，引用文字逐字匹配工具返回的标题、摘要或正文；来源 URL 由服务器从工具证据补齐。此校验检查引用有效性，不自动证明观点的语义正确性。
 
 模型业务参数统一配置在 agent.yaml 的 ai 段，连接和凭据仍由 FILTER_AI__URL、FILTER_AI__API_KEY 提供。可将 config/agent.example.yaml 复制为 agent.yaml。配置分成 runtime 和 context 两个经过 Pydantic 校验的部分；环境变量分别使用 AGENT_RUNTIME__*、AGENT_CONTEXT__*，优先于文件。原平铺 YAML 字段不再接受。提示词通过 prompt_file 指定，在任务创建时保存全文、分层配置及有效参数快照；恢复沿用原快照。
+
+初筛结合标题、摘要、来源、时间和工具已返回的 content 大致保留相关候选，已有正文一起看，边界不清的可以先保留，不为初筛逐条额外获取全文。进入具体分析时再按需深入：已有内容够用直接分析，需要更多已取得上下文时分段读取，缺失或不足再补取。正文工具的长度与 has_more 仅辅助读取，列表 has_more 则表示更多候选；二者不证明原网页全文完整。
+
+批次设置位于服务端 `config/agent.yaml`：
+
+```yaml
+runtime:
+  candidate_batch_size: 20
+```
+
+环境变量 `AGENT_RUNTIME__CANDIDATE_BATCH_SIZE` 可覆盖。它是每次工具返回的候选交付上限，不是“攒够 N 条才调用 AI”的门槛，也不是一轮所有工具合计条数的严格上限。同轮工具依次执行完，结果一并交给下一轮模型，模型随即进行相关性判断；不足 N 条仍处理，多工具结果可合并判断。文字较长时，已有 `context.max_tool_chars`、上下文预算及压缩仍可能进一步缩小交付内容。刷新/平台搜索的其余已采候选保留在会话缓存，可按需用 `search_news` 检索，不将未交付内容当作已筛完。设置保存进新任务快照，恢复沿用旧值；旧快照缺省按原 20 条处理，不修改个人配置。
+
+工具说明采用简短能力摘要、具体返回与限制、逐参数说明的结构；调查策略仍放在系统提示词。正文工具根据本任务实际授权说明可尝试的平台详情主机及是否允许公开读取，避免只有本地详情时误认为一定能网页回退。
+
+新任务内部保存 `news_search_protocol=terms_v2`，`search_news` 工具版本为 2；旧任务缺少该标识时保留版本 1 的整段子串匹配及原结果协议，恢复不直接替换检索语义。HTTP 资讯列表与 Workflow 关键词筛选不随之改变。新任务另存内部标识 `content_output_protocol=content_only_v1`：正文统一以 `content` 交付，空表示当前结果没有正文，非空表示已有文字但不保证完整，不另加 `content_available` 或重复的 `match_excerpt/match_field`。库内检索仍返回 `matched_terms`、`relevance` 说明字面排序；正文优先返回命中片段，没有正文命中时返回已有正文开头，避免把“未命中正文”误当作“没有正文”。旧任务保留原返回协议。原文片段沿用引用校验，更多上下文在分析时按需读取。分数只代表字面相关程度，不代表可信度。数据库与候选全局合并分页，仅为最终选中结果读取完整数据库正文；未匹配的残缺候选不会遮蔽库内同 ID 的匹配正文。
 
 系统提示词按“通用规则 + 当前阶段”组装。prompt_file 指定通用规则，phase_prompt_files 的 planning / executing / reflecting / replanning / synthesis 指定五个阶段文件，默认位于 config/prompts/，相对路径以 config/ 为基准。可通过 AGENT_PHASE_PROMPT_FILES__PLANNING 等环境变量覆盖。创建任务时保存全部提示词正文，每轮选择当前阶段作为 system 消息；调用记录和预算估算使用相同内容。恢复沿用原快照，不重新读取文件，提示词修改对新建任务生效。
 
@@ -338,6 +387,37 @@ TASK_QUEUE_LOW_WATERMARK=500
 
 ## 用户账户、数据隔离与个人配置
 
+个人默认模式、Workflow 来源选择、关键词和通知收件邮箱仅保存在 `user_preferences`。新账户采用中性初值：agent、未选择来源、空关键词、未设收件邮箱。可在 WSL 项目根目录创建账户：
+
+```bash
+uv run python -m src.manage create-user --username alice --migrate
+```
+
+命令交互读取密码且不回显（12～256 字符），`--migrate` 应用已有迁移；账户和中性个人初值同事务创建，重名时拒绝，不覆盖原密码或个人设置。也可通过 `--password-file` 从单行文件读取。命令不要求开放网络注册，不从共享文件复制个人偏好。账户名 admin 不自动授予跨用户或服务器 OpenCLI 权限；共享 API Key 的系统范围仍独立。
+
+旧部署可执行 `uv run python -m src.manage migrate-personal-settings --username admin --migrate`，将旧 task.yaml 默认模式、filter.yaml 关键词及 `.env` 中的旧个人环境变量、SMTP_TO_EMAIL 迁入指定已有账户，再删除个人字段及 task.yaml。数据库值与旧文件冲突时拒绝覆盖和清理；先提交数据库再清理文件，重跑保持个人值，不另存含密钥的文件副本。实际开发库已完成迁移，admin 的原模式、9 个来源和两条关键词规则保留，收件邮箱也已迁入。通知发送尚未实现，邮箱设置不代表已启用通知。
+
+登录后先查看 `GET /api/me/settings`：`preferences` 是数据库个人配置，`defaults` 是固定的应用中性初值，`effective` 是个人值与中性初值合并后的设置；`origins` 标记 user_preferences 或 application_default，不再指向个人配置文件。`sources` 展示选中、启用和授权状态，`locations` 说明修改入口。`server` 只返回安全执行限制摘要，不返回连接密钥、请求头、平台命令或提示词正文。此接口仅接受用户会话，新增代码后需重启未自动重载的 API 进程。
+
+建议按以下顺序调整，不必等全部功能完成：
+
+1. `.env` 只保存连接、密钥及部署策略；crawl.yaml 保存受控来源目录和全局能力开关，filter.yaml 只保存查询拆分限制，agent.yaml 和 prompts 保存系统调查策略。task.yaml 已删除；不在文件中保存个人模式、关键词、订阅选择或收件邮箱。
+2. 用上述本地命令创建自己的账户，或在开发环境临时开放 `API_REGISTRATION_ENABLED=true` 后通过 `/docs` 注册。登录后使用用户令牌调用个人接口，不用共享 API Key 代替用户；不需要为了本地初始化而开放注册。
+3. 通过 `PUT /api/me/preferences` 保存 `default_task_type`、Workflow `source_ids`、`keyword` 和 `notification_email`。这是整体替换，省略或 null 重置为应用中性值；来源列表 [] 表示尚未选择，不能运行个人 Workflow。创建新任务验证效果，已有任务仍按原快照恢复。
+4. 订阅周期、设备绑定、来源授权、自定义 RSS 和通知设置在相应功能实现时再增加业务表及迁移；现在不建占位表，不用管理员配置或勾选来源绕过授权。普通用户目前仍不能调用服务器 OpenCLI 登录态。
+
+“本地持久化”也要区分机器：服务器 `.env`/YAML 是整个服务的部署配置；未来 Local Worker 的云端地址、设备身份凭据、OpenCLI 登录态属于那台设备的本地安全存储，不进入共享 YAML、任务快照或普通个人偏好 JSON。设备归属、授权、吊销及订阅状态则由服务端数据库记录。浏览器的临时筛选、面板展开状态可留在本地；需要跨设备同步的个人展示偏好再放用户表。未来若支持个人模型 Key，应单独设计加密凭据存储，不能直接放进 `user_preferences`。
+
+### 数据驱动的 Agent 结果
+
+新任务内部保存 `presentation_protocol=evidence_views_v1`，提供 `analyze_evidence` 与 `list_visual_components`。Agent 在调查执行阶段选取 1～60 篇已交付且 keep 的资讯，计算样本总数、来源/渠道分组或发布时间日分布；最终结构在原 `summary/findings/limitations` 上增加可选 `visualizations`。每项只含 `component`、`dataset_id`、`title`、`finding_indices`，不接受模型填写数值、表达式、HTML 或脚本。组件目录与渲染注册表支持后续扩展，目前为 metric/bar/line/table。
+
+服务端在行动校验、保存决定及最终提交时复算统计，拒绝未知/跨会话数据集、未保留样本、失效数据、重复图表、不适合的数据维度及无效分析关联。条形图需 2～20 类，时间图需 2～31 个连续且已知的发布日期，未知或不连续日期可用数据表；不填造日期、情绪比例、传播链或全网热度。数量单位是“篇”，按用户范围内资讯 ID 去重，重复报道仍可能存在，不能当作独立信源数或真实民意。统计选择与分析意义仍由模型判断，程序只能确保数据与计算可追溯。
+
+`GET /api/runs/{run_id}/result` 返回 `presentation`，含经过校验的组件和服务端冻结的数据集、样本量、口径、时区及逐项来源。HTML 报告用固定前端注册表动态生成 SVG/数据表，默认展示三行结论和可视化，详细分析/限制/原文按需展开，统计数据和依据也可展开核对。无合适数据时不强行画图；禁用脚本时仍可看数据表。仅允许应用内固定脚本的 CSP 哈希，无外部库/字体/网络依赖，下载后可离线阅读。图表使用的资料与文字实际引用共同进入最终 sources，图表不会把未使用候选列为参考来源。
+
+最终展示数据复用现有任务 summary JSON 保存，统计工具复用现有工具追踪及幂等机制，无新表或迁移；追踪过期后仍可展示已冻结结果。旧任务不开放统计工具，沿用原快照及报告行为。当前只扩展既有结果 API 和报告入口，完整业务 Web 前端仍待实现；圈层语义分类、传播分析和真实模型自主选图质量尚未验收。
+
 账户与个人配置使用 PostgreSQL 保存。迁移 `20261201_13` 新增 `users`、`user_sessions`、`user_preferences`；`20261201_14` 为任务、资讯和事件增加 `owner_id`。已有数据的归属为空，保留在独立系统范围，不自动分配给新注册用户。API 启动自动迁移，也可执行 `uv run alembic upgrade head`。存在个人业务数据时，新迁移禁止降级移除隔离字段，避免把个人数据变为共享数据。
 
 在 `.env` 设置 `API_REGISTRATION_ENABLED=true` 后开放注册，默认关闭；关闭注册不影响已有用户登录。`API_SESSION_TTL_SECONDS` 控制会话有效期，默认 86400 秒，可配置 300～2592000 秒，修改不改变已有会话的过期时间。
@@ -348,6 +428,7 @@ TASK_QUEUE_LOW_WATERMARK=500
 | POST | /api/auth/login | 无需令牌；正确凭据换取访问令牌和过期时间，错误返回 401 |
 | POST | /api/auth/logout | 用户 Bearer 令牌；撤销当前会话，返回 204，不影响其他登录会话 |
 | GET | /api/me | 用户 Bearer 令牌；返回当前用户 ID、用户名及创建时间 |
+| GET | /api/me/settings | 用户 Bearer 令牌；查看个人/系统默认/生效设置、字段来源、可选来源状态及修改位置，不返回凭据 |
 | GET | /api/me/preferences | 用户 Bearer 令牌；读取本人的个人配置，未设置字段返回 null |
 | PUT | /api/me/preferences | 用户 Bearer 令牌；整体替换本人的配置，传 `{}` 清空个人覆盖 |
 
@@ -367,7 +448,7 @@ TASK_QUEUE_LOW_WATERMARK=500
 
 任务、资讯与观察、事件、分析结果/错误/追踪及 Agent 查询工具均按用户限制访问；跨用户详情、取消、恢复及任务 ID 冲突返回 404，不返回他人记录。资讯身份在用户范围内按 URL + 标题生成，同一用户去重，不同用户互不覆盖正文和标签；事件种子也因资讯身份隔离而独立。后台执行与 Agent 补采从父任务数据库记录恢复归属，最终引用的新证据同事务写入对应用户范围。Redis 继续按分析会话隔离缓存。
 
-个人偏好在创建任务时生效：`default_task_type` 决定缺省模式，`source_ids` 和 `keyword` 只作用于 Workflow；Agent 不继承 Workflow 来源选择和关键词，而使用本任务全部允许来源。请求显式指定的模式、来源或关键词优先；空关键词列表可用于清空个人筛选，偏好字段 null 表示回退系统配置。合并后的配置和提示词保存为任务快照，后续修改个人配置或恢复任务不改变已创建任务；重复 run_id 在同一用户内返回原任务，跨用户不复用。
+个人偏好在创建任务时生效：`default_task_type` 决定缺省模式，`source_ids` 和 `keyword` 只作用于 Workflow；Agent 使用当前全部允许来源。请求显式字段优先；null 或未设置字段采用应用中性初值，空关键词表示不筛词，空来源表示未选择。通知邮箱只供本人查询/修改，不进入采集或分析快照。既有任务按原配置与提示词快照恢复，重复 run_id 不改变原任务，跨用户不复用。
 
 服务器 OpenCLI 可能使用私有浏览器登录态。在设备绑定与来源授权完成前，普通用户的 Workflow 和 Agent 均不开放服务器 OpenCLI，仅可使用启用的 NewsNow 与 Feed 来源；个人配置不能解除这一限制。系统范围保留服务端受控采集能力。
 
@@ -377,17 +458,16 @@ TASK_QUEUE_LOW_WATERMARK=500
 |---|---|---|
 | PostgreSQL/Redis 连接、共享 API 密钥、模型连接及密钥 | `.env` / 部署环境变量 | 仅服务端读取，不进入个人偏好或任务快照 |
 | 采集超时/重试/并发、NewsNow 固定目录、默认 RSS、系统来源开关及静态 OpenCLI 设置 | `config/crawl.yaml`，安全连接项用环境变量 | 用户只能选允许来源，不能提交任意 URL 或命令；来源管理后续扩展 |
-| 默认关键词与查询词拆分限制 | `config/filter.yaml` | 个人/请求可覆盖关键词；拆分限制保持系统设置 |
-| 默认运行模式 | `config/task.yaml` | 请求 > 个人 `default_task_type` > 系统环境/YAML/默认值 |
+| 查询词拆分限制 | `config/filter.yaml` | 仅 search_max_terms/search_max_chars，keyword 字段被拒绝 |
 | 模型、Agent 预算/超时/上下文、通用和阶段提示词 | `config/agent.yaml`、`config/prompts/`，连接密钥用环境变量 | 属于系统执行策略，不接受个人偏好覆盖 |
 | 注册开关、会话时长、worker 与 Outbox 投递策略 | `.env` / 部署环境变量 | 系统配置，不是个人订阅周期 |
-| 用户默认模式、Workflow 来源选择、包含/排除关键词 | PostgreSQL `user_preferences` | 按当前会话用户保存；只影响新任务，不修改全局文件 |
+| 用户默认模式、Workflow 来源选择、包含/排除关键词、通知收件邮箱 | PostgreSQL `user_preferences` | 请求 > 本人记录 > 应用中性初值；不从共享文件读取个人默认值 |
 | 用户身份、会话、个人任务及证据 | PostgreSQL 业务表及归属关系 | 身份由认证决定，客户端不能指定 owner_id |
 | 后续订阅周期、来源授权、设备绑定 | 后续个人业务表（尚未实现） | 不写共享 YAML；平台登录态留在本地环境 |
 
 系统示例配置可提交，实际 `.env` 和本地 YAML 不提交。个人选择与来源执行授权分开，不能把“勾选来源”解释为“获得平台账户访问权”。
 
-专项验证：`uv run python -m unittest discover -s tests -p test_accounts.py -v` 与 `uv run python -m unittest discover -s tests -p test_multiuser.py -v`。后者覆盖两用户及系统范围、跨用户操作、配置覆盖、后台采集、事件候选/工具、Agent 补采中断恢复及引用归属；使用隔离 PostgreSQL/Redis、模拟模型和来源，不调用外部模型或登录平台。
+专项验证：`uv run python -m unittest discover -s tests -p test_accounts.py -v`、`uv run python -m unittest discover -s tests -p test_settings.py -v` 与 `uv run python -m unittest discover -s tests -p test_multiuser.py -v`。设置测试覆盖初始化、并发拒绝覆盖、当前任务实际应用、默认回退、快照稳定、来源授权、配置故障与敏感信息排除；多用户测试覆盖两用户及系统范围、跨用户操作、后台采集、事件候选/工具、Agent 补采中断恢复及引用归属。使用隔离 PostgreSQL/Redis、模拟模型和来源，不调用外部模型或登录平台。
 
 ## 任务与持久化
 
@@ -411,7 +491,7 @@ TASK_DISPATCH_RATE_PER_SECOND 限制同一队列所有 Dispatcher 的总投递�
 取消会先持久化状态并撤销执行权，正在等待的外部请求不保证瞬间结束；检查执行权后停止，最终提交会被拒绝。
 
 结果接口的历史排名、筛选结果来自当轮记录，正文来自主表当前内容，不是旧正文快照。
-独立分析通过带 question 的 POST /api/runs 创建；报告与通知尚未接入。
+独立分析通过带 question 的 POST /api/runs 创建；已提供离线 HTML 报告，通知尚未接入。
 
 ## 验证范围
 
@@ -604,7 +684,7 @@ Redis 不保存计划，沿用现有消息队列和补采候选缓存用途。�
 
 本次验证产生的四条候选及一条运行记录已清空。旧迁移脚本、测试目录和验证数据已删除，不创建备份。代码可以通过 python -m compileall src migrations 检查语法。
 
-真实模型和需要登录的 OpenCLI 平台尚未实际联调。Agent Loop 已用模拟模型和隔离 PostgreSQL 验证；尚未进行真实模型联调。报告、通知和定时业务调度尚未实现。
+真实模型和需要登录的 OpenCLI 平台尚未实际联调。Agent Loop 已用模拟模型和隔离 PostgreSQL 验证；尚未进行真实模型联调。已提供 HTML 报告；通知和定时业务调度尚未实现。
 
 
 ## 面向分析的字段口径

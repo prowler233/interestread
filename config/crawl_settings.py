@@ -38,6 +38,27 @@ PlatformField = Literal[
 ]
 
 
+class PlatformDetail(BaseModel):
+    """已有平台适配器的只读详情命令；仅服务端配置，不接受模型指定命令。"""
+    model_config = ConfigDict(extra="forbid")
+    command: OpenCLIToken
+    args: list[str]
+    url_hosts: list[str] = Field(min_length=1)
+    fields: dict[PlatformField, Annotated[str, StringConstraints(min_length=1)]]
+
+    @model_validator(mode="after")
+    def check_detail(self):
+        if self.args.count("{url}") != 1 or any(
+                ("{" in arg or "}" in arg) and arg != "{url}" for arg in self.args):
+            raise ValueError("详情命令必须有一个独立的 {url} 参数，不接受其他占位符")
+        for host in self.url_hosts:
+            if host != host.lower() or "." not in host or any(c in host for c in "/:*@?#"):
+                raise ValueError("详情主机须为小写完整域名，不接受通配符或 URL")
+        if "content" not in self.fields:
+            raise ValueError("详情命令必须映射 content 字段")
+        return self
+
+
 class PlatformSource(Source):
     site: OpenCLIToken
     command: OpenCLIToken
@@ -49,6 +70,7 @@ class PlatformSource(Source):
     query_key: OpenCLIToken | None = None
     url_template: str | None = None
     title_limit: int | None = Field(default=None, ge=1)
+    detail: PlatformDetail | None = None
 
     @property
     def adapter(self):

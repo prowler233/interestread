@@ -1,0 +1,143 @@
+"""验证报告引用、HTML 转义及真实认证接口；不调用模型。"""
+import unittest
+from datetime import UTC, datetime
+from html.parser import HTMLParser
+from uuid import UUID, uuid4
+
+from sqlalchemy import update
+
+from config.agent_settings import AgentSettings
+from src.agent.models import AgentAction, AnalysisResult, CompletionIssue
+from src.db.analysis_store import AnalysisStore
+from src.db.tables import analysis_sessions
+from src.news.enrich import item_identity
+from src.news.parse import NewsItem
+from src.service.report_service import render_analysis_report
+from src.service.run_service import begin_run, submit_run
+from src.service.analysis_service import analysis_result
+from src.ai_client import AISettings
+from src.worker import execute_run
+from src.reports.conclusion import brief_rows, validate_brief_summary
+from test_agent_loop import ScriptedModel
+from test_accounts import AccountDatabaseFixture
+
+
+class ReportParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.ids, self.links = [], []
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if "id" in attrs:
+            self.ids.append(attrs["id"])
+        if tag == "a":
+            self.links.append(attrs.get("href", ""))
+
+
+class ReportUnitTests(unittest.TestCase):
+    def test_plain_text_escaping_reference_dedup_and_anchor_targets(self):
+        identity = str(uuid4())
+        result = AnalysisResult(run_id=uuid4(), analysis_session_id=None, status="partial", termination_reason="unresolved",
+            analysis={"summary": '<script>alert("summary")</script>', "findings": [
+                {"text": "第一项 <img src=x onerror=alert(1)>", "citations": [{"news_item_id": identity, "quote": "<证据>"}]},
+                {"text": "第二项", "citations": [{"news_item_id": identity, "quote": "同一来源"}]}],
+                "limitations": ["<尚待验证>"]},
+            sources=[{"news_item_id": identity, "title": "<来源标题>", "url": "javascript:alert(1)"},
+                     {"news_item_id": str(uuid4()), "title": "未引用来源", "url": "https://example.org/unused"}])
+        html = render_analysis_report(result, question="<调查问题>", generated_at=datetime(2026, 12, 2, tzinfo=UTC))
+        self.assertIn("&lt;调查问题&gt;", html)
+        self.assertIn("&lt;script&gt;", html)
+        self.assertNotIn("<script>", html)
+        self.assertNotIn("<img ", html)
+        self.assertNotIn('href="javascript:', html)
+        self.assertNotIn("未引用来源", html)
+        self.assertIn("部分完成", html)
+        self.assertIn("UTC+08:00", html)
+        parser = ReportParser()
+        parser.feed(html)
+        self.assertEqual(parser.ids.count("source-1"), 1)
+        self.assertEqual(len(parser.ids), len(set(parser.ids)))
+        self.assertTrue(all(link[1:] in parser.ids for link in parser.links if link.startswith("#")))
+
+    def test_brief_conclusion_rejects_verbose_or_unstructured_output(self):
+        valid = AgentAction(final={"summary": "结论：暂时无法确认。\n依据：只有一份说明。\n待确认：实际执行范围。",
+                                   "findings": [], "limitations": ["证据有限"]}).final
+        validate_brief_summary(valid)
+        self.assertEqual([label for label, _ in brief_rows(valid.summary)], ["结论", "依据", "待确认"])
+        for value in ("一大段没有明确格式的文字", "结论：\n依据：材料不足\n待确认：范围",
+                      "结论：" + "长" * 81 + "\n依据：说明\n待确认：范围"):
+            with self.assertRaises(CompletionIssue):
+                validate_brief_summary(valid.model_copy(update={"summary": value}))
+
+    def test_no_evidence_renders_honest_empty_sections(self):
+        result = AnalysisResult(run_id=uuid4(), analysis_session_id=None, status="partial", termination_reason="insufficient_evidence",
+            analysis={"summary": "证据不足", "findings": [], "limitations": ["未取得原文"]})
+        html = render_analysis_report(result, question="待调查事件")
+        self.assertIn("暂无实际引用的参考来源", html)
+        self.assertIn("未取得原文", html)
+        self.assertNotIn('id="source-1"', html)
+
+
+class ReportAPITests(AccountDatabaseFixture):
+    async def test_model_revises_long_summary_and_report_displays_three_rows(self):
+        owner = UUID((await self.register())["id"])
+        snapshot = {"execution": {"task_type": "agent", "resolved_mode": "agent"}, "analysis": {
+            "question": "示例调查", "prompt": "fixture", "conclusion_protocol": "brief_v1",
+            "ai": AISettings(provider="deepseek", models=["fixture"], max_tokens=512).model_dump(
+                mode="json", exclude={"url", "api_key"}),
+            "limits": AgentSettings(_env_file=None, runtime={"retry_initial_seconds": 0,
+                "retry_max_seconds": 0}).effective_limits()}}
+        summary = "结论：目前无法确认。\n依据：未取得可引用原文。\n待确认：事件是否实际发生。"
+        model = ScriptedModel(
+            AgentAction(final={"summary": "一大段自由格式的说明", "findings": [], "limitations": ["证据不足"]}),
+            AgentAction(final={"summary": summary, "findings": [], "limitations": ["证据不足"]}))
+        run = await submit_run(self.sessions, snapshot, owner_id=owner)
+        await execute_run(run, session_factory=self.sessions, ai_client=model)
+        self.assertIn("validation_feedback", model.calls[1])
+        result = await analysis_result(self.sessions, run, owner_id=owner)
+        self.assertEqual(result.analysis.summary, summary)
+        token = await self.login()
+        response = await self.client.get(f"/api/runs/{run}/report", headers=self.headers(token))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.text.count('class="conclusion-row"'), 3)
+        self.assertIn("<dt>待确认</dt>", response.text)
+
+    async def test_report_reads_saved_analysis_downloads_and_preserves_owner_scope(self):
+        owner = UUID((await self.register())["id"])
+        token = await self.login()
+        snapshot = {"execution": {"task_type": "agent", "resolved_mode": "agent"}, "analysis": {
+            "question": "示例事件的调查结论是什么？", "limits": AgentSettings(_env_file=None).effective_limits()}}
+        run = await submit_run(self.sessions, snapshot, owner_id=owner)
+        version, _ = await begin_run(self.sessions, run, snapshot)
+        store = AnalysisStore(self.sessions, run, version, snapshot["analysis"])
+        await store.open()
+        item = NewsItem(channel="feed", source="fixture", title="示例来源：原始公告",
+                        url="https://example.org/notice?a=1&b=2", content="示例公告的原文证据")
+        await store.retain_candidate_evidence([item])
+        identity = str(item_identity(item, owner))
+        analysis = {"summary": "已核实公告内容", "findings": [{"text": "公告包含调整信息", "citations": [
+            {"news_item_id": identity, "quote": item.content}]}], "limitations": []}
+        async with self.sessions.begin() as session:
+            await session.execute(update(analysis_sessions).where(analysis_sessions.c.id == store.session_id).values(
+                final_result=analysis))
+        await store.finish("success", "completed")
+        response = await self.client.get(f"/api/runs/{run}/report", headers=self.headers(token))
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIn("text/html", response.headers["Content-Type"])
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        self.assertIn("default-src 'none'", response.headers["Content-Security-Policy"])
+        self.assertIn(snapshot["analysis"]["question"], response.text)
+        self.assertIn(item.title, response.text)
+        self.assertIn("https://example.org/notice?a=1&amp;b=2", response.text)
+        download = await self.client.get(f"/api/runs/{run}/report?download=true", headers=self.headers(token))
+        self.assertIn(f"interestread-{run}.html", download.headers["Content-Disposition"])
+        self.assertEqual(download.text, response.text)
+        await self.register("other")
+        other = await self.login("other")
+        for headers, expected in ((self.headers(other), 404), (self.headers("shared-business-key"), 404), ({}, 401)):
+            self.assertEqual((await self.client.get(f"/api/runs/{run}/report", headers=headers)).status_code, expected)
+        pending = await submit_run(self.sessions, snapshot, owner_id=owner)
+        self.assertEqual((await self.client.get(f"/api/runs/{pending}/report", headers=self.headers(token))).status_code, 409)
+        workflow = await submit_run(self.sessions, {"execution": {"task_type": "workflow", "resolved_mode": "workflow"}},
+                                    owner_id=owner)
+        self.assertEqual((await self.client.get(f"/api/runs/{workflow}/report", headers=self.headers(token))).status_code, 409)

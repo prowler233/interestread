@@ -1,0 +1,153 @@
+"""复用已保存分析结果生成离线 HTML 报告；不触发采集或模型调用。"""
+from datetime import timedelta, timezone
+import base64
+import hashlib
+import json
+from html import escape
+from pathlib import Path
+from string import Template
+from urllib.parse import urlsplit
+
+from src.service.analysis_service import analysis_result
+from src.reports.conclusion import brief_rows
+from src.service.run_service import RunResultUnavailable, require_run
+
+REPORT_ROOT = Path(__file__).resolve().parents[1] / "reports"
+
+
+def report_csp():
+    """仅允许随应用发布的固定渲染脚本，模型内容不能形成可执行脚本。"""
+    script = (REPORT_ROOT / "visualizations.js").read_text(encoding="utf-8")
+    digest = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
+    return ("default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-" + digest +
+            "'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+
+
+def paragraphs(value):
+    """模型文字始终作为纯文本输出，不解释为 HTML 或脚本。"""
+    return "".join("<p>" + escape(part).replace("\n", "<br>") + "</p>"
+                   for part in str(value).split("\n\n") if part.strip())
+
+
+def public_link(url):
+    """参考链接只允许无凭据的 HTTP(S) 地址。"""
+    try:
+        parts = urlsplit(url)
+        return parts.scheme.lower() in ("http", "https") and bool(parts.hostname) and not parts.username and not parts.password
+    except ValueError:
+        return False
+
+
+def render_analysis_report(result, *, question, generated_at=None, preview=False):
+    """以服务端来源表生成编号、标题和链接，不让模型自行拼接报告 HTML。"""
+    data = result.model_dump(mode="json")
+    analysis = data["analysis"] or {"summary": "本次调查尚未形成可展示的结论。", "findings": [], "limitations": []}
+    findings = analysis["findings"]
+    sources = {str(source["news_item_id"]): source for source in data["sources"]}
+    presentation = data.get("presentation") or {}
+    modern = presentation.get("protocol") == "evidence_views_v1"
+    numbers, used, first_use = {}, [], {}
+    for index, finding in enumerate(findings, 1):
+        for citation in finding["citations"]:
+            identity = str(citation["news_item_id"])
+            if identity not in numbers:
+                numbers[identity] = len(numbers) + 1
+                used.append(sources.get(identity, {"news_item_id": identity, "title": "来源标题未记录", "url": ""}))
+                first_use[identity] = f"finding-{index}"
+    datasets = {item["dataset_id"]: item for item in presentation.get("datasets", [])}
+    for index, view in enumerate(presentation.get("components", []), 1):
+        for item in datasets[view["dataset_id"]]["provenance"]:
+            identity = item["news_item_id"]
+            if identity not in numbers:
+                numbers[identity] = len(numbers) + 1
+                used.append(sources.get(identity, item))
+                first_use[identity] = f"visual-{index}"
+    sections = []
+    for index, finding in enumerate(findings, 1):
+        citations, quotes, seen = [], [], set()
+        for citation in finding["citations"]:
+            identity = str(citation["news_item_id"])
+            number = numbers[identity]
+            source = sources.get(identity, {})
+            if identity not in seen:
+                citations.append(f'<a class="cite" href="#source-{number}" aria-label="参考来源 {number}">[{number}]</a>')
+                seen.add(identity)
+            quotes.append('<figure><blockquote>' + escape(citation["quote"]) +
+                          '</blockquote><figcaption><a href="#source-' + str(number) + '">' +
+                          escape(source.get("title") or "来源标题未记录") + '</a></figcaption></figure>')
+        sections.append(f'<article id="finding-{index}" class="finding"><div class="finding-label">发现 {index:02}</div>' +
+                        '<div class="prose">' + paragraphs(finding["text"]) + '</div><div class="citations">' +
+                        '参考依据 ' + "".join(citations) + '</div><details class="evidence"><summary>查看原文证据（' +
+                        str(len(quotes)) + '）</summary>' + "".join(quotes) + '</details></article>')
+    references = []
+    for source in used:
+        identity = str(source["news_item_id"])
+        number = numbers[identity]
+        title, url = str(source.get("title") or "来源标题未记录"), str(source.get("url") or "")
+        if public_link(url):
+            title_html = f'<a class="ref-title" href="{escape(url, quote=True)}" target="_blank" rel="noopener noreferrer">{escape(title)}</a>'
+            url_html = f'<a class="ref-url" href="{escape(url, quote=True)}" target="_blank" rel="noopener noreferrer">{escape(url)}</a>'
+        else:
+            title_html = '<span class="ref-title">' + escape(title) + '</span>'
+            url_html = '<span class="ref-url">' + escape(url or "原文链接未记录") + '</span>'
+        references.append(f'<li id="source-{number}" class="reference"><span class="ref-number">[{number}]</span><div>' +
+                          title_html + url_html + f'<a class="backlink" href="#{first_use[identity]}">返回引用处 ↑</a></div></li>')
+    toc = ['<a href="#overview">01　核心结论</a>', '<a href="#findings">02　分析发现</a>']
+    toc.extend(f'<a class="minor" href="#finding-{index}">发现 {index:02}</a>' for index in range(1, len(findings) + 1))
+    toc.extend(['<a href="#limitations">03　分析限制</a>', '<a href="#references">04　参考来源</a>'])
+    limitations = analysis["limitations"]
+    is_partial = data["status"] != "success"
+    date_text = (generated_at.astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M UTC+08:00")
+                 if generated_at is not None else "时间未记录")
+    rows = brief_rows(analysis["summary"])
+    summary_html = ('<dl class="brief-conclusion">' + "".join(
+        '<div class="conclusion-row"><dt>' + label + '</dt><dd>' + escape(value) + '</dd></div>'
+        for label, value in rows) + '</dl>') if rows else paragraphs(analysis["summary"])
+    visualizations = ""
+    if modern and presentation.get("components"):
+        fallback = []
+        for index, view in enumerate(presentation["components"], 1):
+            dataset = datasets[view["dataset_id"]]
+            fallback.append(f'<article id="visual-{index}"><h3>' + escape(view["title"]) + '</h3><p>' + escape(dataset["scope"]) +
+                            '</p><table class="data-table"><thead><tr><th>分组</th><th>数量（篇）</th></tr></thead><tbody>' +
+                            ''.join('<tr><td>' + escape(row["label"]) + '</td><td>' + str(row["value"]) + '</td></tr>'
+                                    for row in dataset["rows"]) + '</tbody></table></article>')
+        payload = json.dumps({**presentation, "source_numbers": numbers, "findings": findings}, ensure_ascii=False)
+        payload = payload.replace("&", "\\u0026").replace("<", "\\u003c").replace(">", "\\u003e")
+        visualizations = ('<section id="visualizations" class="section"><h2>调查数据</h2>' +
+                          '<div id="visualization-root" class="visual-grid"></div>' +
+                          '<div id="visualization-fallback">' + ''.join(fallback) + '</div></section>' +
+                          '<script type="application/json" id="visualization-data">' + payload + '</script>' +
+                          '<script>' + (REPORT_ROOT / "visualizations.js").read_text(encoding="utf-8") + '</script>')
+        toc.insert(1, '<a href="#visualizations">调查数据</a>')
+    elif modern:
+        visualizations = '<p class="notice">本次未选择适合展示的统计图表，请展开分析查看证据及限制。</p>'
+    return Template((REPORT_ROOT / "analysis_report.html").read_text(encoding="utf-8")).substitute(
+        css=(REPORT_ROOT / "analysis_report.css").read_text(encoding="utf-8"),
+        page_title=escape(question, quote=True), question=escape(question),
+        preview='<div class="preview">版式示例 · 以下内容为虚构示例，不代表真实调查</div>' if preview else "",
+        generated_at=escape(date_text), finding_count=len(findings), source_count=len(used),
+        badge='<span class="badge' + (' partial' if is_partial else '') + '">' +
+              ('部分完成' if is_partial else '已完成') + '</span>',
+        notice='<p class="notice">本次调查尚有未完成事项，请结合分析限制阅读结论。</p>' if is_partial else "",
+        toc="".join(toc), summary=summary_html,
+        visualizations=visualizations,
+        details_open='<details class="report-details"><summary>展开详细分析、限制与原始证据</summary>' if modern else "",
+        details_close='</details>' if modern else "",
+        findings="".join(sections) or '<p class="empty">当前证据尚不足以形成可靠发现。</p>',
+        limitations='<ul class="limits">' + "".join('<li>' + escape(value) + '</li>' for value in limitations) + '</ul>'
+                    if limitations else '<p class="empty">本次分析未列出额外限制。</p>',
+        references='<ol class="references">' + "".join(references) + '</ol>' if references
+                   else '<p class="empty">暂无实际引用的参考来源。</p>')
+
+
+async def get_analysis_report(sessions, run_id, *, owner_id=None):
+    """沿用认证用户归属，只展示已完成且已有分析结果的 Agent 任务。"""
+    run = await require_run(sessions, run_id, owner_id=owner_id)
+    if run["resolved_mode"] != "agent":
+        raise RunResultUnavailable("该任务没有 Agent 分析报告")
+    result = await analysis_result(sessions, run_id, run=run, owner_id=owner_id)
+    if result.analysis is None:
+        raise RunResultUnavailable("该任务尚无可展示的分析报告")
+    question = run["config_snapshot"].get("analysis", {}).get("question") or "事件调查报告"
+    return render_analysis_report(result, question=question, generated_at=run.get("finished_at"))

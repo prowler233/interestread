@@ -41,7 +41,6 @@ class ConnectSettings(DatabaseSettings):
     smtp_username: str = ""
     smtp_password: SecretStr = SecretStr("")  # QQ 邮箱授权码。
     smtp_from_email: str = ""
-    smtp_to_email: str = ""
     smtp_timeout: int = Field(default=10, ge=1, le=120)
 
     @field_validator("redis_url")
@@ -62,10 +61,9 @@ class ConnectSettings(DatabaseSettings):
                     self.smtp_username,
                     self.smtp_password.get_secret_value(),
                     self.smtp_from_email,
-                    self.smtp_to_email,
                 )
             ):
-                raise ValueError("启用 SMTP 前必须填写服务器、账号、授权码和收发邮箱")
+                raise ValueError("启用 SMTP 前必须填写服务器、账号、授权码和发件邮箱")
             if not self.smtp_use_ssl:
                 raise ValueError("当前 QQ 邮箱配置使用 SSL，请启用 SMTP_USE_SSL")
         return self
