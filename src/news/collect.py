@@ -49,8 +49,12 @@ async def _opencli(settings, source):
     args = [query if arg == "{query}" else arg for arg in source.args]
     if source.limit_flag is not None:
         args.extend((source.limit_flag, str(source.limit)))
+    return await _run_opencli(settings, source.site, source.command, *args, "-f", "json")
+
+
+async def _run_opencli(settings, *args):
     process = await asyncio.create_subprocess_exec(
-        "opencli", source.site, source.command, *args, "-f", "json",
+        "opencli", *args,
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
     )
     try:
@@ -71,6 +75,16 @@ async def _opencli(settings, source):
             except ProcessLookupError:
                 pass
             await process.communicate()
+
+
+async def read_opencli_web(settings, url):
+    """调用 OpenCLI 内置网页阅读，正文来自 stdout，不落文件。"""
+    output = await _run_opencli(settings, "web", "read", "--url", str(url), "--stdout", "true",
+                                "--download-images", "false", "--frames", "none", "--site-session", "ephemeral")
+    header, separator, content = output.decode("utf-8").partition("\n\n---\n\n")
+    if not header.startswith("# ") or not separator or not content.strip():
+        raise SourceError("OpenCLI 网页阅读未返回可用正文")
+    return content.strip()
 
 
 async def read_platform_detail(settings, source, url):

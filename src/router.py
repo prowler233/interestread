@@ -143,8 +143,8 @@ def accepted(run_id, status, *, task_type="workflow", resolved_mode="workflow"):
 async def create_run(request: Request, response: Response, body: RunCreate = RunCreate()):
     try:
         row = await schedule_extraction(request.app.state.sessions, body, owner_id=request.state.owner_id)
-    except InvalidRunSettings:
-        raise HTTPException(422, "请求参数或服务器业务配置无效，请检查来源、关键词和模型配置") from None
+    except InvalidRunSettings as error:
+        raise HTTPException(422, str(error)) from None
     except RunNotFound:
         raise HTTPException(404, "任务不存在") from None
     response.headers["Location"] = f"/api/runs/{row['id']}"
@@ -216,6 +216,8 @@ async def resume(request: Request, run_id: UUID):
         raise HTTPException(409, "任务已提交结果或已取消；重新处理请创建新任务")
     if state == "exhausted":
         raise HTTPException(409, "任务恢复次数已耗尽，请检查配置及错误记录后创建新任务")
+    if state == "expired":
+        raise HTTPException(409, "原 Agent 任务的执行时限或检查点保留期已过，请创建新任务")
     row = await require_run(request.app.state.sessions, run_id, owner_id=request.state.owner_id)
     return accepted(run_id, "queued", task_type=row["task_type"], resolved_mode=row["resolved_mode"])
 

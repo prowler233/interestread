@@ -1,9 +1,10 @@
 """三类采集渠道统一配置：YAML 定义来源，.env 保存平台凭据。"""
+import re
 from pathlib import Path
 from typing import Annotated, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StringConstraints, TypeAdapter, model_validator
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StringConstraints, TypeAdapter, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = Path(__file__).resolve().parent
@@ -112,6 +113,15 @@ class PlatformSettings(BaseModel):
     enabled: bool = True
     timeout: float = Field(default=90, gt=0, le=600)
     sources: list[PlatformSource] = Field(default_factory=list)
+    web_read_hosts: list[str] = Field(default_factory=list)
+
+    @field_validator("web_read_hosts")
+    @classmethod
+    def exact_web_read_hosts(cls, hosts):
+        for host in hosts:
+            if not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z][a-z0-9-]*", host):
+                raise ValueError("OpenCLI 网页阅读主机须为小写完整域名")
+        return list(dict.fromkeys(hosts))
 
 
 class RAJSettings(BaseModel):

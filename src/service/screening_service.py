@@ -29,8 +29,26 @@ def progress(evidence):
 def delivered_candidate(saved, item):
     """仅登记真正交付模型的资讯，未交付的 Redis 候选不自动视为已筛。"""
     saved.setdefault("screening", {"status": "pending", "reason": "", "updated_at": None})
-    saved["screening_input"] = {key: item.get(key) for key in (
-        "news_item_id", "url", "title", "source_excerpt", "content", "source_id", "channel", "published_at")}
+    fields = saved.setdefault("screening_input", {})
+    for key in ("news_item_id", "url", "title", "source_excerpt", "content", "source_id", "channel", "published_at"):
+        if item.get(key) or key not in fields:
+            fields[key] = item.get(key)
+
+
+def retained_body_excerpt(state):
+    """从当前子任务已交付的保留项取原文短摘录，避免上下文压缩抹掉成功正文。"""
+    excerpts = []
+    for key in state["plan_state"]["evidence_ids"]:
+        item = state["evidence"].get(key, {})
+        fields = item.get("screening_input", {})
+        body = fields.get("content") or ""
+        if item.get("screening", {}).get("status") == "keep" and body:
+            start = min(700, len(body) // 4)
+            excerpts.append({"news_item_id": key, "title": fields.get("title"),
+                             "content": body[start:start + 650]})
+        if len(excerpts) == 3:
+            break
+    return excerpts
 
 
 def validate_action(state, action):

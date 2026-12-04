@@ -11,6 +11,7 @@ from sqlalchemy.dialects.postgresql import insert
 from src.agent.models import AgentLimit, ToolCallBusy, ToolCallConflict, ToolClaim
 from src.agent.context import evidence_items
 from src.agent.planning import PlanManager, PlanState
+from src.agent.phases import closing_reserve, reviewed_findings, supported_findings
 from src.db.tables import (
     analysis_messages as messages,
     analysis_model_calls as models,
@@ -96,6 +97,26 @@ class AnalysisStore:
                 messages.c.role != "event").order_by(messages.c.sequence))).mappings().all()
         return [{"role": r["role"], "content": r["content"]} for r in rows]
 
+    @staticmethod
+    def screening_tool_names():
+        return {"screen_news", "list_screening"}
+
+    @staticmethod
+    def remaining_evidence_tool_names(state):
+        """预算吃紧时，保留能补读当前子任务已选证据的工具。"""
+        if not state["plan_state"]:
+            return set()
+        selected = [state["evidence"][key] for key in state["plan_state"]["evidence_ids"]
+                    if key in state["evidence"]
+                    and state["evidence"][key].get("screening", {}).get("status") == "keep"]
+        return {"fetch_news_content", "read_news"} if selected else set()
+
+    def retained_body_excerpt(self, state):
+        if self.snapshot.get("screening_protocol") != "relevance_v1":
+            return []
+        from src.service.screening_service import retained_body_excerpt
+        return retained_body_excerpt(state)
+
     async def investigation_progress(self):
         """从已提交行动恢复最新计划；计划不依赖被压缩掉的模型消息。"""
         state = await self.state()
@@ -121,6 +142,12 @@ class AnalysisStore:
         if action.final is not None and self.snapshot.get("conclusion_protocol") == "brief_v1":
             from src.reports.conclusion import validate_brief_summary
             validate_brief_summary(action.final)
+        if action.final and self.snapshot.get("phase_protocol") == "bounded_v1":
+            current = state if state is not None else await self.state(session)
+            reviewed = reviewed_findings(current["plan_state"])
+            if any(finding.model_dump(mode="json") not in reviewed for finding in action.final.findings):
+                from src.agent.models import CompletionIssue
+                raise CompletionIssue("最终发现只可使用已通过独立复核的发现及其逐字引文；其余写入限制。")
         if self.snapshot.get("screening_protocol") == "relevance_v1":
             from src.service.screening_service import validate_action
             validate_action(state if state is not None else await self.state(), action)
@@ -219,6 +246,28 @@ class AnalysisStore:
                     raise ToolCallConflict("当前工具尚未提交，不能推进计划阶段")
                 plan = PlanManager.advance(PlanState.model_validate(state["plan_state"]), action,
                                            state["evidence"], self.limits)
+                closing = model["request"].get("payload", {}).get("progress", {}).get("closing", False)
+                if (self.snapshot.get("phase_protocol") == "bounded_v1" and closing and action.task_result
+                        and action.task_result.blocked_reason and action.task_result.analysis.findings):
+                    # 取证收尾时，部分发现仍需复核，缺口保留在计划限制中。
+                    task = next(task for task in plan.tasks if task.id == action.task_result.task_id)
+                    task.status, plan.phase, plan.active_task_id = "running", "reflecting", task.id
+                if self.snapshot.get("phase_protocol") == "bounded_v1" and action.reflection:
+                    from src.agent.models import Finding
+                    plan.reviewed_results[action.reflection.task_id] = [
+                        Finding.model_validate_json(json.dumps(finding), strict=True)
+                        for finding in supported_findings(model["response"], state["plan_state"])]
+                if self.snapshot.get("phase_protocol") == "bounded_v1" and plan.phase in ("executing", "replanning"):
+                    remaining = self.limits["token_budget"] - state["usage"]["budget_tokens"]
+                    reserve = closing_reserve(self.snapshot)
+                    switched = plan.active_task_id != state["plan_state"]["active_task_id"]
+                    if (action.reflection or action.task_result) and (switched or plan.phase == "replanning") and (
+                            remaining <= reserve or self.limits["max_turns"] - state["next_turn"] <= 3):
+                        for task in plan.tasks:
+                            if task.status != "completed":
+                                task.status = "blocked"
+                        plan.limitations.append("剩余预算或轮数仅够综合，其他子任务未完成。")
+                        plan.phase, plan.active_task_id = "synthesis", None
             await self.message(session, "assistant", content, turn_id, message_id=message_id)
             for position, tool in enumerate(action.tool_calls):
                 arguments = tool.arguments
@@ -246,6 +295,8 @@ class AnalysisStore:
     async def replan_stalled(self):
         """工具整轮无进展时由服务器请求重规划，不把停滞任务误判为完成。"""
         from src.agent.models import AgentAction
+        if self.snapshot.get("phase_protocol") == "bounded_v1":
+            return  # 新协议在执行阶段收窄为提交结果，仍经过独立复核。
         async with self.transaction() as session:
             state = await self.state(session)
             if (state["plan_state"] is None or state["plan_state"]["phase"] != "executing"
@@ -270,15 +321,16 @@ class AnalysisStore:
     async def collection_revision(self):
         """补采提交后改变查询缓存范围；旧结果保留在审计记录中。"""
         if self.snapshot.get("collection") is not None:
-            from src.db.candidate_cache import CandidateCache
-            revision = str(len(await CandidateCache(self.session_id).batches()))
-            if self.snapshot.get("content_fetch"):
-                # 正文保存在证据快照，补取后即使 Redis 批次数未变，也要刷新读取缓存。
-                state = await self.state()
-                bodies = {key: value["snapshot"].get("content", "") for key, value in state["evidence"].items()
-                          if value.get("snapshot")}
-                revision += ":" + hashlib.sha256(json.dumps(bodies, sort_keys=True).encode()).hexdigest()
-            return revision
+            from src.db.candidate_cache import CACHE_UNAVAILABLE, CandidateCache
+            try:
+                revision = await CandidateCache(self.session_id).revision()
+            except CACHE_UNAVAILABLE:
+                revision = "cache_unavailable"
+            state = await self.state()
+            snapshots = {key: value.get("library_snapshot") or value.get("snapshot")
+                         for key, value in state["evidence"].items()
+                         if value.get("library_snapshot") or value.get("snapshot")}
+            return revision + ":" + key_for("snapshots", snapshots)
         async with self.sessions() as session:
             return str((await session.execute(select(func.count()).select_from(processing_runs).where(
                 processing_runs.c.config_snapshot["kind"].astext == "agent_collection",
@@ -399,10 +451,24 @@ class AnalysisStore:
                 "task_id": row["task_id"], "result": row["result"]} for row in rows])
             state = await self.state(session)
             repeated = state["no_progress"] + 1 if completed and completed["signature"] == signature else 0
+            gains = {}
+            if self.snapshot.get("phase_protocol") == "bounded_v1":
+                # 比较当前子任务持久化的证据与筛选取舍，不以查询措辞和返回顺序判断增量。
+                entries = state["evidence"]
+                ids = state["plan_state"]["evidence_ids"]
+                samples = {i: entries[i].get("screening", {}).get("status") for i in ids if i in entries}
+                excerpts = {i: sorted({t for t in entries[i]["texts"] if t and
+                                  not any(t != other and t in other for other in entries[i]["texts"])})
+                            for i in ids if i in entries}
+                task = state["plan_state"]["active_task_id"]
+                gains = {"task_id": task, "samples": key_for("samples", samples), "texts": key_for("texts", excerpts),
+                         "keep_count": sum(status == "keep" for status in samples.values())}
+                previous = completed.get("evidence_progress") if completed else None
+                repeated = state["no_progress"] + 1 if previous == gains else 0
             await session.execute(update(sessions_table).where(sessions_table.c.id == self.session_id).values(
                 no_progress=repeated))
             await self.message(session, "event", {"type": "tool_turn_completed", "turn_id": str(turn_id),
-                "signature": signature, "repeated_rounds": repeated}, turn_id)
+                "signature": signature, "repeated_rounds": repeated, "evidence_progress": gains}, turn_id)
 
     async def finish(self, status, reason):
         """核对执行权后，同步提交分析会话和任务的最终状态。"""
@@ -410,6 +476,26 @@ class AnalysisStore:
             state = await self.state(session)
             presentation = None
             ids = set()
+            if (status == "partial" and not state["final_result"] and reason in ("token_budget", "context_budget", "max_turns")
+                    and self.snapshot.get("phase_protocol") == "bounded_v1"):
+                from src.agent.models import Analysis
+                from src.service.screening_service import progress
+                plan = state["plan_state"]
+                evidence = state["evidence"]
+                findings = []
+                if not progress(evidence)["pending"]:
+                    findings = [finding for finding in reviewed_findings(plan) if all(
+                        evidence.get(c["news_item_id"], {}).get("screening", {}).get("status") == "keep"
+                        for c in finding["citations"])]
+                if findings:
+                    limit = "轮数上限" if reason == "max_turns" else "模型预算上限"
+                    final = Analysis(
+                        summary=f"结论：已核实的发现见详细分析。\n依据：以下发现已逐条复核。\n待确认：受{limit}限制，调查未完成。",
+                        findings=findings[:30], limitations=[f"达到{limit}，仅展示已通过复核的发现。",
+                            *plan["limitations"][:9], *plan["open_questions"][:10]])
+                    state["final_result"] = final.model_dump(mode="json")
+                    await session.execute(update(sessions_table).where(sessions_table.c.id == self.session_id).values(
+                        final_result=state["final_result"]))
             if (status in ("success", "partial") and state["final_result"]
                     and self.snapshot.get("presentation_protocol") == "evidence_views_v1"):
                 from src.agent.models import AgentAction
@@ -439,11 +525,12 @@ class AnalysisStore:
                          "termination_reason": reason, "usage": state["usage"], "presentation": presentation,
                          "sources": [{"news_item_id": key, "title": item["title"], "url": item["url"]}
                                      for key, item in state["evidence"].items()
-                                     if not state["final_result"] or key in ids]}))
+                                     if key in ids]}))
             await self.message(session, "event", {"type": "analysis_end", "status": status, "reason": reason})
 
-    async def retain_candidate_evidence(self, items, *, content_request_key=None, content_result=None):
-        """持久化实际交付工具的来源快照，不写入正式资讯表。"""
+    async def retain_candidate_evidence(self, items, *, library_ids=(), origin="collected",
+                                        content_request_key=None, content_result=None):
+        """冻结读取内容；区分新采集、缓存候选与已保存正文，只有实际采集产生观察。"""
         from src.news.enrich import item_identity
         async with self.transaction() as session:
             state = await self.state(session)
@@ -451,7 +538,13 @@ class AnalysisStore:
             for item in items:
                 key = str(item_identity(item, self.owner_id))
                 saved = dict(evidence.get(key, {"title": item.title, "url": str(item.url), "texts": []}))
-                saved["snapshot"] = item.model_dump(mode="json")
+                if key in library_ids:
+                    # 检索库内资讯只冻结读取内容；不生成采集观察，也不覆盖本轮真实采集快照。
+                    saved["library_snapshot"] = item.model_dump(mode="json")
+                elif origin == "collected" or (not saved.get("snapshot") and
+                        (origin == "candidate" or not saved.get("library_snapshot"))):
+                    saved["snapshot"] = item.model_dump(mode="json")
+                    saved.pop("library_snapshot", None)
                 if content_request_key is not None:
                     saved["content_fetch_results"] = {**saved.get("content_fetch_results", {}),
                                                      content_request_key: content_result}

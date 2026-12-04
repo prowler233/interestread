@@ -245,6 +245,47 @@ class WebSearchPostgresTests(AccountDatabaseFixture):
         self.assertEqual(result["retrieval_method"], "public_web")
         self.assertEqual(runner.await_count, 1)
 
+    async def test_rss_link_uses_authorized_opencli_web_reader(self):
+        crawl = CrawlSettings(_env_file=None, platforms=PlatformSettings(web_read_hosts=["news.example"]))
+        store = await self.content_store(system=True, crawl=crawl, public=False)
+        self.assertIn("fetch_news_content", WebTools(store).tools)
+        item = self.item.model_copy(update={"channel": "feed", "source": "rss-example", "content": ""})
+        await store.retain_candidate_evidence([item])
+        args = ContentFetchArgs(news_item_id=item_identity(item))
+        context = ToolExecutionContext(idempotency_key="opencli-rss", tool_call_id=uuid4())
+        runner = AsyncMock(return_value=b"# Article title\n\n---\n\nActual article text.\n")
+        with patch("src.service.content_service.CrawlSettings.load", return_value=crawl), \
+             patch("src.news.collect._run_opencli", runner), \
+             patch("src.service.content_service.request_provider") as public:
+            service = ContentService(store)
+            result = await service.fetch(args, context)
+            self.assertEqual(result["content"], "Actual article text.")
+            self.assertEqual(result["retrieval_method"], "opencli_web")
+            self.assertEqual(result["news_item_id"], str(item_identity(item)))
+            self.assertEqual(runner.call_args.args[1:5], ("web", "read", "--url", str(item.url)))
+            self.assertIn("--stdout", runner.call_args.args)
+            self.assertEqual(await service.fetch(args, context), result)
+            public.assert_not_called()
+        self.assertEqual(runner.await_count, 1)
+
+        personal = await self.content_store(crawl=crawl, public=False)
+        self.assertNotIn("fetch_news_content", WebTools(personal).tools)
+        revoked = crawl.model_copy(update={"platforms": PlatformSettings()})
+        revoked_context = ToolExecutionContext(idempotency_key="web-revoked", tool_call_id=uuid4())
+        with patch("src.service.content_service.CrawlSettings.load", return_value=revoked), \
+             patch("src.news.collect._run_opencli", runner), self.assertRaisesRegex(ValueError, "无已授权"):
+            await ContentService(store).fetch(args.model_copy(update={"refresh": True}), revoked_context)
+        self.assertEqual(runner.await_count, 1)
+
+        public_store = await self.content_store(system=True, crawl=crawl)
+        with patch("src.service.content_service.CrawlSettings.load", return_value=crawl), \
+             patch("src.news.collect._run_opencli", side_effect=FileNotFoundError), \
+             patch("src.service.content_service.request_provider", return_value={"content": "Public fallback"}) as public:
+            result = await ContentService(public_store).fetch(ContentFetchArgs(url=item.url),
+                ToolExecutionContext(idempotency_key="unavailable-opencli", tool_call_id=uuid4()))
+            self.assertEqual((result["retrieval_method"], result["content"]), ("public_web", "Public fallback"))
+            public.assert_awaited_once()
+
     async def test_search_evidence_survives_interruption_and_stays_private(self):
         snapshot = self.snapshot()
         run = await submit_run(self.sessions, snapshot, owner_id=self.owner)

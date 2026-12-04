@@ -1,4 +1,5 @@
 """验证 DAG 调度、独立复核、重规划及持久化恢复边界。"""
+import json
 import unittest
 from unittest.mock import patch
 from uuid import uuid5
@@ -8,12 +9,13 @@ from sqlalchemy import select
 from config.agent_settings import AgentSettings
 
 import test_agent_loop as fixtures
-from src.agent.models import AgentAction, CompletionIssue
+from src.agent.loop import AgentLoop
+from src.agent.models import AgentAction, AgentLimit, CompletionIssue
 from src.agent.planning import PlanManager, PlanState
 from src.db.analysis_store import AnalysisStore
 from src.db.database import ExecutionLost
 from src.db.tables import analysis_messages, analysis_model_calls, analysis_sessions, analysis_tool_calls
-from src.service.analysis_service import execute_analysis
+from src.service.analysis_service import analysis_result, execute_analysis
 from src.service.run_service import begin_run, mark_terminated, resume_run, submit_run
 
 
@@ -121,6 +123,57 @@ class PlanningPostgresTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(request["system_prompt"], snapshot["analysis"]["prompt"] +
                              "\n\n" + snapshot["analysis"]["phase_prompts"][phase])
         self.assertEqual((await self.rows(analysis_sessions))[0]["status"], "success")
+
+    async def test_new_protocol_closes_when_different_read_arguments_deliver_same_evidence(self):
+        snapshot = self.snapshot_dag(no_progress_limit=1, retry_initial_seconds=0, retry_max_seconds=0)
+        snapshot["analysis"]["phase_protocol"] = "bounded_v1"
+
+        def action_json(action):
+            return action.model_dump(exclude_defaults=True, mode="json")
+
+        first = action_json(self.read())
+        again = json.loads(json.dumps(first))
+        again["tool_calls"][0]["arguments"]["length"] = 2000
+        review = action_json(self.review())
+        review["assessments"] = [{"finding_index": 0, "supported": True, "explanation": "逐字引文支持发现"}]
+        final = action_json(self.final())
+        final["final"].pop("findings")
+        final["final"].update(finding_indices=[0], limitations=[], visualizations=[])
+        actions = [action_json(proposal(spec("a"))), first, again, action_json(self.result()), review, final]
+        run_id, model = await self.execute(snapshot, *(json.dumps(action) for action in actions))
+        self.assertFalse(model.calls[1]["progress"]["closing"])
+        self.assertTrue(model.calls[3]["progress"]["closing"])
+        self.assertEqual([call["tools"] for call in model.calls[-3:]], [[], [], []])
+        state = (await self.rows(analysis_sessions))[0]
+        self.assertEqual(state["status"], "success")
+        model_rows = await self.rows(analysis_model_calls, run_id)
+        self.assertTrue(all(row["usage"]["input_bytes"]["schema"] > 0 for row in model_rows))
+
+    async def test_budget_stop_commits_reviewed_evidence_with_limit(self):
+        snapshot = self.snapshot_dag()
+        snapshot["analysis"].update(phase_protocol="bounded_v1", screening_protocol="relevance_v1",
+                                    conclusion_protocol="brief_v1", presentation_protocol="evidence_views_v1")
+        review = self.review().model_dump(exclude_defaults=True, mode="json")
+        review["assessments"] = [{"finding_index": 0, "supported": True, "explanation": "原文确认召回"}]
+        screen = {"tool_calls": [{"name": "screen_news", "arguments": {"decisions": [
+            {"news_item_id": str(self.news_id), "status": "keep", "reason": "与召回直接相关"}]}}]}
+        actions = [proposal(spec("a")).model_dump(exclude_defaults=True, mode="json"),
+                   self.read().model_dump(exclude_defaults=True, mode="json"), screen,
+                   self.result().model_dump(exclude_defaults=True, mode="json"), review]
+        original = AgentLoop.next_action
+
+        async def stop_before_synthesis(loop, turn_id, state):
+            if state["plan_state"]["phase"] == "synthesis":
+                raise AgentLimit("token_budget")
+            return await original(loop, turn_id, state)
+
+        with patch.object(AgentLoop, "next_action", stop_before_synthesis):
+            run_id, _ = await self.execute(snapshot, *(json.dumps(action) for action in actions))
+        result = await analysis_result(self.sessions, run_id)
+        self.assertEqual((result.status, result.termination_reason), ("partial", "token_budget"))
+        self.assertEqual(result.analysis.findings, self.final().final.findings)
+        self.assertIn("模型预算上限", result.analysis.limitations[0])
+        self.assertEqual([entry["news_item_id"] for entry in result.sources], [str(self.news_id)])
 
     async def test_full_dag_reflection_and_serial_dependency_execution(self):
         snapshot = self.snapshot_dag(no_progress_limit=1)

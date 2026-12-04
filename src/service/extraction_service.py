@@ -51,12 +51,20 @@ def require_workflow_mode(snapshot):
         raise ValueError("已保存的资讯查找模式无效")
 
 
+class InvalidRunSettings(ValueError):
+    """对外可显示的任务创建错误。"""
+
+
 def prepare_run(body, preferences=None, *, owner_id=None):
     """个人字段按请求 > 用户表 > 中性初值合并；系统策略独立读取服务端配置。"""
     raw_preferences = preferences.model_dump(exclude_none=True) if hasattr(preferences, "model_dump") else (preferences or {})
     preferences = resolve_preferences(preferences).model_dump(exclude_none=True)
     from_default = body.task_type is None
     task_type = preferences["default_task_type"] if from_default else body.task_type
+    if task_type == "agent" and not body.question:
+        raise InvalidRunSettings("当前使用 Agent 模式，请填写调查问题，或显式选择 Workflow。")
+    if task_type == "workflow" and body.question:
+        raise InvalidRunSettings("当前使用 Workflow 模式，请移除调查问题，或显式选择 Agent。")
     # 补齐默认模式后重新校验模式所需参数，避免缺少 question 时偷偷切换流程。
     body = type(body).model_validate({**body.model_dump(), "task_type": task_type})
     selection = select_news_mode(task_type, from_default=from_default)
@@ -69,15 +77,18 @@ def prepare_run(body, preferences=None, *, owner_id=None):
             analysis["collection"] = snapshot_crawl(analysis["collection"], owner_id).model_dump(
                 mode="json", exclude={"newsnow": {"headers"}})
         return {"execution": selection, "analysis": analysis}
-    body = type(body).model_validate({**body.model_dump(), **{
+    effective = {**body.model_dump(), **{
         field: preferences[field] for field in ("source_ids", "keyword")
-        if getattr(body, field) is None and (owner_id is not None or field == "keyword")}})
+        if getattr(body, field) is None and (owner_id is not None or field == "keyword")}}
+    if owner_id is not None and not effective["source_ids"]:
+        raise InvalidRunSettings("请先在个人设置或本次请求中选择至少一个可用的 Workflow 来源。")
+    body = type(body).model_validate(effective)
     crawl = authorized_crawl(CrawlSettings.load(), owner_id)
     if body.source_ids is not None:
         selected = set(body.source_ids)
         allowed = {s.id for s in crawl.iter_sources() if s.enabled}
         if selected - allowed:
-            raise ValueError("请求包含不存在或未启用的来源")
+            raise InvalidRunSettings("Workflow 来源包含不存在、未启用或未授权的条目，请重新选择可用来源。")
         def select_sources(sources):
             return [s.model_copy(update={"enabled": s.enabled and s.id in selected}) for s in sources]
         crawl = crawl.model_copy(update={
@@ -90,15 +101,13 @@ def prepare_run(body, preferences=None, *, owner_id=None):
     if "keyword" in updates:
         updates["keyword"] = updates["keyword"].model_dump()
     settings = load_filter_settings(overrides=updates)
-    if owner_id is not None and not any(source.enabled for source in crawl.iter_sources()):
-        raise ValueError("请先在个人设置或本次请求中选择可用的 Workflow 来源")
+    if not any(source.enabled for source in crawl.iter_sources()):
+        message = ("请先在个人设置或本次请求中选择至少一个可用的 Workflow 来源。"
+                   if owner_id is not None else "系统任务没有可用的 Workflow 来源，请检查服务端来源配置。")
+        raise InvalidRunSettings(message)
     snapshot = snapshot_settings(crawl, settings)
     snapshot["execution"] = selection
     return snapshot
-
-
-class InvalidRunSettings(ValueError):
-    """任务请求参数或服务器业务配置未通过校验。"""
 
 
 async def schedule_extraction(sessions, body, *, owner_id=None):
@@ -113,8 +122,10 @@ async def schedule_extraction(sessions, body, *, owner_id=None):
             from src.service.account_service import get_preferences
             preferences = await get_preferences(sessions, owner_id)
             snapshot = await asyncio.to_thread(prepare_run, body, preferences, owner_id=owner_id)
+    except InvalidRunSettings:
+        raise
     except (ValueError, OSError, YAMLError):
-        raise InvalidRunSettings from None
+        raise InvalidRunSettings("服务端任务配置无效，请检查来源、筛选或模型配置。") from None
     run_id = await submit_run(sessions, snapshot, body.run_id, owner_id=owner_id)
     return await require_run(sessions, run_id, owner_id=owner_id)
 

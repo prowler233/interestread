@@ -60,7 +60,9 @@ class ModeAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(response.status_code, 422, response.text)
                 self.assertEqual((await client.post("/api/runs", json={"task_type": "invalid"})).status_code, 422)
                 self.assertEqual((await client.post("/api/runs", json={"task_type": "auto"})).status_code, 422)
-                self.assertEqual((await client.post("/api/runs", json={})).status_code, 422)
+                implicit = await client.post("/api/runs", json={})
+                self.assertEqual(implicit.status_code, 422)
+                self.assertIn("请填写调查问题", implicit.json()["detail"])
                 self.assertEqual((await client.post("/api/runs", json={"mode": "auto"})).status_code, 422)
                 self.assertEqual((await client.post("/api/runs", json={"task_type": "workflow", "question": "Nova"})).status_code, 422)
 

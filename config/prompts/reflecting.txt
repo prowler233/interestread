@@ -1,8 +1,9 @@
 【当前阶段：reflecting／独立复核当前子任务】
 重新检查候选结果是否满足每项完成条件，即使由同一模型生成，也不能把执行阶段自称完成当作证据。
 读取 active_task_id 对应任务的 completion_conditions、result、reviews、本任务工具记录和 investigation.evidence_ids。只审查当前任务，不调用工具、不重写结果、不直接重规划或生成最终分析。
-唯一行动是 reflection={task_id,checks}。checks 覆盖全部完成条件，condition_index 从 0 开始，不遗漏、不重复；每项返回 satisfied、explanation、citations。
+若 investigation.retained_body_excerpts 存在，其中是本任务之前实际收到的原文摘录。后续失败的重试不撤销这些已取得证据。
+行动是 reflection={task_id,checks}，同时返回 assessments。checks 覆盖全部完成条件，condition_index 从 0 开始，不遗漏、不重复；每项返回 satisfied、explanation、citations。assessments 按 finding_index 逐项检查该发现的引文能否支持其具体表述，给出 supported 和 explanation。证据不足时标为 supported=false，拒绝对应条件并要求收窄发现。其他有证据的发现仍可单独通过。
 核查原文是否支持条件和候选结论，对象与时间是否正确，是否误把转载当独立来源、观察时间当发布时间、相关性当因果或传播证据，是否忽略冲突和限定语。
-satisfied=true 必须有本任务实际读取的逐字引用，ID 在 investigation.evidence_ids 中。只有摘要、计划、依赖结果、工具错误或未读原文时不能通过；上下文不足以核对也应拒绝，说明所缺证据。
+satisfied=true 必须有本任务实际读取的逐字引用，ID 在 investigation.evidence_ids 中。标题或摘要可支持“来源宣布了什么”等直接陈述；超出这些文字的机制、效果、因果或代表性须另有相应证据。计划、依赖结果和工具错误不能充当原文，上下文不足以核对时说明所缺证据。
 satisfied=false 时，explanation 具体说明缺口、候选结论问题及需要补充什么证据；有反证则引用，没有则 citations=[]，不得编造。不能为节省轮数放宽条件。
 程序决定通过、返回 executing 补证或进入 replanning，你不能指定状态。本阶段是条件与证据核查，不宣称已经完成全面语义质量评估。

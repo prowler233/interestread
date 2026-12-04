@@ -11,6 +11,8 @@ from src.ai_client import ModelReply, strict_schema
 from src.agent.retry import classify_error, retry_delay
 from src.agent.context import compact_context
 from src.agent.planning import PlanManager, PlanState
+from src.agent.phases import closing_reserve, decode_action, phase_output, reviewed_findings
+from src.agent.tools import ToolRegistry
 from src.agent.hooks import HookBlocked, HookContext, HookError, HookEvent, HookRegistry
 from src.agent.models import (AgentAction, AgentLimit, CompletionIssue, ModelAttemptsExhausted, ToolExecutionContext, ToolCallBusy, ToolCallConflict,
                               ToolVersionMismatch)
@@ -29,21 +31,23 @@ def validate_citations(action, evidence):
                 raise ValueError("引用必须逐字来自实际工具返回的资讯")
 
 
-def bounded_result(value, max_chars):
+def bounded_result(value, max_chars, on_truncate=None):
     encoded = json.dumps(value, ensure_ascii=False)
     if len(encoded) <= max_chars:
         return value
     # 保留有效 JSON 结构和资讯标识，避免直接截断已序列化的 JSON 字符串。
-    def clip(item, length):
+    def clip(item, length, count):
         if isinstance(item, str):
             return item[:length]
         if isinstance(item, list):
-            return [clip(v, length) for v in item[:10]]
+            return [clip(v, length, count) for v in item[:count]]
         if isinstance(item, dict):
-            return {k: (v if k in ("news_item_id", "url") else clip(v, length)) for k, v in item.items()}
+            return {k: (v if k in ("news_item_id", "url") else clip(v, length, count)) for k, v in item.items()}
         return item
-    for size in (1000, 400, 100):
-        clipped = {**clip(value, size), "truncated": True}
+    for size, count in ((1000, 10), (400, 10), (100, 10), (100, 5), (100, 1)):
+        clipped = {**clip(value, size, count), "truncated": True}
+        if on_truncate:
+            on_truncate(value, clipped)
         if len(json.dumps(clipped, ensure_ascii=False)) <= max_chars:
             return clipped
     return {"truncated": True, "message": "结果过长，请减少 limit 或 length 后重试"}
@@ -54,6 +58,7 @@ class AgentLoop:
         self.store, self.client, self.tools, self.check_active = store, client, tools, check_active
         self.settings = store.limits
         self.action_model = tools.action_model()
+        self.phased = store.snapshot.get("phase_protocol") == "bounded_v1"
         self.secrets = tuple(s for s in secrets if s)
         self.hooks = hooks if hooks is not None else HookRegistry(timeout=self.settings.get("hook_timeout", 5))
 
@@ -169,9 +174,11 @@ class AgentLoop:
         if phases is None or state["plan_state"] is None:
             return common
         phase = state["plan_state"]["phase"]
+        if self.phased and phase != "executing":
+            common = self.store.snapshot.get("phase_common", common)
         return common + "\n\n" + phases[phase]
 
-    async def build_payload(self, state, reduction=1):
+    async def build_payload(self, state, reduction=1, *, close_now=False, compact_tools=False):
         payload = {"question": self.store.snapshot["question"], "tools": self.tools.declarations(),
             "investigation": await self.store.investigation_progress(),
             "turns_remaining": self.settings["max_turns"] - state["next_turn"],
@@ -181,15 +188,71 @@ class AgentLoop:
         if state["plan_state"] is not None:
             # 阶段行为由快照中的提示词说明；此处仅传递服务器确定的执行状态。
             payload["orchestration"] = {"phase": state["plan_state"]["phase"]}
+        if self.phased:
+            phase = state["plan_state"]["phase"]
+            remaining = self.settings["token_budget"] - state["usage"]["budget_tokens"]
+            # 给提交子任务、独立复核、综合各留一次响应及短输入空间。
+            reserve = closing_reserve(self.store.snapshot)
+            pending = payload["investigation"].get("screening", {}).get("pending", 0)
+            for task in payload["investigation"]["tasks"]:
+                # 已完成复核只携带已审查发现与限制，无需反复传递历次检查的全文。
+                if task["status"] == "completed":
+                    task.pop("reviews", None)
+            close_reason = None
+            if phase == "executing" and not pending:
+                if close_now or remaining <= reserve:
+                    close_reason = "token_budget"
+                elif payload["turns_remaining"] <= 3:
+                    close_reason = "max_turns"
+                elif state["no_progress"] >= self.settings.get("no_progress_limit", 3):
+                    close_reason = "no_new_evidence"
+            closing = close_reason is not None
+            allowed = self.tools
+            if pending and phase == "executing":
+                allowed = ToolRegistry(t for t in self.tools.tools.values() if t.name in self.store.screening_tool_names())
+            elif compact_tools:
+                names = self.store.remaining_evidence_tool_names(state)
+                allowed = ToolRegistry(t for t in self.tools.tools.values() if t.name in names)
+            self.action_model = phase_output(phase, allowed, closing=closing, screening=bool(pending))
+            if phase in ("planning", "replanning"):
+                payload["available_capabilities"] = list(self.tools.tools)
+            if phase == "synthesis":
+                payload["reviewed_findings"] = reviewed_findings(state["plan_state"])
+                for task in payload["investigation"]["tasks"]:
+                    task.pop("result", None)
+            payload["investigation"].pop("reviewed_results", None)
+            payload["tools"] = ([{"name": t.name, "version": t.version, "description": t.description}
+                                 for t in allowed.tools.values()] if phase == "executing" and not closing else [])
+            payload["progress"].update(remaining_tokens=remaining, closing=closing)
+            if closing:
+                payload["progress"].update(close_reason=close_reason,
+                    instruction="本轮开始收尾。提交已有发现，并说明尚未执行的补查及收尾原因。")
+            if phase == "reflecting" or closing:
+                excerpts = self.store.retained_body_excerpt(state)
+                if excerpts:
+                    payload["investigation"]["retained_body_excerpts"] = excerpts
+        schema = strict_schema(self.action_model, deepseek=self.phased and self.store.snapshot["ai"]["provider"] == "deepseek")
         fixed = len(json.dumps({"system_prompt": self.system_prompt(state), "payload": payload,
-            "response_schema": strict_schema(self.action_model)}, ensure_ascii=False).encode()) + 2048
+            "response_schema": schema}, ensure_ascii=False).encode()) + 2048
         available = (self.settings["max_context_chars"] - len(self.system_prompt(state))
                      - len(json.dumps(payload, ensure_ascii=False)) - 100)
         window = self.settings.get("context_window_tokens")
+        if self.phased:
+            history_budget = remaining - fixed - self.store.snapshot["ai"]["max_tokens"]
+            if phase == "executing" and not closing and not pending:
+                if history_budget <= reserve and state["evidence"]:
+                    if not compact_tools and self.store.remaining_evidence_tool_names(state) & self.tools.tools.keys():
+                        return await self.build_payload(state, reduction, compact_tools=True)
+                    return await self.build_payload(state, reduction, close_now=True)
+                if history_budget > reserve:
+                    history_budget -= reserve
+            available = min(available, 9000, max(0, history_budget // 4))
         if window is not None:
             # 没有可靠 tokenizer 时按 UTF-8 字节保守估算，并明确不当作实际用量。
             available = min(available, (window - fixed - self.store.snapshot["ai"]["max_tokens"]) // 4)
         if available <= 0:
+            if self.phased and remaining < fixed + self.store.snapshot["ai"]["max_tokens"]:
+                raise AgentLimit("token_budget")
             raise AgentLimit("context_budget")
         history, summary = compact_context(await self.store.history(), available // reduction)
         await self.store.context_summary(summary)
@@ -239,7 +302,7 @@ class AgentLoop:
             await self.emit("turn_start", {"turn": state["next_turn"]}, turn_id=turn_id)
             action, call_id, tool_versions = await self.next_action(turn_id, state)
             # 检测到连续重复后仍允许模型提交总结，避免在已有证据时直接截断。
-            if state["no_progress"] >= self.settings.get("no_progress_limit", 3) and action.tool_calls:
+            if not self.phased and state["no_progress"] >= self.settings.get("no_progress_limit", 3) and action.tool_calls:
                 raise AgentLimit("no_progress")
             if action.final is not None:
                 await self.emit("before_finish", {"analysis": action.final.model_dump(mode="json")},
@@ -259,7 +322,15 @@ class AgentLoop:
         # 进程可能在模型响应已保存、但对应工具执行记录尚未创建时中断。
         for prior in attempts:
             if prior["status"] == "success":
-                action = AgentAction.model_validate_json(prior["response"], strict=True)
+                if self.phased and state["plan_state"]["phase"] == "synthesis":
+                    action = decode_action(prior["response"], phase_output("synthesis", self.tools), state["plan_state"])
+                elif self.phased:
+                    # 重放已成功校验的决定，不按已结算后的预算重算旧请求结构。
+                    saved = json.loads(prior["response"])
+                    saved.pop("assessments", None)
+                    action = AgentAction.model_validate_json(json.dumps(saved), strict=True)
+                else:
+                    action = AgentAction.model_validate_json(prior["response"], strict=True)
                 await self.validate_completion(action)
                 # 响应可能在创建工具记录之前已保存，恢复时沿用该请求声明的工具版本。
                 versions = {tool["name"]: tool.get("version", "1")
@@ -293,14 +364,17 @@ class AgentLoop:
                     latest = previous[-1]
                     await self.wait_retry("model", len(previous), model=model,
                         hint=latest.get("usage", {}).get("retry_hint", 0))
-                if overflow:
+                if self.phased and previous:
+                    # 重试已经消耗预算，重新按当前余额裁剪；原成功决定仍优先重放。
+                    payload = await self.build_payload(await self.store.state(), 2 ** overflow)
+                elif overflow:
                     payload = await self.build_payload(state, 2 ** overflow)
                 feedback = next((c.get("usage", {}).get("validation_feedback") for c in reversed(previous)
                     if c.get("usage", {}).get("validation_feedback")), None)
                 request = self.scrub({**payload, **({"validation_feedback": feedback} if feedback else {})})
                 system_prompt = self.system_prompt(state)
                 model_input = self.scrub({"system_prompt": system_prompt, "payload": request,
-                                         "response_schema": strict_schema(self.action_model)})
+                    "response_schema": strict_schema(self.action_model, deepseek=self.phased and ai["provider"] == "deepseek")})
                 await self.emit("before_model", {"model": model, "request": model_input}, turn_id=turn_id,
                                 attempt=len(previous) + 1, key=f"{model}:{self.store.version}")
                 await self.check()
@@ -329,7 +403,8 @@ class AgentLoop:
                     if len(reply.content) > 200000:
                         raise ValueError("模型输出超过持久化上限")
                     safe_content = json.dumps(self.scrub(json.loads(reply.content)), ensure_ascii=False)
-                    action = AgentAction.model_validate_json(safe_content, strict=True)
+                    action = (decode_action(safe_content, self.action_model, state["plan_state"]) if self.phased else
+                              AgentAction.model_validate_json(safe_content, strict=True))
                     await self.validate_completion(action)
                     status = "success"
                 except (ExecutionLost, asyncio.CancelledError):
@@ -359,6 +434,11 @@ class AgentLoop:
                     except (ValueError, TypeError):
                         saved_response = self.scrub(reply.content)
                 duration_ms = math.ceil((perf_counter() - started) * 1000)
+                if self.phased:
+                    parts = {"prompt": system_prompt, "schema": model_input["response_schema"],
+                             "tools": request["tools"], "investigation": request["investigation"],
+                             "history": [request["messages"], request["history_summary"]]}
+                    diagnostic["input_bytes"] = {k: len(json.dumps(v, ensure_ascii=False).encode()) for k,v in parts.items()}
                 diagnostic = self.scrub(diagnostic)
                 await self.store.model_result(call_id, response=saved_response[:200000] if saved_response else None,
                     usage={**(reply.usage if reply else {}), **diagnostic,
@@ -370,8 +450,10 @@ class AgentLoop:
                     turn_id=turn_id, model_call_id=call_id, attempt=len(previous) + 1)
                 if status == "success":
                     return action, call_id, {tool["name"]: tool["version"] for tool in payload["tools"]}
+                if diagnostic.get("http_status") == 402:
+                    raise ModelAttemptsExhausted("model_payment_required")
                 if diagnostic.get("http_status") in (401, 403):
-                    raise ModelAttemptsExhausted("model_permanent_error")
+                    raise ModelAttemptsExhausted("model_access_denied")
                 attempts.append({"id": call_id, "model": model, "status": status,
                     "execution_version": self.store.version, "error_type": error, "usage": diagnostic})
         raise ModelAttemptsExhausted(exhausted_reason)
@@ -447,7 +529,8 @@ class AgentLoop:
             result = {"error": error, "message": "工具未成功完成，请修正参数、改用其他工具或说明限制",
                 "retryable": policy.kind == "transient", "attempts": claim.attempts if claim else 0,
                 "http_status": policy.status_code}
-        result = bounded_result(self.scrub(result), self.settings["max_tool_chars"])
+        tool = self.tools.tools.get(call["name"])
+        result = bounded_result(self.scrub(result), self.settings["max_tool_chars"], tool.on_truncate if tool else None)
         await self.check_active()
         duration_ms = math.ceil((perf_counter() - started) * 1000)
         saved = await self.store.tool_result(call, result, reused=reused, error_type=error,

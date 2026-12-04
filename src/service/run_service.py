@@ -174,6 +174,8 @@ async def resume_run(sessions, run_id, *, owner_id=None):
             limit = row["config_snapshot"]["analysis"]["limits"].get("max_resumes", 3)
             if state and state["resume_count"] >= limit:
                 return "exhausted"
+            if state and min(state["deadline_at"], state["expires_at"]) <= timestamp:
+                return "expired"
         await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
             status="queued", finished_at=None, lease_expires_at=timestamp,
             execution_version=row["execution_version"] + 1))

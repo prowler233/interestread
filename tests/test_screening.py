@@ -146,6 +146,9 @@ class ScreeningTests(AccountDatabaseFixture):
             with self.assertRaises(asyncio.CancelledError):
                 await execute_run(run, session_factory=self.sessions, ai_client=model)
         before = await self.state(run)
+        stopped = await analysis_result(self.sessions, run, owner_id=self.owner)
+        self.assertIsNone(stopped.analysis)
+        self.assertEqual(stopped.sources, [])
         await CandidateCache(before["id"]).clear()
         self.assertEqual(await resume_run(self.sessions, run, owner_id=self.owner), "queued")
         await execute_run(run, session_factory=self.sessions, ai_client=model)

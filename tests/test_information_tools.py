@@ -2,6 +2,7 @@
 import asyncio
 import json
 from uuid import UUID
+from unittest import TestCase
 from unittest.mock import patch
 
 import httpx
@@ -22,6 +23,25 @@ from src.service.run_service import require_run, resume_run, submit_run
 from src.worker import execute_run
 from test_accounts import AccountDatabaseFixture
 from test_agent_loop import ScriptedModel
+
+
+class DeliveryTests(TestCase):
+    def test_clipped_result_preserves_a_usable_page_and_continuation(self):
+        from src.agent.loop import bounded_result
+        from src.tools.news_tools import align_delivery
+        items = [{"news_item_id": str(i), "url": "https://example.org/" + str(i),
+                  "content": "文" * 1000} for i in range(20)]
+        result = bounded_result({"items": items, "has_more": False, "limit": 20, "offset": 20,
+            "statistics": {"matched_count": 20, "returned_count": 20}}, 1000, align_delivery)
+        count = len(result["items"])
+        self.assertTrue(0 < count < 20)
+        self.assertEqual((result["limit"], result["offset"]), (count, 20))
+        self.assertEqual(result["statistics"], {"matched_count": 20, "returned_count": count})
+        self.assertTrue(result["has_more"])
+        page = bounded_result({**items[0], "has_more": False, "offset": 400, "content_length": 1400},
+            1000, align_delivery)
+        self.assertTrue(page["has_more"])
+        self.assertLess(page["offset"] + len(page["content"]), page["content_length"])
 
 
 class InformationToolsTests(AccountDatabaseFixture):
@@ -100,6 +120,51 @@ class InformationToolsTests(AccountDatabaseFixture):
         self.assertEqual(search["items"][0]["content"], item.content)
         self.assertEqual(search["limit"], 1)
         self.assertEqual(len(self.requests), 2)
+
+    async def test_refresh_to_report_with_offline_cache_after_screening(self):
+        """实际解析 Feed，离线后从证据快照取正文，仅将引用的样本写入观察和图表。"""
+        from src.db.tables import collection_observations
+        from src.service.analysis_service import analysis_result
+        from test_visualizations import ResolvingModel
+
+        snapshot = self.snapshot(token_budget=500000)
+        snapshot["analysis"].update(screening_protocol="relevance_v1", news_search_protocol="terms_v2",
+            presentation_protocol="evidence_views_v1", conclusion_protocol="brief_v1")
+        run = await submit_run(self.sessions, snapshot, owner_id=self.user_id)
+        ids = [str(item_identity(NewsItem(channel="feed", source="feed", title=title,
+            url="https://news.example/" + slug), self.user_id)) for title, slug in (
+                ("Battery notice", "battery"), ("Sports news", "sport"))]
+        hooks = HookRegistry()
+        @hooks.on("after_tool")
+        async def disconnect(event):
+            if event.data["name"] == "screen_news":
+                self.enterContext(patch.object(CandidateCache, "_call", side_effect=ConnectionError("缓存离线")))
+
+        async def final():
+            rows = {row["name"]: row["result"] for row in await self.tool_rows(run)}
+            self.assertIn("缓存暂不可用", rows["search_news"]["scope"])
+            self.assertEqual(rows["read_news"]["content"], "Battery replacement announced.")
+            return AgentAction(final={"summary": "结论：公告宣布更换电池。\n依据：订阅源刊登公告。\n待确认：覆盖范围。",
+                "findings": [{"text": "公告宣布更换电池", "citations": [{"news_item_id": ids[0],
+                    "quote": "Battery replacement announced."}]}], "limitations": ["仅核对订阅样本"],
+                "visualizations": [{"component": "metric", "dataset_id": rows["analyze_evidence"]["dataset_id"],
+                    "title": "引用公告数", "finding_indices": [0]}]})
+
+        model = ResolvingModel(self.action("refresh_sources", source_ids=["feed"]),
+            self.action("screen_news", decisions=[{"news_item_id": key, "status": status, "reason": reason}
+                for key, status, reason in zip(ids, ("keep", "skip"), ("涉及电池", "体育新闻"))]),
+            self.action("search_news", query="Battery"), self.action("read_news", news_item_id=ids[0]),
+            self.action("analyze_evidence", news_item_ids=[ids[0]], group_by="total"), final)
+        await execute_run(run, session_factory=self.sessions, ai_client=model, hooks=hooks)
+        report = await analysis_result(self.sessions, run, owner_id=self.user_id)
+        self.assertEqual(report.status, "success")
+        self.assertEqual([s["news_item_id"] for s in report.sources], ids[:1])
+        self.assertEqual(report.presentation["datasets"][0]["sample_size"], 1)
+        async with self.sessions() as session:
+            observed = (await session.execute(select(collection_observations.c.news_item_id).where(
+                collection_observations.c.run_id == run))).scalars().all()
+        self.assertEqual(observed, [UUID(ids[0])])
+        self.assertEqual(len(self.requests), 1)
 
     async def test_rss_and_hotlist_refresh_do_not_require_or_send_search_query(self):
         item = NewsItem(channel="feed", source="feed", title="Battery notice", url="https://news.example/battery",

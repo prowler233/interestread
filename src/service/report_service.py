@@ -8,7 +8,7 @@ from pathlib import Path
 from string import Template
 from urllib.parse import urlsplit
 
-from src.service.analysis_service import analysis_result
+from src.service.analysis_service import MODEL_FAILURE_MESSAGES, analysis_result
 from src.reports.conclusion import brief_rows
 from src.service.run_service import RunResultUnavailable, require_run
 
@@ -148,6 +148,7 @@ async def get_analysis_report(sessions, run_id, *, owner_id=None):
         raise RunResultUnavailable("该任务没有 Agent 分析报告")
     result = await analysis_result(sessions, run_id, run=run, owner_id=owner_id)
     if result.analysis is None:
-        raise RunResultUnavailable("该任务尚无可展示的分析报告")
+        reason = MODEL_FAILURE_MESSAGES.get(result.termination_reason)
+        raise RunResultUnavailable(reason or "该任务尚无可展示的分析报告，请查看任务状态和错误记录")
     question = run["config_snapshot"].get("analysis", {}).get("question") or "事件调查报告"
     return render_analysis_report(result, question=question, generated_at=run.get("finished_at"))

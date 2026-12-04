@@ -31,6 +31,16 @@ class RetryTests(unittest.TestCase):
         self.assertEqual(classify_error(http_error(400, "context_length_exceeded")).kind, "context_overflow")
         self.assertEqual(classify_error(http_error(400, "invalid_api_key")).kind, "permanent")
 
+    def test_unread_stream_retains_status_and_retry_hint(self):
+        request = httpx.Request("POST", "https://model.example/fetch")
+        for status, expected in ((404, "permanent"), (429, "transient")):
+            response = httpx.Response(status, request=request,
+                stream=httpx.ByteStream(b'{"error":{"code":"not_found"}}'), headers={"Retry-After": "2"})
+            with self.assertRaises(httpx.HTTPStatusError) as error:
+                response.raise_for_status()
+            result = classify_error(error.exception)
+            self.assertEqual((result.kind, result.status_code, result.delay_hint), (expected, status, 2))
+
     def test_backoff_honors_retry_after_and_caps_exponent(self):
         policy = classify_error(http_error(429, headers={"Retry-After": "60"}))
         settings = {"retry_initial_seconds": 1, "retry_max_seconds": 10}

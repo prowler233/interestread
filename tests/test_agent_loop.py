@@ -776,16 +776,40 @@ class AgentPostgresTests(unittest.IsolatedAsyncioTestCase):
                     version, _ = await begin_run(self.sessions, run_id, snapshot)
                     store = AnalysisStore(self.sessions, run_id, version, snapshot["analysis"])
                     await store.open()
+                    await mark_terminated(self.sessions, run_id, version, "failed")
+                    self.assertEqual(await resume_run(self.sessions, run_id), "queued")
                     async with self.sessions.begin() as session:
                         await session.execute(update(analysis_sessions).where(analysis_sessions.c.run_id == run_id)
                             .values(deadline_at=now() - timedelta(seconds=1)))
-                    await mark_terminated(self.sessions, run_id, version, "failed")
-                    await resume_run(self.sessions, run_id)
                 model = ScriptedModel(self.read())
                 await execute_run(run_id, session_factory=self.sessions, ai_client=model)
                 row = await require_run(self.sessions, run_id)
                 self.assertEqual(row["status"], expected, row)
                 self.assertEqual(row["summary"]["termination_reason"], reason)
+
+    async def test_model_payment_error_is_actionable_and_expired_resume_is_rejected(self):
+        run_id = await submit_run(self.sessions, self.snapshot())
+        request = httpx.Request("POST", "https://model.example/chat")
+        response = httpx.Response(402, request=request, json={"error": "fixture-private-detail"})
+        model = ScriptedModel(httpx.HTTPStatusError("fixture-private-detail", request=request, response=response))
+        await execute_run(run_id, session_factory=self.sessions, ai_client=model)
+        async with self.http() as client:
+            result = (await client.get(f"/api/runs/{run_id}/result")).json()
+            self.assertEqual((result["status"], result["termination_reason"]), ("failed", "model_payment_required"))
+            report = await client.get(f"/api/runs/{run_id}/report")
+            self.assertEqual(report.status_code, 409)
+            self.assertIn("HTTP 402", report.json()["detail"])
+            self.assertNotIn("fixture-private-detail", report.text)
+            errors = await client.get(f"/api/runs/{run_id}/errors")
+            self.assertIn("HTTP 402", errors.json()["items"][0]["reason"])
+            self.assertNotIn("fixture-private-detail", errors.text)
+            async with self.sessions.begin() as session:
+                await session.execute(update(analysis_sessions).where(analysis_sessions.c.run_id == run_id)
+                    .values(deadline_at=now() - timedelta(seconds=1)))
+            blocked = await client.post(f"/api/runs/{run_id}/resume")
+            self.assertEqual(blocked.status_code, 409)
+            self.assertIn("执行时限", blocked.json()["detail"])
+        self.assertEqual((await require_run(self.sessions, run_id))["status"], "failed")
 
     async def test_tool_timeout_is_journaled(self):
         run_id = await submit_run(self.sessions, self.snapshot(tool_timeout=0.01, tool_retries=0))

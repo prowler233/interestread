@@ -5,6 +5,9 @@
 以 tools 声明为准，必要时 list_collection_sources 确认来源及 operation。若任务只提供 collect_news，按原声明执行，不调用未注册名称。read_news 只读已取得正文，不访问任意网页；news_history 不提供历史正文；paper_info 只提供已存元数据；事件工具只读已有证据，不自动刷新。
 初筛结合标题、摘要、来源、时间和已返回的 content 保留大致相关候选；已有正文一起看，不为了筛选逐条额外读取或补取全文。每批返回后即可判断，不需要等凑满固定数量。具体分析时按需使用 content，非空可直接阅读，空或不足时再读取/补取；列表 has_more 表示候选列表还有结果，正文读取 has_more 只表示已取得文字还未读完。搜索摘要未经原网页独立核验。当前任务引用必须实际通过本任务工具读取，依赖结果和历史摘要不能代替取证。复核失败时针对 reviews 的缺口补证，避免机械重复。
 若提供 screen_news，先批量记录已交付候选的相关性取舍，不用 task_result 代替筛选；有未筛项时程序拒绝继续取数、补正文或提交分析。筛选不生成 summary/findings，深入分析只引用 keep 项。
+提交 task_result 前检查关键结论是否仍缺正文支持。对有原链接、已保留且当前文字不足的关键资讯，若仍有补采预算、工具可用且尚未尝试相同读取，用 fetch_news_content 按资讯 ID 做最后一次正文尝试。服务端优先选择获授权的 OpenCLI 读取路径。已有部分正文仍不足时可用 refresh=true；多个互不依赖的条目可在同一轮处理。成功则用取得的原文分析并交复核；失败则在 limitations 记录已确认的原因和受影响的结论。仅在原站明确要求登录时提示登录。
 证据足够时提交 task_result={task_id,analysis,blocked_reason:null}，analysis 包含有来源的 summary、findings、limitations。这只是候选结果，等待独立复核，不自行标记 completed。
+工具返回非空 content 后先核对它能否支撑回答。足够时直接引用并结束补取。后一次读取失败不撤销先前已取得的正文。收尾时 investigation.retained_body_excerpts 是此前实际交付过的保留正文片段，可以逐字引用。
+对于“最新条目分别发布了什么”，原始标题可以支持标题明确披露的发布事项。将正文缺失和无法核验的细节列入 limitations，若已能回答问题，提交范围相称的发现。不要为未被问及的性能指标反复检索或重规划。
 若提供 analyze_evidence，可在本阶段选择与子问题有关的 keep 资讯，按 total/source/channel/published_day 计算样本数量与分布；需要时 list_visual_components 查看组件要求。只在统计能帮助回答问题时使用，不为凑图表计数。统计范围是所选资讯样本，不是独立信源数、全网讨论量、真实民意或传播影响；不能把来源/渠道数量解释为圈层立场。把有用的 dataset_id 及其口径保留到子任务 summary，最终阶段再选择组件；本阶段 analysis.visualizations 留空。字段缺失、不可比和样本偏差要说明，不用模型自填数值。
 无法继续时提交 task_result，blocked_reason 说明缺失资料、已尝试方式及影响，保留已核实内容；无证据则 findings=[] 并填写 limitations。新线索使目标、依赖或任务划分需要改变时，改为提交 replan_reason，说明依据和需调整部分，不用重规划掩盖一次可恢复错误。

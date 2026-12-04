@@ -181,7 +181,9 @@ Agent 的采集工具直接由现有来源配置和授权规则生成，不维�
 
 接口及同 Key 认证依据 [DeepSeek Search API](https://api-docs.deepseek.com/api/search/) 和 [Search & Fetch 官方说明](https://api-docs.deepseek.com/guides/search/)。新任务发送 `query`、`count` 及 `need_content=false`，先取得标题、链接和搜索摘要；旧快照保留原有请求行为。支持服务商的站点、语言与时间限定语法，返回标题、链接、搜索摘要与可用正文。服务商额外生成的 `summary` 不作为原文证据；搜索摘要仍未经原网页独立核验。缺少正文时保持空值，不编造全文；有正文时可用 `read_news` 继续分段读取。分析阶段选中候选后，可用辅助工具 `fetch_news_content` 获取正文和详情，再核对和引用；不会在 Workflow 初筛中逐条抓取。新任务使用 `content_v2` 协议，参数为 `news_item_id` 或 `url`（二选一）和 `refresh`（默认 false）。已有内容足够时直接复用；部分正文不足或还需详情时设为 true，允许再次获取。
 
-读取路径按 URL 主机和授权能力决定，与资讯最初来自 RSS、热榜、Web Search 或 OpenCLI 无关。先检查原任务快照中已启用、已授权且当前仍有效的 OpenCLI 详情命令；没有对应能力时，通过同 Key 的 [DeepSeek Fetch API](https://api-docs.deepseek.com/api/fetch/) 读取公开内容。当前配置读取失败不会回退旧快照执行平台命令；详情命令执行失败按既有错误/重试机制报告。公开读取不具备平台登录态，不保证评论和完整正文覆盖。
+正文读取按 URL 和授权能力选择路径。优先使用仍有效的原任务 OpenCLI 详情能力。系统任务没有匹配详情命令时，可以用 OpenCLI 内置 `web read` 补取配置 `platforms.web_read_hosts` 中的 HTTPS 原文，包括 RSS 已提供的文章链接。主机必须同时出现在任务快照和当前服务端配置中，OpenCLI 在浏览器内取正文，输出到标准输出。此能力需要 OpenCLI 及可用的浏览器连接，普通用户的服务器 OpenCLI 执行权限仍由现有规则控制。网页阅读不可用或失败时，可使用已授权的 [DeepSeek Fetch API](https://api-docs.deepseek.com/api/fetch/) 读取公开内容。详情命令执行失败按现有错误和重试机制报告。
+
+部署时，在启动 Celery worker 的同一用户和环境中确认 `command -v opencli` 能找到命令，再用 `opencli doctor` 检查浏览器连接。首次验收可先在这个环境运行 `opencli web read --url https://huggingface.co/blog/allenai/molmoweb2 --stdout true --download-images false`。加入主机授权后创建新的系统任务。正文补取在候选筛选后进行，每次联网读取消耗一个补采名额。例如一次 RSS 刷新和两篇正文补取至少要三个名额。
 
 OpenCLI 详情复用原有执行器、超时、输出大小限制和字段解析，在已有平台来源下可选声明 `detail.command/args/url_hosts/fields`；必须使用实际存在的只读适配器命令，URL 主机精确匹配，`{url}` 为独立参数。见配置示例中的注释说明，不新增另一份适配器目录。普通用户仍无服务器 OpenCLI 登录态权限，设备授权及动态发现尚未接入。OpenCLI 详情可独立于 DeepSeek 搜索开放；公开网页回退才要求可用的官方连接及费用预算。
 

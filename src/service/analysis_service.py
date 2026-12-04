@@ -11,7 +11,7 @@ from src.agent.hooks import HookBlocked, HookError, HookRegistry
 from src.agent.models import AgentLimit, AnalysisResult, ModelAttemptsExhausted
 from src.agent.tools import ToolRegistry
 from src.db.analysis_store import AnalysisStore, purge_expired_traces
-from src.tools.news_tools import NewsTools
+from src.tools.news_tools import NewsTools, align_delivery
 from src.tools.event_tools import EventTools
 from src.db.database import ExecutionLost, fetch_page, now
 from src.db.tables import analysis_messages, analysis_model_calls, analysis_sessions, analysis_tool_calls
@@ -19,6 +19,11 @@ from src.db.failures import ProcessingError, save_run_failure
 from src.service.run_service import RunResultUnavailable, begin_run, maintain_run_lease, mark_terminated, require_run
 
 logger = logging.getLogger(__name__)
+
+MODEL_FAILURE_MESSAGES = {
+    "model_payment_required": "模型服务返回 HTTP 402，请检查服务商账户余额或计费状态。若原任务仍在时限内，可恢复任务。",
+    "model_access_denied": "模型服务拒绝访问，请检查服务端凭据和模型权限。若原任务仍在时限内，可恢复任务。",
+}
 
 
 def build_analysis_hooks(limits):
@@ -63,7 +68,12 @@ def build_analysis_tools(sessions, store=None):
     if store is not None and store.snapshot.get("screening_protocol") == "relevance_v1":
         from src.tools.screening_tools import ScreeningTools
         registries = (*registries, ScreeningTools(store))
-    return ToolRegistry(tool for registry in registries for tool in registry.tools.values())
+    tools = ToolRegistry(tool for registry in registries for tool in registry.tools.values())
+    for name in ("collect_news", "refresh_sources", "search_sources", "read_news", "fetch_news_content",
+                 "search_news", "list_screening"):
+        if name in tools.tools:
+            tools.tools[name].on_truncate = align_delivery
+    return tools
 
 
 async def execute_analysis(sessions, run_id, snapshot, *, client=None, tools=None, hooks=None):
@@ -119,9 +129,10 @@ async def execute_analysis(sessions, run_id, snapshot, *, client=None, tools=Non
             return
         await finish("partial" if state["evidence"] else "failed", reason)
     except ModelAttemptsExhausted as exc:
+        reason = str(exc)
         await save_run_failure(sessions, run_id, version, ProcessingError(stage="run",
-            error_type=type(exc).__name__, reason=str(exc), key="analysis_retry_exhausted"))
-        await finish("failed", str(exc))
+            error_type=type(exc).__name__, reason=MODEL_FAILURE_MESSAGES.get(reason, reason), key="analysis_retry_exhausted"))
+        await finish("failed", reason)
     except HookError as exc:
         await save_run_failure(sessions, run_id, version, ProcessingError(stage="run",
             error_type=type(exc).__name__, reason="分析被扩展策略拒绝或策略处理失败，详见分析进度事件", key="analysis_hook"))
@@ -149,9 +160,10 @@ async def analysis_result(sessions, run_id, *, run=None, owner_id=None):
     if run["status"] in ("queued", "running"):
         raise RunResultUnavailable("分析尚未结束，请继续查询状态")
     state = await analysis_state(sessions, run_id, owner_id=owner_id)
+    analysis = state["final_result"] if state and run["status"] in ("success", "partial") else None
     return AnalysisResult(run_id=run_id, analysis_session_id=state["id"] if state else None,
-        status=run["status"], analysis=state["final_result"] if state and run["status"] in ("success", "partial") else None,
-        sources=run["summary"].get("sources", []),
+        status=run["status"], analysis=analysis,
+        sources=run["summary"].get("sources", []) if analysis else [],
         presentation=run["summary"].get("presentation"),
         termination_reason=state["termination_reason"] if state else "not_started",
         usage=state["usage"] if state else {})

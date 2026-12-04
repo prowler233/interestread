@@ -17,6 +17,7 @@ class Tool(BaseModel):
     execute_with_context: Callable | None = None
     timeout_seconds: float | None = Field(default=None, gt=0, le=600)
     cache_scope: Callable | None = None
+    on_truncate: Callable[[dict, dict], None] | None = None
 
 
 class ToolRegistry:

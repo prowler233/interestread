@@ -25,7 +25,7 @@ def classify_error(error):
         try:
             body = response.json()
             code = body.get("error", {}).get("code", "") if isinstance(body.get("error"), dict) else body.get("code", "")
-        except (ValueError, AttributeError, TypeError):
+        except (ValueError, AttributeError, TypeError, httpx.ResponseNotRead):
             code = ""
         if response.status_code in (400, 413) and code in (
                 "context_length_exceeded", "context_window_exceeded", "input_too_long"):

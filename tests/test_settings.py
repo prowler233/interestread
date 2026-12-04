@@ -141,7 +141,9 @@ class SettingsTests(AccountDatabaseFixture):
             self.assertEqual(own["effective"]["notification_email"], "owner@example.org")
             self.assertEqual(other["effective"], {"default_task_type": "agent", "source_ids": [],
                 "keyword": {"include": [], "exclude": []}, "notification_email": None})
-            self.assertEqual((await self.client.post("/api/runs", headers=headers, json={"task_type": "workflow"})).status_code, 422)
+            empty = await self.client.post("/api/runs", headers=headers, json={"task_type": "workflow"})
+            self.assertEqual(empty.status_code, 422)
+            self.assertIn("选择至少一个可用的 Workflow 来源", empty.json()["detail"])
             response = await self.client.post("/api/runs", headers=headers,
                 json={"task_type": "workflow", "source_ids": ["public"]})
             self.assertEqual(response.status_code, 202, response.text)

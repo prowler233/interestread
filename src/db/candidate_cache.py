@@ -1,12 +1,15 @@
 """按分析会话隔离 Redis 候选；正式资讯只在最终提交时写入业务表。"""
 
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from pydantic import Field
 
 from config.api_settings import QueueSettings
 from src.agent.models import StrictModel
 from src.news.parse import NewsItem
 from src.news.enrich import item_identity
+
+CACHE_UNAVAILABLE = (RedisError, OSError, TimeoutError)
 
 
 class CandidateBatch(StrictModel):
@@ -30,6 +33,13 @@ class CandidateCache:
     async def batches(self):
         data = await self._call(lambda client: client.hgetall(self.prefix))
         return {key: CandidateBatch.model_validate_json(value) for key, value in data.items()}
+
+    async def revision(self):
+        """只读取不可变批次键，同样数量的不同批次也能区分。"""
+        import hashlib
+        import json
+        keys = await self._call(lambda client: client.hkeys(self.prefix))
+        return hashlib.sha256(json.dumps(sorted(keys)).encode()).hexdigest()
 
     async def put(self, key, batch):
         async def write(client):

@@ -24,7 +24,7 @@ def calculate(evidence, identities, group_by):
         if item.get("screening", {}).get("status") != "keep" or not item.get("screening_input"):
             raise ValueError("只允许统计本会话已交付且保留的资讯")
         fields = item["screening_input"]
-        snapshot = item.get("snapshot", {})
+        snapshot = item.get("library_snapshot") or item.get("snapshot", {})
         if group_by == "total":
             label = "选取资讯"
         elif group_by in ("source", "channel"):

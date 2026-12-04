@@ -1,17 +1,19 @@
 """多词检索的实际数据库排序、合并分页、隔离与 Agent 引用流程。"""
 from datetime import timedelta
+from unittest.mock import patch
 from uuid import UUID
 
-from sqlalchemy import update
+from sqlalchemy import select, update
 
 from config.agent_settings import AgentSettings
 from config.crawl_settings import CrawlSettings
 from src.agent.models import AgentAction
 from src.ai_client import AISettings
 from src.db.analysis_store import AnalysisStore
+from src.db.candidate_cache import CandidateCache
 from src.db.database import now
 from src.db.save_run_results import save_collected_news
-from src.db.tables import news_items
+from src.db.tables import collection_observations, news_items
 from src.news.enrich import item_identity
 from src.news.filter import FilterOutcome
 from src.news.parse import NewsItem
@@ -116,8 +118,16 @@ class NewsSearchTests(AccountDatabaseFixture):
             AgentAction(tool_calls=[{"name": "search_news", "arguments": {"query": "Nova,召回"}}]),
             AgentAction(final={"summary": "发现召回证据", "findings": [{"text": "发现召回证据",
                 "citations": [{"news_item_id": identity, "quote": "官方召回证据"}]}], "limitations": []}))
-        await execute_run(run, session_factory=self.sessions, ai_client=model)
-        self.assertEqual((await require_run(self.sessions, run, owner_id=self.owner))["status"], "success")
+        with patch.object(CandidateCache, "_call", side_effect=ConnectionError("缓存不可达")):
+            await execute_run(run, session_factory=self.sessions, ai_client=model)
+        result = await require_run(self.sessions, run, owner_id=self.owner)
+        self.assertEqual(result["status"], "success")
+        self.assertEqual([s["news_item_id"] for s in result["summary"]["sources"]], [identity])
+        async with self.sessions() as session:
+            observations = (await session.execute(select(collection_observations.c.run_id).where(
+                collection_observations.c.news_item_id == UUID(identity)))).scalars().all()
+            self.assertEqual(len(observations), 1)
+            self.assertNotIn(run, observations)
         tool = next(tool for tool in model.calls[0]["tools"] if tool["name"] == "search_news")
         self.assertEqual(tool["version"], "2")
 

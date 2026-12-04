@@ -106,13 +106,16 @@ def load_agent_snapshot(question):
     if ai.provider != "codex" and (not ai.url or not ai.models or not ai.api_key.get_secret_value()):
         raise ValueError("Agent 需要可用的模型、地址和凭据")
     prompt, phase_prompts = settings.read_prompts()
+    prefix, start, tail = prompt.partition("【执行阶段调查方法开始】")
+    _, end, suffix = tail.partition("【执行阶段调查方法结束】")
+    phase_common = prefix + suffix if start and end else prompt
     from config.crawl_settings import CrawlSettings
     crawl = CrawlSettings.load()
     collection = crawl.model_dump(mode="json", exclude={"newsnow": {"headers"}})
     provider_search = ({"provider": "deepseek"} if ai.provider == "deepseek" and ai.url and
         ai.url.scheme == "https" and ai.url.host == "api.deepseek.com" and
         ai.url.port in (None, 443) and ai.api_key.get_secret_value() else None)
-    return {"question": question, "architecture": "plan_execute", "collection_tool_protocol": "search_refresh_v2",
+    return {"question": question, "architecture": "plan_execute", "phase_protocol": "bounded_v1", "collection_tool_protocol": "search_refresh_v2",
             "news_search_protocol": "terms_v2",
             "content_output_protocol": "content_only_v1",
             "screening_protocol": "relevance_v1",
@@ -123,4 +126,4 @@ def load_agent_snapshot(question):
             "limits": settings.effective_limits(), "collection": collection,
             "settings": settings.model_dump(mode="json", exclude={"ai", "prompt_file", "phase_prompt_files"}),
             "ai": ai.model_dump(mode="json", exclude={"url", "api_key"}),
-            "prompt": prompt, "phase_prompts": phase_prompts}
+            "prompt": prompt, "phase_common": phase_common, "phase_prompts": phase_prompts}

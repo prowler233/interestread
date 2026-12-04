@@ -7,12 +7,12 @@ from pydantic import BaseModel, Field, HttpUrl, model_validator
 from src.agent.models import StrictModel
 
 from src.db.database import now
-from src.news.parse import NewsItem
+from src.news.parse import NewsItem, SourceError
 from src.service.collection_service import check_collection_budget
 from src.service.web_search_service import FETCH_ENDPOINT, provider_connection, request_provider
 from src.tools.news_tools import NewsTools
 from src.news.enrich import item_identity
-from src.news.collect import read_platform_detail
+from src.news.collect import read_opencli_web, read_platform_detail
 from config.crawl_settings import CrawlSettings
 from src.service.source_service import executable_crawl, snapshot_crawl
 from src.service.news_service import find_news_url
@@ -56,6 +56,13 @@ def detail_sources(snapshot, owner_id):
             if source.enabled and source.adapter == "platforms" and source.detail is not None]
 
 
+def opencli_web_hosts(snapshot, owner_id):
+    if snapshot.get("collection") is None:
+        return set()
+    crawl = snapshot_crawl(snapshot["collection"], owner_id)
+    return set(crawl.platforms.web_read_hosts) if crawl.enabled and crawl.platforms.enabled else set()
+
+
 class ContentService:
     def __init__(self, store, *, transport=None):
         self.store, self.transport = store, transport
@@ -71,7 +78,8 @@ class ContentService:
         row = await tools.news_row(args.news_item_id)
         item = NewsItem.model_validate({**row, "source": row.get("source_id", row.get("source"))})
         # 平台登录内容不能发送给公开网页读取服务，详情命令接入后再开放。
-        if not item.content.strip():
+        reuse = bool(item.content.strip())
+        if not reuse:
             if item.channel == "opencli":
                 raise ValueError("平台正文需要已授权的详情读取命令，当前尚未接入")
             host = item.url.host or ""
@@ -91,7 +99,8 @@ class ContentService:
                 raise ValueError("来源未返回可用正文")
             # 保留原标题和 URL，避免补正文改变资讯身份；未知发布时间不使用抓取时间填充。
             item = item.model_copy(update={"content": page.content, "observed_at": now()})
-        await store.retain_candidate_evidence([item])
+        await store.retain_candidate_evidence([item], origin="existing" if reuse else "collected",
+            library_ids={str(args.news_item_id)} if reuse and "source_id" in row else ())
         return {"news_item_id": str(args.news_item_id), "url": str(item.url), "title": item.title,
                 "source_excerpt": item.source_excerpt[:500], "content": item.content[:3000],
                 "content_length": len(item.content), "has_more": len(item.content) > 3000,
@@ -114,8 +123,11 @@ class ContentService:
             if completed is not None:
                 return completed
         tools = NewsTools(store.sessions, store, owner_id=store.owner_id)
+        library_ids = set()
         if args.news_item_id is not None:
             row = await tools.news_row(args.news_item_id)
+            if "source_id" in row:
+                library_ids.add(str(args.news_item_id))
             item = NewsItem.model_validate({**row, "source": row.get("source_id", row.get("source"))})
         else:
             public_url(args.url)
@@ -123,6 +135,8 @@ class ContentService:
             item = next((item for item in candidates.values() if item.url == args.url), None)
             if item is None:
                 row = await find_news_url(store.sessions, str(args.url), owner_id=store.owner_id)
+                if row:
+                    library_ids.add(str(row["id"]))
                 item = (NewsItem.model_validate({**row, "source": row["source_id"]}) if row else
                         NewsItem(channel="web", source="public-page", title=str(args.url), url=args.url))
         method = "existing"
@@ -133,11 +147,16 @@ class ContentService:
             matching = [source for source in detail_sources(store.snapshot, store.owner_id)
                         if item.url.host in source.detail.url_hosts]
             active = None
-            if matching:
+            web_allowed = (item.url.scheme == "https" and item.url.port == 443
+                           and item.url.host in opencli_web_hosts(store.snapshot, store.owner_id))
+            if matching or web_allowed:
                 current = CrawlSettings.load()
                 allowed = executable_crawl(store.snapshot["collection"], current, store.owner_id)
+                web_allowed = (web_allowed and current.enabled and current.platforms.enabled
+                               and item.url.host in current.platforms.web_read_hosts)
                 active = next((source for source in allowed.iter_sources()
                                if source.enabled and source.id in {entry.id for entry in matching}), None)
+            public_provider = capability.get("public_provider") == "deepseek" and store.limits.get("cost_budget_usd") is None
             if active is not None:
                 page = await read_platform_detail(allowed, active, str(item.url))
                 updates = {key: getattr(page, key) for key in
@@ -145,9 +164,18 @@ class ContentService:
                            if getattr(page, key)}
                 item = item.model_copy(update={**updates, "observed_at": now()})
                 method = "opencli_detail"
-            else:
-                if capability.get("public_provider") != "deepseek" or store.limits.get("cost_budget_usd") is not None:
-                    raise ValueError("无已授权详情命令，且当前任务没有可用的公开网页读取能力")
+            elif web_allowed:
+                try:
+                    content = await read_opencli_web(allowed, item.url)
+                except (OSError, SourceError, ValueError, TimeoutError):
+                    if not public_provider:
+                        raise
+                else:
+                    item = item.model_copy(update={"content": content, "observed_at": now()})
+                    method = "opencli_web"
+            if method == "existing":
+                if not public_provider:
+                    raise ValueError("当前链接无已授权的 OpenCLI 详情或网页读取能力，且无可用的公开网页服务")
                 page = PageContent.model_validate(await request_provider(
                     store, FETCH_ENDPOINT, {"url": str(item.url)}, transport=self.transport))
                 if not page.content.strip():
@@ -161,5 +189,7 @@ class ContentService:
                   "version_summary": item.version_summary[:3000], "has_more": len(item.content) > 3000,
                   "retrieval_method": method,
                   "scope": "当前已取得的正文和详情，可能不完整；公开网页读取不具有平台登录权限。"}
-        await store.retain_candidate_evidence([item], content_request_key=context.idempotency_key, content_result=output)
+        await store.retain_candidate_evidence([item], library_ids=library_ids if method == "existing" else (),
+            origin="existing" if method == "existing" else "collected",
+            content_request_key=context.idempotency_key, content_result=output)
         return output

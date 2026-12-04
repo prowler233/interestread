@@ -10,6 +10,20 @@ from src.agent.tools import Tool, ToolRegistry
 from src.service.news_service import get_news_history, list_news, list_news_sources, require_news_item, search_news_ranked
 
 
+def align_delivery(original, clipped):
+    """裁剪后按实际交付量修正候选统计、分页步长和正文续读标记。"""
+    if "items" in original and len(clipped["items"]) < len(original["items"]):
+        count = len(clipped["items"])
+        if "statistics" in clipped and "returned_count" in clipped["statistics"]:
+            clipped["statistics"]["returned_count"] = count
+        if "has_more" in clipped:
+            clipped["has_more"] = True
+        if "offset" in clipped and "limit" in clipped:
+            clipped["limit"] = count
+    if "content" in original and "has_more" in clipped and len(clipped["content"]) < len(original["content"]):
+        clipped["has_more"] = True
+
+
 class LegacySearchArgs(StrictModel):
     query: str = Field(min_length=1, max_length=200)
     limit: int = Field(default=5, ge=1, le=10)
@@ -93,19 +107,22 @@ class NewsTools(ToolRegistry):
         if self.modern_search:
             from src.news.search import search_fields, search_hit
             from src.news.parse import NewsItem
+            candidates, cache_available = await self.candidate_pool(for_search=True)
             page = await search_news_ranked(self.sessions, query=args.query,
                 limit=min(args.limit, self.store.limits.get("candidate_batch_size", 20)) if self.store else args.limit,
                 offset=args.offset, search_field=args.search_field,
                 source_id=args.source_id, published_after=args.published_after,
-                published_before=args.published_before, candidates=await self.candidate_items(),
+                published_before=args.published_before, candidates=candidates,
                 owner_id=self.owner_id)
             if self.store is not None:
                 await self.store.retain_candidate_evidence([NewsItem.model_validate({
                     **row, "source": row["source_id"], "observed_at": row.get("last_seen_at")
-                }) for row in page["items"]])
+                }) for row in page["items"]], origin="candidate", library_ids={
+                    str(row["id"]) for row in page["items"] if row["filter_status"] != "candidate"})
             return {**page, "items": [search_hit(row, page["terms"], search_fields(args.search_field), content_only=self.content_only)
                                      for row in page["items"]],
-                    "scope": "本人已采集资讯与当前任务候选；字面多词检索，不联网"}
+                    "scope": ("本人已采集资讯与当前任务候选；字面多词检索，不联网" if cache_available else
+                              "候选缓存暂不可用，仅检索本人库内资讯与已保存快照，未覆盖仅存缓存的候选")}
         if self.store is not None:
             return await self.search_candidates(args)
         page = await list_news(self.sessions, status=None, source_id=args.source_id, q=args.query,
@@ -148,26 +165,32 @@ class NewsTools(ToolRegistry):
                 "scope": "仅本站已采集元数据；不保证全文完整或已经同行评审"}
 
     async def candidate_items(self):
-        from src.db.candidate_cache import CandidateCache
+        items, _ = await self.candidate_pool()
+        return items
+
+    async def candidate_pool(self, *, for_search=False):
+        from src.db.candidate_cache import CACHE_UNAVAILABLE, CandidateCache
         from src.news.parse import NewsItem
         if self.store is None:
-            return {}
-        from redis.exceptions import RedisError
+            return {}, True
+        available = True
         try:
             items = await CandidateCache(self.store.session_id).items(owner_id=self.owner_id)
-        except (RedisError, OSError, TimeoutError):
+        except CACHE_UNAVAILABLE:
             items = {}
+            available = False
         state = await self.store.state()
         for key, value in state["evidence"].items():
-            if value.get("snapshot"):
-                items[key] = NewsItem.model_validate(value["snapshot"])
-        return items
+            snapshot = value.get("library_snapshot") or value.get("snapshot")
+            if snapshot and (not for_search or value.get("snapshot")):
+                items[key] = NewsItem.model_validate(snapshot)
+        return items, available
 
     async def news_row(self, news_item_id):
         item = (await self.candidate_items()).get(str(news_item_id))
         if item is None:
             return await require_news_item(self.sessions, news_item_id, owner_id=self.owner_id)
-        await self.store.retain_candidate_evidence([item])
+        await self.store.retain_candidate_evidence([item], origin="existing")
         return {**item.model_dump(), "id": news_item_id, "url": str(item.url),
             "content_length": len(item.content), "first_seen_at": item.observed_at}
 
@@ -196,6 +219,7 @@ class NewsTools(ToolRegistry):
             "filter_status": row["filter_status"], "source_id": row["source_id"]}
             for row in page["items"] if str(row["id"]) not in items]
         selected = (staged[args.offset:] + saved)[:args.limit]
-        await self.store.retain_candidate_evidence([items[row["news_item_id"]] for row in selected if row["news_item_id"] in items])
+        await self.store.retain_candidate_evidence(
+            [items[row["news_item_id"]] for row in selected if row["news_item_id"] in items], origin="existing")
         return {"items": selected, "total": len(matching) + page["total"],
             "limit": args.limit, "offset": args.offset, "scope": "当前任务暂存候选与已入库资讯"}

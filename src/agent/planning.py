@@ -3,7 +3,7 @@ from typing import Literal
 
 from pydantic import Field
 
-from src.agent.models import Analysis, CompletionIssue, Reflection, StrictModel, TaskSpec
+from src.agent.models import Analysis, CompletionIssue, Finding, Reflection, StrictModel, TaskSpec
 
 
 class PlannedTask(TaskSpec):
@@ -22,6 +22,7 @@ class PlanState(StrictModel):
     limitations: list[str] = Field(default_factory=list)
     evidence_ids: list[str] = Field(default_factory=list)
     open_questions: list[str] = Field(default_factory=list)
+    reviewed_results: dict[str, list[Finding]] = Field(default_factory=dict, exclude_if=lambda value: not value)
 
 
 class PlanManager:
