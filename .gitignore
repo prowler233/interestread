@@ -11,4 +11,8 @@ __pycache__/
 !/config/crawl.example.yaml
 !/config/filter.example.yaml
 !/config/agent.example.yaml
+!/config/llm.example.yaml
 AGENTS.md
+
+# 原子迁移中断时也不能把含凭据的临时文件提交。
+.credential-migration-*

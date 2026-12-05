@@ -40,6 +40,30 @@ class SessionRead(BaseModel):
     expires_at: datetime
 
 
+CredentialPurpose = Literal["analysis", "search"]
+
+
+class CredentialBody(BaseModel):
+    """只接受 Key；端点和模型权限由服务器决定。"""
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    api_key: SecretStr = Field(min_length=1, max_length=8192, repr=False)
+
+    @field_validator("api_key")
+    @classmethod
+    def clean_key(cls, value):
+        raw = value.get_secret_value()
+        if raw != raw.strip() or any(ord(c) < 33 or ord(c) > 126 for c in raw):
+            raise ValueError("API Key 必须为不含空白的可打印 ASCII 字符")
+        return value
+
+
+class CredentialRead(BaseModel):
+    purpose: CredentialPurpose
+    provider: str
+    configured: bool
+    updated_at: datetime
+
+
 class UserPreferencesBody(BaseModel):
     """个人设置仅存用户表；null 重置到应用中性值，不从文件继承个人偏好。"""
     model_config = ConfigDict(extra="forbid")
@@ -102,6 +126,8 @@ class RunCreate(BaseModel):
     task_type: ExecutionMode | None = Field(default=None, description="workflow 关键词采集；agent 自主调查；省略时使用个人数据库模式，未设置采用应用缺省 agent")
     question: str | None = Field(default=None, min_length=1, max_length=4000,
                                 description="Agent 调查问题；第一版基于本站已入库资讯")
+    analysis_provider: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_-]{0,63}$")
+    analysis_model: str | None = Field(default=None, min_length=1, max_length=200)
     run_id: UUID | None = Field(default=None, description="可选幂等 ID；同一 ID 重复提交只返回已有任务")
     source_ids: list[str] | None = Field(default=None, min_length=1, max_length=200,
                                         description="从已启用且授权来源中选择；个人任务省略时使用个人来源选择，未选择时不能运行 Workflow")
@@ -113,6 +139,10 @@ class RunCreate(BaseModel):
             self.question = self.question.strip()
             if not self.question:
                 raise ValueError("question 不能为空")
+        if (self.analysis_provider or self.analysis_model) and self.task_type == "workflow":
+            raise ValueError("Workflow 不接受分析模型选择")
+        if self.analysis_provider and not self.analysis_model:
+            raise ValueError("选择分析服务商时需要模型名称")
         if self.task_type == "agent" and not self.question:
             raise ValueError("agent 任务需要 question")
         if self.task_type == "workflow" and self.question:

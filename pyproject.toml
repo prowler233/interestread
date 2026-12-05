@@ -5,6 +5,7 @@ requires-python = ">=3.12,<3.14"
 dependencies = [
     "alembic>=1.20.1",
     "celery[redis]>=5.6,<5.7",
+    "cryptography>=44,<47",
     "fastapi>=0.165.0",
     "feedparser>=6,<7",
     "httpx>=0.28,<1",

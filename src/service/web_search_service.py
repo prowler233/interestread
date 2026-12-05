@@ -1,10 +1,9 @@
-"""复用 DeepSeek 模型凭据调用其官方 Search API，结果沿用候选证据提交机制。"""
+"""使用本人独立搜索凭据调用官方搜索接口，结果沿用候选证据机制。"""
 import json
 
 import httpx
 from pydantic import AwareDatetime, BaseModel, Field, HttpUrl, ValidationError
 
-from src.ai_client import load_ai_connection
 from src.db.candidate_cache import CandidateBatch, CandidateCache
 from src.db.database import now
 from src.news.enrich import item_identity
@@ -15,20 +14,33 @@ SEARCH_ENDPOINT = "https://api.deepseek.com/v1/tools/search"
 FETCH_ENDPOINT = "https://api.deepseek.com/v1/tools/fetch"
 
 
-def provider_connection():
-    connection = load_ai_connection()
-    url = connection.url
-    if (not url or url.scheme != "https" or url.host != "api.deepseek.com" or url.port not in (None, 443)
-            or url.username or url.password or not connection.api_key.get_secret_value()):
-        raise ValueError("当前模型连接不是可复用凭据的 DeepSeek 官方接口")
-    return connection
+
+async def resolve_search_connection(store):
+    """普通用户搜索只读取独立搜索凭据；分析模型与 Key 均不参与选择。"""
+    from config.llm_settings import load_llm_settings
+    from src.ai_client import ProviderConnection
+    from src.service.credential_service import read_credential, CredentialUnavailable
+    catalog = load_llm_settings()
+    if not catalog.search.enabled:
+        raise ValueError("服务器已关闭搜索服务")
+    if not hasattr(store, "sessions") or not hasattr(store, "run_id"):
+        raise CredentialUnavailable("搜索需要可核对归属的用户任务")
+    from sqlalchemy import select
+    from src.db.tables import processing_runs
+    async with store.sessions() as session:
+        owner_id = (await session.execute(select(processing_runs.c.owner_id).where(
+            processing_runs.c.id == store.run_id))).scalar_one()
+    if owner_id is None:
+        raise CredentialUnavailable("搜索需要用户账户的独立搜索 Key")
+    key = await read_credential(store.sessions, owner_id, "search", catalog.search.provider)
+    return ProviderConnection(url=SEARCH_ENDPOINT, api_key=key)
 
 
 async def request_provider(store, endpoint, payload, *, transport=None):
     """固定服务地址、有界响应与未知费用记录供搜索和正文补取共用。"""
     if endpoint not in (SEARCH_ENDPOINT, FETCH_ENDPOINT):
         raise ValueError("服务接口未授权")
-    connection = provider_connection()
+    connection = await resolve_search_connection(store)
     await store.mark_external_cost_unknown()
     async with httpx.AsyncClient(timeout=store.limits.get("collection_timeout", 120),
                                 transport=transport, follow_redirects=False) as client:
@@ -67,7 +79,7 @@ class ProviderWebSearch:
             raise ValueError("服务商搜索缺少按次费用结算，固定费用预算任务暂不开放")
         if store.limits.get("max_collection_calls", 3) == 0:
             raise ValueError("补充采集次数预算已耗尽")
-        provider_connection()
+        await resolve_search_connection(store)
         cache = CandidateCache(store.session_id)
         batches = await cache.batches()
         if context.idempotency_key in batches:

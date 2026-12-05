@@ -1,0 +1,121 @@
+# 服务端协议与精确模型白名单。可复制为 llm.yaml，不写 API Key。
+# models: [] 表示尚未开放；按所选具体模型核对 output_mode，不能静默降级。
+# 同平台模型能力不同时新增部署 ID，分别保存协议与凭据。
+search:
+  provider: deepseek
+  enabled: true
+providers:
+  deepseek:
+    protocol: openai_chat
+    endpoint: https://api.deepseek.com/beta/chat/completions
+    models: [deepseek-flash]
+    output_mode: tool
+    strict_tools: true
+    schema_omit_keywords: [minLength, maxLength, minItems, maxItems]
+    extra_body:
+      thinking: {type: disabled}
+  openai:
+    protocol: openai_responses
+    endpoint: https://api.openai.com/v1/responses
+    models: []
+    output_mode: json_schema
+  anthropic:
+    protocol: anthropic
+    endpoint: https://api.anthropic.com/v1/messages
+    models: []
+    output_mode: tool
+  gemini:
+    protocol: gemini
+    endpoint: https://generativelanguage.googleapis.com/v1beta/
+    models: []
+    output_mode: json_schema
+  zhipu:
+    protocol: openai_chat
+    endpoint: https://open.bigmodel.cn/api/paas/v4/chat/completions
+    models: []
+    output_mode: json_object
+  qwen:
+    protocol: openai_chat
+    endpoint: https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions
+    models: []
+    output_mode: json_object
+  doubao:
+    protocol: openai_chat
+    endpoint: https://ark.cn-beijing.volces.com/api/v3/chat/completions
+    models: []
+    output_mode: json_object
+  moonshot:
+    protocol: openai_chat
+    endpoint: https://api.moonshot.cn/v1/chat/completions
+    models: []
+    output_mode: json_object
+  minimax:
+    protocol: openai_chat
+    endpoint: https://api.minimax.io/v1/chat/completions
+    models: []
+    output_mode: prompt_json
+  baidu:
+    protocol: openai_chat
+    endpoint: https://qianfan.baidubce.com/v2/chat/completions
+    models: []
+    output_mode: prompt_json
+  hunyuan:
+    protocol: openai_chat
+    endpoint: https://api.hunyuan.cloud.tencent.com/v1/chat/completions
+    models: []
+    output_mode: prompt_json
+  spark:
+    protocol: openai_chat
+    endpoint: https://spark-api-open.xf-yun.com/v1/chat/completions
+    models: []
+    output_mode: prompt_json
+  siliconflow:
+    protocol: openai_chat
+    endpoint: https://api.siliconflow.cn/v1/chat/completions
+    models: []
+    output_mode: json_object
+  xai:
+    protocol: openai_chat
+    endpoint: https://api.x.ai/v1/chat/completions
+    models: []
+    output_mode: json_schema
+  mistral:
+    protocol: openai_chat
+    endpoint: https://api.mistral.ai/v1/chat/completions
+    models: []
+    output_mode: json_schema
+  groq:
+    protocol: openai_chat
+    endpoint: https://api.groq.com/openai/v1/chat/completions
+    models: []
+    output_mode: json_schema
+  openrouter:
+    protocol: openai_chat
+    endpoint: https://openrouter.ai/api/v1/chat/completions
+    models: []
+    output_mode: json_schema
+  cohere:
+    protocol: cohere
+    endpoint: https://api.cohere.com/v2/chat
+    models: []
+    output_mode: json_schema
+  stepfun:
+    endpoint: https://api.stepfun.com/v1/chat/completions
+    models: []
+    output_mode: prompt_json
+  together:
+    endpoint: https://api.together.xyz/v1/chat/completions
+    models: []
+    output_mode: json_object
+  nvidia:
+    endpoint: https://integrate.api.nvidia.com/v1/chat/completions
+    models: []
+    output_mode: prompt_json
+  azure:
+    # 管理员替换为实际资源端点；新 v1 协议不在 URL 中放 Key 或 api-version。
+    enabled: false
+    protocol: openai_responses
+    endpoint: https://your-resource.openai.azure.com/openai/v1/responses
+    auth_header: api-key
+    models: []
+    output_mode: json_schema

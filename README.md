@@ -17,9 +17,10 @@ cp .env.example .env
 cp config/crawl.example.yaml config/crawl.yaml
 cp config/filter.example.yaml config/filter.yaml
 cp config/agent.example.yaml config/agent.yaml
+cp config/llm.example.yaml config/llm.yaml
 ```
 
-已有本地配置时跳过对应的复制命令，避免覆盖。`.env` 和实际 YAML 配置已被 Git 忽略；示例文件可提交。使用 Agent 调查前，在 `.env` 中设置 `FILTER_AI__URL` 和 `FILTER_AI__API_KEY`，并在 `agent.yaml` 的 `ai` 段中选择模型。
+已有本地配置时跳过对应的复制命令，避免覆盖。`.env` 和实际 YAML 配置已被 Git 忽略；示例文件可提交。个人 Agent 调查前，在服务器 `llm.yaml` 中开放模型并配置 `USER_CREDENTIALS_ENCRYPTION_KEY`，登录后通过个人凭据接口保存分析 Key；搜索 Key 单独保存。`agent.yaml` 的 `ai` 段决定服务器默认选择。全局 AI Key/URL 入口已移除；旧部署使用 `python -m src.manage migrate-ai-credentials --username NAME` 迁移。详见 [统一模型接入](docs/llm.md)。
 
 
 先启动 API。它会自动创建配置指向的数据库（若尚不存在），并应用迁移。首次建库需要 PostgreSQL 账号具备建库权限，已有数据库只需具备其表的迁移权限。
@@ -99,7 +100,7 @@ task_type 可省略，使用本人数据库中的 default_task_type；未设置�
 
 不接受来源 URL、OpenCLI 命令、凭据或文件路径。
 个人模式、来源选择和关键词按请求 > 本人数据库偏好 > 应用中性初值合并，不再读取 YAML 或环境变量中的个人默认值。系统任务没有个人层，Workflow 需显式指定模式，可从本次请求提供关键词；来源省略时使用系统启用目录。模型凭据、提示词、来源能力开关和执行上限始终独立从服务端配置读取，不接受个人覆盖。已有任务继续按原快照恢复。
-AI 模式仍需先在服务器配置模型与凭据，API 不接收模型密钥。
+AI 模式需服务器开放模型，并在个人凭据接口中保存本人的分析 Key；事件创建接口不接收密钥。
 run_id 可用作客户端幂等 ID：重复 ID 返回已有任务，忽略新请求中的业务参数；要重新执行请使用新 ID。
 
 ## Agent 调查分析
@@ -123,7 +124,7 @@ Agent 的采集工具直接由现有来源配置和授权规则生成，不维�
 | `search_news` | 检索本人库内及当前任务候选 | 新任务支持空格/逗号分隔多词，任一词召回；按词覆盖、字段权重和观察时间排序，返回可引用的命中片段，支持来源/发布时间过滤和分页 |
 | `read_news` | 分段读取已取得正文 | offset/length 使用字符单位，不访问原网页 |
 | `fetch_news_content` | 按资讯 URL 获取正文和可用详情 | `news_item_id` 与 `url` 二选一；已有内容默认复用，`refresh=true` 允许继续补取部分正文；优先已授权 OpenCLI 详情命令，否则读取公开网页，不按原始渠道限制 |
-| `web_search` | 调用 DeepSeek 官方 Search API 搜索公开网页 | `query` 必填，1～128 字符；`limit` 为 1～10。复用当前模型连接的 DeepSeek API Key，不需要第三方搜索 Key |
+| `web_search` | 调用 DeepSeek 官方 Search API 搜索公开网页 | `query` 必填，1～128 字符；`limit` 为 1～10。使用本人的独立 search 用途 DeepSeek Key，与分析模型及分析 Key 无关 |
 
 两种采集工具共用 `max_collection_calls`，切换工具不会重新获得采集配额；每次最多选择 3 个来源，每来源最多 20 条。每次获取工具交付候选的条数由 `runtime.candidate_batch_size` 控制，默认 20、范围 1～60；库内搜索与 Web Search 同样受此上限和各自 limit 约束。结果提供来源、渠道、发布时间、来源内排名以及 `source_results`、`statistics.fetched_count/matched_count/returned_count`、`has_more` 和失败摘要，帮助模型区分采集失败、来源为空、过滤无命中及候选输出截断。排名仍只在同一来源内有意义，发布时间未知时保留 null。
 
@@ -175,11 +176,11 @@ Agent 的采集工具直接由现有来源配置和授权规则生成，不维�
 
 结果的 `retrieval_scope` 分别标识 `public_web`（公开网页检索）、`platform_native`（所选平台原生检索）和 `source_refresh`（来源刷新），结合各条 `channel`、`source_id` 及原始 URL 追踪证据。OpenCLI 实际可读内容取决于已配置命令与授权，不默认具备评论、全文或登录内容读取能力；检索无命中不证明平台无人讨论，少量命中也不代表平台整体观点。规划和执行提示词已加入这些分工与覆盖约束，但仍需真实模型评测验证选工具的质量。
 
-当前接入 DeepSeek 的官方 Search API：`POST https://api.deepseek.com/v1/tools/search`，不是网页抓取第三方搜索引擎，也不是调用模型后假定它已经联网。模型配置为 `deepseek`、`FILTER_AI__URL` 指向 HTTPS 的 `api.deepseek.com`、已有 Key 可用时，新任务自动保存 `provider_search` 能力并注册 `web_search`。不新增另一份搜索密钥或 LLM 来源开关；代理地址、其他服务商及旧快照不会被自动推断为支持此接口。执行时重新检查官方主机，模型不能指定请求地址或凭据。
+当前接入 DeepSeek 的官方 Search API：`POST https://api.deepseek.com/v1/tools/search`，不是网页抓取第三方搜索引擎，也不是调用模型后假定它已经联网。新个人任务在服务器 `llm.yaml` 启用独立搜索配置、且本人保存了 `search/deepseek` 凭据时注册 `web_search`。分析可以使用其他服务商，不自动复用分析 Key。执行时从数据库父任务确定用户并读取独立搜索 Key；模型不能指定请求地址或凭据。系统范围不提供个人 AI 凭据；依赖原全局 Key 的任务需登录账户后新建。
 
-`CRAWL_ENABLED` 和渠道开关控制 NewsNow/Feed/OpenCLI 来源采集，全网搜索的可用性由上述模型平台条件决定；`max_collection_calls=0` 同时禁用来源补采和全网搜索。
+`CRAWL_ENABLED` 和渠道开关控制 NewsNow/Feed/OpenCLI 来源采集，全网搜索的可用性由服务器独立搜索配置及本人的搜索凭据决定；`max_collection_calls=0` 同时禁用来源补采和全网搜索。
 
-接口及同 Key 认证依据 [DeepSeek Search API](https://api-docs.deepseek.com/api/search/) 和 [Search & Fetch 官方说明](https://api-docs.deepseek.com/guides/search/)。新任务发送 `query`、`count` 及 `need_content=false`，先取得标题、链接和搜索摘要；旧快照保留原有请求行为。支持服务商的站点、语言与时间限定语法，返回标题、链接、搜索摘要与可用正文。服务商额外生成的 `summary` 不作为原文证据；搜索摘要仍未经原网页独立核验。缺少正文时保持空值，不编造全文；有正文时可用 `read_news` 继续分段读取。分析阶段选中候选后，可用辅助工具 `fetch_news_content` 获取正文和详情，再核对和引用；不会在 Workflow 初筛中逐条抓取。新任务使用 `content_v2` 协议，参数为 `news_item_id` 或 `url`（二选一）和 `refresh`（默认 false）。已有内容足够时直接复用；部分正文不足或还需详情时设为 true，允许再次获取。
+搜索与读取接口协议依据 [DeepSeek Search API](https://api-docs.deepseek.com/api/search/) 和 [Search & Fetch 官方说明](https://api-docs.deepseek.com/guides/search/)。新任务发送 `query`、`count` 及 `need_content=false`，先取得标题、链接和搜索摘要；旧快照保留原有请求行为。支持服务商的站点、语言与时间限定语法，返回标题、链接、搜索摘要与可用正文。服务商额外生成的 `summary` 不作为原文证据；搜索摘要仍未经原网页独立核验。缺少正文时保持空值，不编造全文；有正文时可用 `read_news` 继续分段读取。分析阶段选中候选后，可用辅助工具 `fetch_news_content` 获取正文和详情，再核对和引用；不会在 Workflow 初筛中逐条抓取。新任务使用 `content_v2` 协议，参数为 `news_item_id` 或 `url`（二选一）和 `refresh`（默认 false）。已有内容足够时直接复用；部分正文不足或还需详情时设为 true，允许再次获取。
 
 正文读取按 URL 和授权能力选择路径。优先使用仍有效的原任务 OpenCLI 详情能力。系统任务没有匹配详情命令时，可以用 OpenCLI 内置 `web read` 补取配置 `platforms.web_read_hosts` 中的 HTTPS 原文，包括 RSS 已提供的文章链接。主机必须同时出现在任务快照和当前服务端配置中，OpenCLI 在浏览器内取正文，输出到标准输出。此能力需要 OpenCLI 及可用的浏览器连接，普通用户的服务器 OpenCLI 执行权限仍由现有规则控制。网页阅读不可用或失败时，可使用已授权的 [DeepSeek Fetch API](https://api-docs.deepseek.com/api/fetch/) 读取公开内容。详情命令执行失败按现有错误和重试机制报告。
 
@@ -232,7 +233,7 @@ Agent 逐轮提交经过结构校验的行动，程序顺序执行工具并将�
 
 最终 finding 必须引用实际工具结果中的资讯 ID，引用文字逐字匹配工具返回的标题、摘要或正文；来源 URL 由服务器从工具证据补齐。此校验检查引用有效性，不自动证明观点的语义正确性。
 
-模型业务参数统一配置在 agent.yaml 的 ai 段，连接和凭据仍由 FILTER_AI__URL、FILTER_AI__API_KEY 提供。可将 config/agent.example.yaml 复制为 agent.yaml。配置分成 runtime 和 context 两个经过 Pydantic 校验的部分；环境变量分别使用 AGENT_RUNTIME__*、AGENT_CONTEXT__*，优先于文件。原平铺 YAML 字段不再接受。提示词通过 prompt_file 指定，在任务创建时保存全文、分层配置及有效参数快照；恢复沿用原快照。
+默认模型业务参数配置在 agent.yaml 的 ai 段，允许模型及请求/响应协议在 llm.yaml 中维护，个人分析与搜索 Key 分别加密保存在 user_credentials。服务器默认配置不接受 url/api_key，端点只从 llm.yaml 读取。可将 config/agent.example.yaml 复制为 agent.yaml。配置分成 runtime 和 context 两个经过 Pydantic 校验的部分；环境变量分别使用 AGENT_RUNTIME__*、AGENT_CONTEXT__*，优先于文件。原平铺 YAML 字段不再接受。提示词通过 prompt_file 指定，在任务创建时保存全文、分层配置及有效参数快照；恢复沿用原快照。
 
 初筛结合标题、摘要、来源、时间和工具已返回的 content 大致保留相关候选，已有正文一起看，边界不清的可以先保留，不为初筛逐条额外获取全文。进入具体分析时再按需深入：已有内容够用直接分析，需要更多已取得上下文时分段读取，缺失或不足再补取。正文工具的长度与 has_more 仅辅助读取，列表 has_more 则表示更多候选；二者不证明原网页全文完整。
 
@@ -458,11 +459,13 @@ uv run python -m src.manage create-user --username alice --migrate
 
 | 内容 | 保存位置 | 覆盖与约束 |
 |---|---|---|
-| PostgreSQL/Redis 连接、共享 API 密钥、模型连接及密钥 | `.env` / 部署环境变量 | 仅服务端读取，不进入个人偏好或任务快照 |
+| PostgreSQL/Redis 连接、共享 API 密钥、凭据加密主密钥 | `.env` / 部署环境变量 | 仅服务端读取，不进入个人偏好或任务快照 |
 | 采集超时/重试/并发、NewsNow 固定目录、默认 RSS、系统来源开关及静态 OpenCLI 设置 | `config/crawl.yaml`，安全连接项用环境变量 | 用户只能选允许来源，不能提交任意 URL 或命令；来源管理后续扩展 |
 | 查询词拆分限制 | `config/filter.yaml` | 仅 search_max_terms/search_max_chars，keyword 字段被拒绝 |
-| 模型、Agent 预算/超时/上下文、通用和阶段提示词 | `config/agent.yaml`、`config/prompts/`，连接密钥用环境变量 | 属于系统执行策略，不接受个人偏好覆盖 |
+| 默认模型、Agent 预算/超时/上下文、通用和阶段提示词 | `config/agent.yaml`、`config/prompts/`；不含模型端点或个人 Key | 属于系统执行策略，不接受个人偏好覆盖 |
 | 注册开关、会话时长、worker 与 Outbox 投递策略 | `.env` / 部署环境变量 | 系统配置，不是个人订阅周期 |
+| 服务商协议、端点、允许模型及输出方式 | `config/llm.yaml`，缺省读取 `llm.example.yaml` | 由服务器维护；新任务选择模型时核对白名单，恢复和每次请求复核 |
+| 个人分析 Key、个人搜索 Key | PostgreSQL `user_credentials`（加密） | 按本人、用途、服务商隔离，不回退服务器 Key；主密钥在部署环境 |
 | 用户默认模式、Workflow 来源选择、包含/排除关键词、通知收件邮箱 | PostgreSQL `user_preferences` | 请求 > 本人记录 > 应用中性初值；不从共享文件读取个人默认值 |
 | 用户身份、会话、个人任务及证据 | PostgreSQL 业务表及归属关系 | 身份由认证决定，客户端不能指定 owner_id |
 | 后续订阅周期、来源授权、设备绑定 | 后续个人业务表（尚未实现） | 不写共享 YAML；平台登录态留在本地环境 |
@@ -702,3 +705,7 @@ Redis 不保存计划，沿用现有消息队列和补采候选缓存用途。�
 
 旧采集记录没有准确观察时间或历史正文指纹时保持为空，不根据当前正文伪造历史。正文指纹不参与去重；资讯身份仍只由 URL + 标题生成。
 时间、筛选状态与发布时间、同一资讯同一来源的观察历史分别建立索引。主题分布可以统计 tags；AI 趋势、热度结论需要进一步分析，字段本身不生成热度分数。
+
+## 统一模型接口与个人 API 凭据
+
+请求和响应通过成对的协议适配器统一；服务器维护模型目录，用户分别保存分析和搜索 Key。配置、部署、接口、恢复兼容边界及验证说明见 [统一模型接入](docs/llm.md)。

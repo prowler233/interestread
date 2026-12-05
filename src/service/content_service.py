@@ -9,7 +9,7 @@ from src.agent.models import StrictModel
 from src.db.database import now
 from src.news.parse import NewsItem, SourceError
 from src.service.collection_service import check_collection_budget
-from src.service.web_search_service import FETCH_ENDPOINT, provider_connection, request_provider
+from src.service.web_search_service import FETCH_ENDPOINT, resolve_search_connection, request_provider
 from src.tools.news_tools import NewsTools
 from src.news.enrich import item_identity
 from src.news.collect import read_opencli_web, read_platform_detail
@@ -91,7 +91,7 @@ class ContentService:
                 address = None
             if address is not None and not address.is_global:
                 raise ValueError("不能补取私有地址")
-            provider_connection()
+            await resolve_search_connection(store)
             await check_collection_budget(store)
             page = PageContent.model_validate(await request_provider(store, FETCH_ENDPOINT, {"url": str(item.url)},
                                                                      transport=self.transport))

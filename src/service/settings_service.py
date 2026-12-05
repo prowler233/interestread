@@ -28,8 +28,12 @@ LOCATIONS = [
      "edit_via": "部署者仅设置查询拆分限制；此文件不再接受关键词"},
     {"key": "model, agent_limits, prompts", "scope": "server", "storage": "config/agent.yaml, config/prompts/",
      "edit_via": "部署者修改服务端策略；不接受个人设置覆盖预算上限和提示词"},
-    {"key": "credentials, database, redis, registration, dispatch", "scope": "server", "storage": ".env / 环境变量",
-     "edit_via": "部署者修改并按部署方式重启相应进程；密钥不进入个人偏好或任务快照"},
+    {"key": "analysis_credentials, search_credentials", "scope": "user", "storage": "PostgreSQL user_credentials（加密）",
+     "edit_via": "PUT/DELETE /api/me/credentials/{purpose}/{provider}；分析与搜索独立，不回退服务器 Key"},
+    {"key": "provider_protocols, allowed_models", "scope": "server", "storage": "config/llm.yaml",
+     "edit_via": "部署者维护协议、端点和模型白名单；不存在时采用 llm.example.yaml"},
+    {"key": "encryption_key, database, redis, registration, dispatch", "scope": "server", "storage": ".env / 环境变量",
+     "edit_via": "部署者修改并按部署方式重启相应进程；这里只保存服务连接和加密主密钥，个人 AI Key 仅在用户凭据表"},
     {"key": "platform_login, worker_identity", "scope": "device", "storage": "所属设备的本地安全存储",
      "edit_via": "设备绑定和 Local Worker 尚未实现；用户账户不能使用服务器 OpenCLI 登录态"},
 ]
@@ -50,17 +54,21 @@ def build_user_settings(preferences, owner_id):
         for source in crawl.iter_sources()]
     origins = {field: "user_preferences" if field in personal else "application_default"
                for field in ("default_task_type", "source_ids", "keyword", "notification_email")}
+    from src.service.llm_service import model_catalog
     return UserSettingsRead(preferences=preferences, defaults=defaults, effective=effective, origins=origins,
         sources=sources, locations=LOCATIONS, server={
             "collection": crawl.model_dump(include={"enabled", "timeout", "retries", "concurrency", "interval"}),
             "search_limits": {"max_terms": filter_settings.search_max_terms, "max_chars": filter_settings.search_max_chars},
-            "agent_limits": load_agent_settings().effective_limits()})
+            "agent_limits": load_agent_settings().effective_limits(), "llm": model_catalog()})
 
 
 async def get_user_settings(sessions, owner_id):
     preferences = await get_preferences(sessions, owner_id)
     try:
-        return await asyncio.to_thread(build_user_settings, preferences, owner_id)
+        result = await asyncio.to_thread(build_user_settings, preferences, owner_id)
+        from src.service.credential_service import list_credentials
+        result.server["credentials"] = [item.model_dump(mode="json") for item in await list_credentials(sessions, owner_id)]
+        return result
     except (ValueError, OSError, YAMLError):
         raise SettingsUnavailable from None
 

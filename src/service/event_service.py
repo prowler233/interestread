@@ -4,7 +4,7 @@ import hashlib
 from uuid import UUID, uuid4, uuid5, NAMESPACE_URL
 from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
-from src.ai_client import AIClient, AISettings, load_ai_connection
+from src.ai_client import AIClient, AISettings
 from src.db.tables import (
     events,
     event_news,
@@ -60,6 +60,10 @@ async def create_event(sessions, body, ai_settings=None, *, owner_id=None):
             from config.agent_settings import load_agent_settings
             ai_settings = load_agent_settings().ai
         settings["ai"] = ai_settings.model_dump(mode="json", exclude={"url", "api_key"})
+        if ai_settings.models:
+            from src.service.llm_service import configure_analysis
+            configured = await configure_analysis(sessions, owner_id, {"ai": settings["ai"]})
+            settings["ai"] = configured["ai"]
     async with sessions.begin() as session:
         seed = (await session.execute(select(news_items).where(news_items.c.id == body.news_item_id,
             news_items.c.owner_id == owner_id))).mappings().one_or_none()
@@ -178,9 +182,12 @@ async def update_event(sessions, run_id, snapshot, client=None):
     try:
         async with maintain_run_lease(sessions, run_id, version) as check, asyncio.timeout(snapshot["deadline_seconds"]):
             if snapshot["mode"] == "ai" and client is None:
-                connection = load_ai_connection()
-                settings = AISettings(**snapshot["ai"], url=connection.url, api_key=connection.api_key)
-                client = AIClient(settings, prompt=PROMPT)
+                from src.service.llm_service import execution_settings
+                settings = await execution_settings(sessions, run_id, snapshot["ai"])
+                from functools import partial
+                from src.service.llm_service import execution_key
+                client = AIClient(settings, prompt=PROMPT,
+                    credential_loader=partial(execution_key, sessions, run_id, snapshot["ai"]))
             async with sessions() as session:
                 run = (await session.execute(select(processing_runs).where(processing_runs.c.id == run_id))).mappings().one()
                 event = (await session.execute(select(events).where(events.c.id == event_id,

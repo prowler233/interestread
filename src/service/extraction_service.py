@@ -122,10 +122,17 @@ async def schedule_extraction(sessions, body, *, owner_id=None):
             from src.service.account_service import get_preferences
             preferences = await get_preferences(sessions, owner_id)
             snapshot = await asyncio.to_thread(prepare_run, body, preferences, owner_id=owner_id)
+        if snapshot.get("analysis") is not None:
+            from src.service.llm_service import configure_analysis
+            snapshot["analysis"] = await configure_analysis(sessions, owner_id, snapshot["analysis"],
+                provider=body.analysis_provider, model=body.analysis_model)
     except InvalidRunSettings:
         raise
-    except (ValueError, OSError, YAMLError):
-        raise InvalidRunSettings("服务端任务配置无效，请检查来源、筛选或模型配置。") from None
+    except (ValueError, OSError, YAMLError) as exc:
+        from src.service.credential_service import CredentialUnavailable
+        if isinstance(exc, CredentialUnavailable):
+            raise InvalidRunSettings(str(exc)) from None
+        raise InvalidRunSettings("任务配置无效，请检查服务器模型目录、来源和个人凭据。") from None
     run_id = await submit_run(sessions, snapshot, body.run_id, owner_id=owner_id)
     return await require_run(sessions, run_id, owner_id=owner_id)
 

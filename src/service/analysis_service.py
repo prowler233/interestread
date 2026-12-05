@@ -5,7 +5,7 @@ import logging
 from contextlib import suppress
 
 from sqlalchemy import func, select
-from src.ai_client import AIClient, AISettings, load_ai_connection
+from src.ai_client import AIClient, AISettings
 from src.agent.loop import AgentLoop
 from src.agent.hooks import HookBlocked, HookError, HookRegistry
 from src.agent.models import AgentLimit, AnalysisResult, ModelAttemptsExhausted
@@ -96,10 +96,13 @@ async def execute_analysis(sessions, run_id, snapshot, *, client=None, tools=Non
         await store.open()
         opened = True
         if client is None:
-            connection = load_ai_connection()
-            settings = AISettings(**snapshot["analysis"]["ai"], url=connection.url, api_key=connection.api_key)
-            client = AIClient(settings, prompt=snapshot["analysis"]["prompt"])
-            secrets = (connection.api_key.get_secret_value(),)
+            from src.service.llm_service import execution_settings
+            settings = await execution_settings(sessions, run_id, snapshot["analysis"]["ai"])
+            from functools import partial
+            from src.service.llm_service import execution_key
+            client = AIClient(settings, prompt=snapshot["analysis"]["prompt"],
+                credential_loader=partial(execution_key, sessions, run_id, snapshot["analysis"]["ai"]))
+            secrets = (settings.api_key.get_secret_value(),)
         else:
             secrets = ()
         # 所有执行路径统一使用任务服务提供的租约续期机制。

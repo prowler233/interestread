@@ -10,7 +10,7 @@ from sqlalchemy import func, select
 from config.agent_settings import AgentSettings
 from config.crawl_settings import CrawlSettings, NewsNowSettings, PlatformSettings, PlatformSource, RAJSettings, RAJSource
 from config.filter_settings import FilterSystemSettings, KeywordSettings
-from src.ai_client import AISettings
+from src.ai_client import ServerAISettings
 from src.db.tables import user_preferences, users
 from src.schemas import AccountCredentials, RunCreate, UserPreferencesBody
 from src.service.account_service import UsernameTaken, login, verify_password
@@ -33,7 +33,7 @@ class SettingsTests(AccountDatabaseFixture):
         self.enterContext(patch("src.service.settings_service.CrawlSettings.load", return_value=self.crawl))
         self.enterContext(patch("src.service.settings_service.FilterSystemSettings.load", return_value=self.filter_settings))
         self.enterContext(patch("src.service.settings_service.load_agent_settings", return_value=AgentSettings(_env_file=None,
-            ai=AISettings(provider="deepseek", models=["fixture"], api_key=SecretStr("model-secret")))))
+            ai=ServerAISettings(provider="deepseek", models=["fixture"]))))
 
     def credentials_model(self, username="admin"):
         return AccountCredentials(username=username, password=SecretStr("fixture password for settings"))

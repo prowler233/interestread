@@ -1,6 +1,8 @@
 """复用模型平台凭据的全网搜索；仅使用模拟 DeepSeek 响应和隔离数据库。"""
 import asyncio
 import json
+import os
+from cryptography.fernet import Fernet
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -14,7 +16,7 @@ from config.agent_settings import AgentSettings, load_agent_snapshot
 from config.crawl_settings import CrawlSettings, RAJSettings, RAJSource, PlatformSettings, PlatformSource, PlatformDetail
 from src.agent.hooks import HookRegistry
 from src.agent.models import AgentAction, ToolExecutionContext
-from src.ai_client import AIConnectionSettings, AISettings
+from src.ai_client import AISettings, ServerAISettings
 from src.db.analysis_store import AnalysisStore
 from src.db.candidate_cache import CandidateCache
 from src.db.tables import analysis_sessions, analysis_tool_calls
@@ -29,22 +31,17 @@ from test_accounts import AccountDatabaseFixture
 from test_agent_loop import ScriptedModel
 
 
-def connection(url="https://api.deepseek.com/v1/chat/completions"):
-    return AIConnectionSettings(_env_file=None, url=url, api_key=SecretStr("fixture-web-key"))
-
 
 class WebSearchUnitTests(unittest.IsolatedAsyncioTestCase):
-    def test_official_deepseek_key_automatically_enables_only_supported_provider(self):
-        for provider, url, expected in (("deepseek", "https://api.deepseek.com/chat/completions", True),
-            ("deepseek", "https://proxy.example/chat/completions", False),
-            ("zhipu", "https://api.deepseek.com/chat/completions", False)):
-            settings = AgentSettings(_env_file=None, ai=AISettings(provider=provider, models=["fixture"]))
+    def test_server_snapshot_never_infers_personal_search_from_global_key(self):
+        for provider in ("deepseek", "zhipu"):
+            settings = AgentSettings(_env_file=None, ai=ServerAISettings(provider=provider, models=["fixture"]))
             with patch("config.agent_settings.load_agent_settings", return_value=settings), \
-                 patch("config.agent_settings.load_ai_connection", return_value=connection(url)), \
+                 patch.dict(os.environ, {"FILTER_AI__API_KEY": "fixture-web-key"}), \
                  patch.object(AgentSettings, "read_prompts", return_value=("fixture", {})), \
                  patch.object(CrawlSettings, "load", return_value=CrawlSettings(_env_file=None)):
                 snapshot = load_agent_snapshot("调查事件")
-            self.assertEqual(bool(snapshot["provider_search"]), expected)
+            self.assertIsNone(snapshot["provider_search"])
             self.assertNotIn("fixture-web-key", json.dumps(snapshot))
 
     def test_tool_validates_query_and_never_accepts_credentials_or_endpoint(self):
@@ -61,15 +58,14 @@ class WebSearchUnitTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("web_search", WebTools(store).tools)
         self.assertNotIn("web_search", WebTools(SimpleNamespace(snapshot={}, limits={})).tools)
 
-    async def test_connection_change_cannot_send_existing_key_to_another_host(self):
+    async def test_unowned_task_cannot_use_an_environment_key(self):
         store = SimpleNamespace(snapshot={"provider_search": {"provider": "deepseek"}}, limits={})
-        for url in ("https://proxy.example/chat/completions", "http://api.deepseek.com/chat/completions"):
-            with patch("src.service.web_search_service.load_ai_connection", return_value=connection(url)), \
-                 patch("src.service.web_search_service.CandidateCache") as cache:
-                with self.assertRaisesRegex(ValueError, "官方接口"):
-                    await ProviderWebSearch(store).search(WebSearchArgs(query="test"),
-                        ToolExecutionContext(idempotency_key="key", tool_call_id=uuid4()))
-                cache.assert_not_called()
+        with patch.dict(os.environ, {"FILTER_AI__API_KEY": "fixture-web-key"}), \
+             patch("src.service.web_search_service.CandidateCache") as cache:
+            with self.assertRaisesRegex(ValueError, "归属"):
+                await ProviderWebSearch(store).search(WebSearchArgs(query="test"),
+                    ToolExecutionContext(idempotency_key="key", tool_call_id=uuid4()))
+            cache.assert_not_called()
 
 
 class WebSearchPostgresTests(AccountDatabaseFixture):
@@ -77,11 +73,14 @@ class WebSearchPostgresTests(AccountDatabaseFixture):
         await super().asyncSetUp()
         self.owner = UUID((await self.register())["id"])
         self.headers = {"Authorization": "Bearer " + await self.login()}
+        self.enterContext(patch.dict(os.environ, {"USER_CREDENTIALS_ENCRYPTION_KEY": Fernet.generate_key().decode()}))
+        saved = await self.client.put("/api/me/credentials/search/deepseek",
+            headers=self.headers, json={"api_key": "fixture-web-key"})
+        self.assertEqual(saved.status_code, 200, saved.text)
         self.requests = []
         self.status = 200
         self.item = NewsItem(channel="web", source="deepseek-web", title="Nova official recall",
             url="https://news.example/recall", source_excerpt="Search snippet", content="Nova recalled product X.")
-        self.enterContext(patch("src.service.web_search_service.load_ai_connection", return_value=connection()))
         self.enterContext(patch("src.tools.web_tools.ProviderWebSearch", side_effect=lambda store:
             ProviderWebSearch(store, transport=httpx.MockTransport(self.respond))))
 
@@ -235,14 +234,13 @@ class WebSearchPostgresTests(AccountDatabaseFixture):
                 args, ToolExecutionContext(idempotency_key="personal", tool_call_id=uuid4()))
         self.assertEqual(result["retrieval_method"], "public_web")
         self.assertEqual(runner.await_count, 1)
-        # 系统权限撤回后不执行旧快照命令；有公开读取授权时回退公开网页。
+        # 系统权限撤回后不执行旧命令，也不能借用个人或环境 Key 回退公开读取。
         system = await self.content_store(system=True, crawl=crawl)
         revoked = crawl.model_copy(update={"platforms": crawl.platforms.model_copy(update={"enabled": False})})
         with patch("src.service.content_service.CrawlSettings.load", return_value=revoked), \
-             patch("src.news.collect._opencli", runner):
-            result = await ContentService(system, transport=httpx.MockTransport(respond)).fetch(
+             patch("src.news.collect._opencli", runner), self.assertRaisesRegex(ValueError, "独立搜索"):
+            await ContentService(system, transport=httpx.MockTransport(respond)).fetch(
                 args, ToolExecutionContext(idempotency_key="revoked", tool_call_id=uuid4()))
-        self.assertEqual(result["retrieval_method"], "public_web")
         self.assertEqual(runner.await_count, 1)
 
     async def test_rss_link_uses_authorized_opencli_web_reader(self):

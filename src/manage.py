@@ -26,6 +26,10 @@ async def execute(args, credentials=None):
         if args.command == "migrate-personal-settings":
             result = await migrate_personal_settings(sessions, args.username, Path(__file__).resolve().parents[1])
             print(json.dumps(result, ensure_ascii=False))
+        elif args.command == "migrate-ai-credentials":
+            from src.service.credential_migration_service import migrate_ai_credentials
+            result = await migrate_ai_credentials(sessions, args.username, Path(__file__).resolve().parents[1])
+            print(json.dumps(result, ensure_ascii=False))
         else:
             user, _ = await create_user_with_preferences(sessions, credentials)
             print(f"已创建用户 {user.username}；个人设置采用中性初值，请通过 PUT /api/me/preferences 选择来源和关键词。")
@@ -35,12 +39,12 @@ async def execute(args, credentials=None):
 
 def main():
     parser = argparse.ArgumentParser(description="创建用户或将旧个人配置迁入已有账户并清理文件。")
-    parser.add_argument("command", choices=("create-user", "migrate-personal-settings"))
+    parser.add_argument("command", choices=("create-user", "migrate-personal-settings", "migrate-ai-credentials"))
     parser.add_argument("--username", required=True)
     parser.add_argument("--password-file", type=Path, help="可选单行密码文件；省略则交互输入，不接受命令行明文密码")
     parser.add_argument("--migrate", action="store_true", help="先应用已有数据库迁移")
     args = parser.parse_args()
-    if args.command == "migrate-personal-settings":
+    if args.command in ("migrate-personal-settings", "migrate-ai-credentials"):
         try:
             asyncio.run(execute(args))
         except ValueError as exc:

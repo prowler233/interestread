@@ -18,17 +18,13 @@ class PromptSettingsTests(unittest.TestCase):
     def test_agent_model_config_and_snapshot_do_not_depend_on_filter_files(self):
         from config.agent_settings import load_agent_settings, load_agent_snapshot
         from config.crawl_settings import CrawlSettings
-        from src.ai_client import AIConnectionSettings
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {}, clear=True):
             root = Path(directory)
             (root / "agent.yaml").write_text("ai:\n  provider: zhipu\n  models: [unified-model]\n", encoding="utf-8")
             with patch("config.agent_settings.ROOT", root):
                 settings = load_agent_settings()
             self.assertEqual(settings.ai.models, ["unified-model"])
-            connection = AIConnectionSettings(_env_file=None, url="https://model.example/api",
-                                               api_key=SecretStr("private-fixture"))
             with patch("config.agent_settings.load_agent_settings", return_value=settings), \
-                 patch("config.agent_settings.load_ai_connection", return_value=connection), \
                  patch.object(CrawlSettings, "load", return_value=CrawlSettings(_env_file=None)), \
                  patch("src.news.filter.load_filter_settings", side_effect=AssertionError("Agent 不读取关键词规则")):
                 snapshot = load_agent_snapshot("核实资讯")

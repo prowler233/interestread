@@ -57,6 +57,20 @@ class UserPreferences(Base):
 user_preferences = UserPreferences.__table__
 
 
+class UserCredential(Base):
+    """个人 API 凭据按用户、用途和服务商隔离。"""
+    __tablename__ = "user_credentials"
+    __table_args__ = (CheckConstraint("purpose IN ('analysis', 'search')", name="ck_user_credentials_purpose"),)
+    user_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    purpose: Mapped[str] = mapped_column(Text, primary_key=True)
+    provider: Mapped[str] = mapped_column(Text, primary_key=True)
+    encrypted_key: Mapped[str] = mapped_column(Text, nullable=False, comment="绑定用户、服务商及用途的加密凭据，禁止明文。")
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+user_credentials = UserCredential.__table__
+
+
 class NewsItem(Base):
     __tablename__ = 'news_items'
 

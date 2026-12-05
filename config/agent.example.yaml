@@ -1,10 +1,9 @@
 # 可复制为 agent.yaml；AGENT_RUNTIME__* / AGENT_CONTEXT__* 优先于文件。
-# AI 调查使用以下统一模型设置；连接和凭据由 FILTER_AI__URL / FILTER_AI__API_KEY 覆盖。
+# 以下仅为服务器默认模型与策略；允许模型及协议在 llm.yaml 中维护。
+# 个人分析/搜索 Key 分别保存在 user_credentials；此文件拒绝 url/api_key 字段。
 ai:
   provider: deepseek
   models: [deepseek-flash]
-  url: null
-  api_key: ""                 # 凭据填写在 .env，不要提交到 YAML。
   timeout: 120
   max_tokens: 4096
   format_retries: 1           # 事件信息提取等结构化调用的格式修正上限。Agent 使用 runtime.format_retries。

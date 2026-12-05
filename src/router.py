@@ -27,6 +27,7 @@ from src.service.run_service import (
     resume_run,
 )
 from src.schemas import (
+    CredentialBody, CredentialRead, CredentialPurpose,
     ErrorRead, FilterStatus, NewsRead, ObservationRead, Page, PipelineResult, RunAccepted,
     RunCreate, RunRead, RunStatus, AccountCredentials, SessionRead, UserPreferencesBody, UserRead, UserSettingsRead,
 )
@@ -104,6 +105,42 @@ async def read_settings(request: Request, identity: CurrentSession):
         return await get_user_settings(request.app.state.sessions, identity.user.id)
     except SettingsUnavailable:
         raise HTTPException(503, "服务器设置暂不可读取，请联系部署者检查配置") from None
+
+
+@account_router.get("/me/credentials", response_model=list[CredentialRead])
+async def read_credentials(request: Request, identity: CurrentSession):
+    from src.service.credential_service import list_credentials
+    return await list_credentials(request.app.state.sessions, identity.user.id)
+
+
+@account_router.put("/me/credentials/{purpose}/{provider}", response_model=CredentialRead)
+async def put_credential(request: Request, purpose: CredentialPurpose,
+                         provider: str, body: CredentialBody,
+                         identity: CurrentSession):
+    from src.service.credential_service import save_credential, CredentialUnavailable
+    try:
+        return await save_credential(request.app.state.sessions, identity.user.id, purpose, provider, body)
+    except CredentialUnavailable as exc:
+        raise HTTPException(503, str(exc)) from None
+    except (ValueError, OSError):
+        raise HTTPException(422, "服务商未启用或服务器模型目录不可用") from None
+
+
+@account_router.delete("/me/credentials/{purpose}/{provider}", status_code=204)
+async def remove_credential(request: Request, purpose: CredentialPurpose,
+                            provider: str, identity: CurrentSession):
+    from src.service.credential_service import delete_credential
+    await delete_credential(request.app.state.sessions, identity.user.id, purpose, provider)
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+
+@account_router.get("/llm/models")
+async def read_model_catalog(identity: CurrentSession):
+    from src.service.llm_service import model_catalog
+    try:
+        return model_catalog()
+    except (ValueError, OSError):
+        raise HTTPException(503, "服务器模型目录不可用") from None
 
 
 async def authenticate(request: Request, response: Response,

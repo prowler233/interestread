@@ -88,7 +88,7 @@ class PreferenceMigrationTests(AccountDatabaseFixture):
                 config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
                 config.attributes["connection"] = sync
                 command.stamp(config, "20261201_14")
-                command.upgrade(config, "head")
+                command.upgrade(config, "20261202_15")
             await connection.run_sync(migrate)
         admin = await get_preferences(self.sessions, self.user.id)
         self.assertEqual(admin.keyword.include, ["legacy"])

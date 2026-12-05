@@ -1,9 +1,9 @@
-"""Agent 预算与提示词配置；复用现有模型连接设置。"""
+"""服务器默认模型、预算和提示词；不读取用户凭据或连接端点。"""
 from pathlib import Path
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from src.ai_client import AISettings, load_ai_connection
+from src.ai_client import ServerAISettings
 
 ROOT = Path(__file__).resolve().parent
 
@@ -63,7 +63,7 @@ class PhasePromptFiles(BaseModel):
 class AgentSettings(BaseSettings):
     model_config = SettingsConfigDict(env_file=ROOT.parent / ".env", env_prefix="AGENT_",
         extra="ignore", env_nested_delimiter="__", hide_input_in_errors=True)
-    ai: AISettings = Field(default_factory=AISettings)
+    ai: ServerAISettings = Field(default_factory=ServerAISettings)
     runtime: RuntimeSettings = Field(default_factory=RuntimeSettings)
     context: ContextSettings = Field(default_factory=ContextSettings)
     prompt_file: Path = ROOT / "prompts/common.txt"
@@ -100,11 +100,9 @@ def load_agent_settings():
 
 def load_agent_snapshot(question):
     settings = load_agent_settings()
-    connection = load_ai_connection()
-    ai = AISettings(**{**settings.ai.model_dump(exclude={"url", "api_key"}),
-                       "url": connection.url, "api_key": connection.api_key})
-    if ai.provider != "codex" and (not ai.url or not ai.models or not ai.api_key.get_secret_value()):
-        raise ValueError("Agent 需要可用的模型、地址和凭据")
+    ai = settings.ai
+    if ai.provider != "codex" and not ai.models:
+        raise ValueError("服务器尚未选择默认分析模型")
     prompt, phase_prompts = settings.read_prompts()
     prefix, start, tail = prompt.partition("【执行阶段调查方法开始】")
     _, end, suffix = tail.partition("【执行阶段调查方法结束】")
@@ -112,18 +110,16 @@ def load_agent_snapshot(question):
     from config.crawl_settings import CrawlSettings
     crawl = CrawlSettings.load()
     collection = crawl.model_dump(mode="json", exclude={"newsnow": {"headers"}})
-    provider_search = ({"provider": "deepseek"} if ai.provider == "deepseek" and ai.url and
-        ai.url.scheme == "https" and ai.url.host == "api.deepseek.com" and
-        ai.url.port in (None, 443) and ai.api_key.get_secret_value() else None)
+    # 纯服务器快照不推导个人凭据；由业务服务按数据库归属独立绑定分析/搜索。
     return {"question": question, "architecture": "plan_execute", "phase_protocol": "bounded_v1", "collection_tool_protocol": "search_refresh_v2",
             "news_search_protocol": "terms_v2",
             "content_output_protocol": "content_only_v1",
             "screening_protocol": "relevance_v1",
             "conclusion_protocol": "brief_v1",
             "presentation_protocol": "evidence_views_v1",
-            "provider_search": provider_search,
-            "content_fetch": {"protocol": "content_v2", "public_provider": "deepseek" if provider_search else None},
+            "provider_search": None,
+            "content_fetch": {"protocol": "content_v2", "public_provider": None},
             "limits": settings.effective_limits(), "collection": collection,
             "settings": settings.model_dump(mode="json", exclude={"ai", "prompt_file", "phase_prompt_files"}),
-            "ai": ai.model_dump(mode="json", exclude={"url", "api_key"}),
+            "ai": ai.model_dump(mode="json"),
             "prompt": prompt, "phase_common": phase_common, "phase_prompts": phase_prompts}

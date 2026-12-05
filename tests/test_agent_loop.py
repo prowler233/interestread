@@ -365,6 +365,8 @@ class AgentPostgresTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_default_agent_api_four_tools_trace_and_idempotency(self):
         snapshot = self.snapshot()
+        # 本测试注入脚本模型，系统范围用无需 API Key 的本地模式，不借用用户凭据。
+        snapshot["analysis"]["ai"]["provider"] = "codex"
         async with self.http() as client, self.assert_snapshot_loader(snapshot):
             response = await client.post("/api/runs", json={"question": "What happened to Nova?"})
             self.assertEqual(response.status_code, 202, response.text)
@@ -399,7 +401,13 @@ class AgentPostgresTests(unittest.IsolatedAsyncioTestCase):
             async def __aenter__(self):
                 self.patch = patch("config.agent_settings.load_agent_snapshot", return_value=snapshot["analysis"])
                 self.patch.start()
+                from config.llm_settings import LLMSettings, ProviderSettings
+                catalog = LLMSettings(providers={"zhipu": ProviderSettings(
+                    endpoint="https://model.example/api", models=["fixture"], output_mode="json_schema")})
+                self.catalog_patch = patch("src.service.llm_service.load_llm_settings", return_value=catalog)
+                self.catalog_patch.start()
             async def __aexit__(self, *args):
+                self.catalog_patch.stop()
                 self.patch.stop()
         return Loader()
 
