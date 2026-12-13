@@ -216,7 +216,7 @@ class ReportAPITests(AccountDatabaseFixture):
         def check_downgrade(sync):
             config = Config("alembic.ini")
             config.attributes["connection"] = sync
-            command.stamp(config, "20261212_17")
+            command.stamp(config, "head")
             with self.assertRaisesRegex(RuntimeError, "存在报告复核记录"):
                 command.downgrade(config, "20261204_16")
         async with self.engine.begin() as connection:

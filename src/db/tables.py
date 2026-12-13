@@ -219,18 +219,11 @@ report_reviews = ReportReview.__table__
 
 class ProcessingError(Base):
     __tablename__ = 'processing_errors'
-
-    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, nullable=False)
-    run_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('processing_runs.id'), nullable=False, index=True)
-    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    stage: Mapped[str] = mapped_column(Text, nullable=False)
-    source_id: Mapped[str | None] = mapped_column(Text, nullable=True)
-    item_positions: Mapped[Any] = mapped_column(JSONB, nullable=False)
-    error_type: Mapped[str] = mapped_column(Text, nullable=False)
+    run_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('processing_runs.id'), primary_key=True)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
+    stage: Mapped[str] = mapped_column(Text, primary_key=True)
+    error_type: Mapped[str] = mapped_column(Text, primary_key=True)
     reason: Mapped[str] = mapped_column(Text, nullable=False)
-    attempts: Mapped[int] = mapped_column(Integer, nullable=False)
-    http_status: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    key: Mapped[str] = mapped_column(Text, nullable=False)
 
 
 processing_errors = ProcessingError.__table__

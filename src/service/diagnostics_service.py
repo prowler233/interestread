@@ -1,5 +1,5 @@
 """从原有执行记录定位异常，不复制提示词、工具参数、正文或异常消息。"""
-from sqlalchemy import case, func, literal, select, union_all
+from sqlalchemy import Uuid, case, func, literal, select, union_all
 
 from src.db.database import fetch_page, now
 from src.db.tables import analysis_messages, analysis_model_calls, analysis_sessions, analysis_tool_calls, processing_errors
@@ -15,10 +15,8 @@ async def run_diagnostics(sessions, run_id, *, owner_id, limit, offset):
             .where(state.run_id == run_id))).one_or_none()
     expired = bool(analysis and analysis.expires_at <= now())
     error = processing_errors.c
-    stage = case((error.stage != "run", error.stage), (error.key != "", error.key), else_="run")
-    entries = [select(error.occurred_at.label("at"), error.id, stage.label("stage"), error.error_type,
-        func.jsonb_build_object("source_id", error.source_id, "attempts", error.attempts,
-                                "http_status", error.http_status).label("context")).where(error.run_id == run_id)]
+    entries = [select(error.occurred_at.label("at"), literal(None, Uuid).label("id"), error.stage,
+        error.error_type, func.jsonb_build_object().label("context")).where(error.run_id == run_id)]
     if analysis and not expired:
         # 工具成功重试后只保留最终调用状态，从已有事件取回中间错误。
         message = analysis_messages.c
@@ -43,7 +41,8 @@ async def run_diagnostics(sessions, run_id, *, owner_id, limit, offset):
                 func.jsonb_build_object(*details)).where(c.session_id == analysis.id,
                     c.status.in_(("invalid", "failed", "interrupted"))))
     events = union_all(*entries).subquery()
-    page = await fetch_page(sessions, select(events).order_by(events.c.at.desc(), events.c.id),
+    page = await fetch_page(sessions, select(events).order_by(events.c.at.desc(), events.c.id,
+                            events.c.stage, events.c.error_type),
                             select(func.count()).select_from(events), limit=limit, offset=offset)
     return {**page, "run_id": run_id, "trace_id": trace_id(run_id),
             "status": run["status"], "execution_version": run["execution_version"],

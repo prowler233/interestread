@@ -16,7 +16,7 @@ from src.service.extraction_service import run_pipeline
 from src.service.run_service import (RunInProgress, fail_unclaimed, get_run_execution,
     next_dispatch, record_dispatch, reconcile_runs, lock_dispatcher)
 from src.service.dispatch_service import DispatchAdmission
-from src.tracing import span, trace, trace_headers, trace_id
+from src.tracing import current_span_id, log_event, span, trace, trace_headers
 
 
 logger = logging.getLogger(__name__)
@@ -34,6 +34,7 @@ celery_app.conf.update(
 
 async def execute_run(run_id, *, session_factory=None, transport=None, ai_client=None, hooks=None, headers=None):
     with span("worker.execute", run_id=run_id, headers=headers, kind=trace.SpanKind.CONSUMER) as current:
+        log_event(logger, logging.INFO, "worker_received", run_id=run_id)
         await _execute_run(run_id, session_factory, transport, ai_client, hooks, current)
 
 
@@ -45,7 +46,7 @@ async def _execute_run(run_id, session_factory, transport, ai_client, hooks, cur
     try:
         row = await get_run_execution(session_factory, run_id)
         if row is None or row["status"] not in ("queued", "running"):
-            current.set_attribute("run.skipped", True)
+            log_event(logger, logging.INFO, "worker_skipped", run_id=run_id)
             return
         try:
             if row["config_snapshot"].get("execution", {}).get("resolved_mode") == "agent":
@@ -57,11 +58,11 @@ async def _execute_run(run_id, session_factory, transport, ai_client, hooks, cur
             else:
                 result = await run_pipeline(run_id=run_id, session_factory=session_factory,
                     transport=transport, prepared_snapshot=row["config_snapshot"])
-                current.set_attribute("run.status", result.status)
                 if result.status == "failed":
+                    current.set_attribute("error.type", result.errors[0].error_type if result.errors else "WorkflowFailed")
                     current.set_status(trace.StatusCode.ERROR)
         except (RunInProgress, ExecutionLost) as exc:
-            current.set_attribute("run.skipped_reason", type(exc).__name__)
+            log_event(logger, logging.INFO, "worker_skipped", run_id=run_id, error_type=type(exc).__name__)
             # 重复投递或任务已取消，由数据库状态决定结果。
             return
         except Exception as exc:
@@ -69,8 +70,7 @@ async def _execute_run(run_id, session_factory, transport, ai_client, hooks, cur
             current.set_attribute("error.type", type(exc).__name__)
             await fail_unclaimed(session_factory, run_id, type(exc).__name__,
                                  expected_version=row["execution_version"])
-            logger.error(json.dumps({"event": "worker_run_failed", "run_id": str(run_id),
-                                     "trace_id": trace_id(run_id), "error_type": type(exc).__name__}))
+            log_event(logger, logging.ERROR, "worker_run_failed", run_id=run_id, error_type=type(exc).__name__)
     finally:
         if engine is not None:
             await engine.dispose()
@@ -93,11 +93,12 @@ async def dispatch_one(sessions, publish, redispatch_seconds=None, *, settings=N
         if admission is not None:
             decision = await admission.acquire()
             if not decision.allowed:
-                logger.info(json.dumps({"event": "task_dispatch_paused", **decision.model_dump()}))
+                log_event(logger, logging.INFO, "task_dispatch_paused", run_id=run_id, **decision.model_dump())
                 return False
         failure = None
         try:
             with span("outbox.publish", run_id=run_id, kind=trace.SpanKind.PRODUCER):
+                publish_span = current_span_id(run_id)
                 await publish(run_id)
         except Exception as exc:
             # 异常消息可能包含凭据，因此只保存异常类型。
@@ -105,8 +106,9 @@ async def dispatch_one(sessions, publish, redispatch_seconds=None, *, settings=N
         await record_dispatch(session, run_id, timestamp=now(),
             redispatch_seconds=redispatch_seconds if redispatch_seconds is not None else settings.redispatch_seconds,
             redispatch_max_seconds=settings.redispatch_max_seconds, failure=failure)
-        logger.info(json.dumps({"event": "task_dispatched", "run_id": str(run_id),
-                                "trace_id": trace_id(run_id), "error_type": failure}))
+        log_event(logger, logging.WARNING if failure else logging.INFO,
+                  "task_dispatch_failed" if failure else "task_dispatched",
+                  run_id=run_id, span_id=publish_span, error_type=failure)
         return True
 
 

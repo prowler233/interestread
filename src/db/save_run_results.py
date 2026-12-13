@@ -98,7 +98,8 @@ async def finish_run(sessions, run_id, version, result, originals):
             processing_runs.c.id == run_id, processing_runs.c.collected_at.is_(None)).values(
                 collected_at=collected_at,
                 source_results=[source.model_dump(mode="json") for source in collection.source_results],
-                source_failures=[failure.model_dump(mode="json") for failure in collection.failures],
+                # 来源覆盖由 source_results 的状态表示，错误详情只写 processing_errors。
+                source_failures=[],
             ).returning(processing_runs.c.id))
         if claimed.scalar_one_or_none() is None:
             raise ExecutionLost("该批次已提交，禁止覆盖原结果")

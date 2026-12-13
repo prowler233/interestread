@@ -4,6 +4,7 @@
 import asyncio
 import json
 import logging
+from src.tracing import log_event
 from typing import Literal
 
 import httpx
@@ -179,6 +180,8 @@ def _failure_reason(exc):
         return f"HTTP {exc.response.status_code}"
     if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
         return "请求或命令超时"
+    if isinstance(exc, httpx.ConnectError):
+        return "无法与来源建立连接"
     if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
         return "返回内容无法解析为 JSON"
     if isinstance(exc, FileNotFoundError):
@@ -204,7 +207,8 @@ async def _collect_source(client, settings, source, opencli_lock, on_error=None)
         else:
             error = exc
         reason = _failure_reason(error)
-        logger.warning("来源 %s 采集失败（%s）", source.id, reason)
+        log_event(logger, logging.WARNING, "source_failed", source_id=source.id, stage=stage,
+                  attempts=attempts, error_type=type(error).__name__)
         failure = CollectionFailure(
             source_id=source.id, channel=channel, stage=stage, attempts=attempts,
             error_type=type(error).__name__, reason=reason,
@@ -215,7 +219,7 @@ async def _collect_source(client, settings, source, opencli_lock, on_error=None)
         status = "failed"
     elif not items:
         status = "empty"
-        logger.warning("来源 %s 没有可用条目", source.id)
+        log_event(logger, logging.WARNING, "source_empty", source_id=source.id)
     else:
         status = "success"
 

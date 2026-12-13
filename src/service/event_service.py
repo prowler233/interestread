@@ -181,7 +181,7 @@ async def update_event(sessions, run_id, snapshot, client=None):
     if version is None:
         return
     async with maintain_run_lease(sessions, run_id, version) as check:
-        with span("event.refresh", execution_version=version):
+        with span("event.refresh"):
             await _update_claimed_event(sessions, run_id, snapshot, version, check, client)
 
 

@@ -1,4 +1,7 @@
 """验证任务跨进程上下文、重投和错误脱敏，不依赖外部 Collector。"""
+import asyncio
+import json
+import logging
 import unittest
 from unittest.mock import patch
 from uuid import uuid4
@@ -7,7 +10,7 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from src.tracing import RunIds, span, trace_headers, trace_id
+from src.tracing import RunIds, current_span_id, log_event, span, trace_headers, trace_id
 
 
 class TracingTests(unittest.TestCase):
@@ -40,6 +43,10 @@ class TracingTests(unittest.TestCase):
         self.assertNotEqual(retry.context.span_id, worker.context.span_id)
         self.assertNotEqual(unrelated.context.trace_id, root.context.trace_id)
         self.assertEqual(tool.status.status_code.name, "ERROR")
+        self.assertEqual(dict(tool.attributes), {"error.type": "ValueError"})
+        for item in exported.get_finished_spans():
+            self.assertFalse(item.events)
+            self.assertFalse(set(item.attributes) - {"error.type"})
         self.assertNotIn("private-content", tool.to_json() + worker.to_json())
 
     def test_disabled_keeps_business_exception(self):
@@ -48,3 +55,33 @@ class TracingTests(unittest.TestCase):
                 with span("worker.execute", run_id=uuid4()):
                     self.assertEqual(trace_headers(), {})
                     raise ValueError("原始错误")
+
+
+class LoggingTests(unittest.IsolatedAsyncioTestCase):
+    async def test_concurrent_logs_do_not_mix_tasks(self):
+        logger = logging.getLogger("test.correlation")
+        provider = TracerProvider(id_generator=RunIds())
+        self.addCleanup(provider.shutdown)
+
+        async def emit(run):
+            with span("worker.execute", run_id=run):
+                with span("agent.model"):
+                    await asyncio.sleep(0)
+                    log_event(logger, logging.INFO, "model")
+                    return str(run), current_span_id(run)
+
+        with self.assertLogs(logger, level="INFO") as captured:
+            with patch("src.tracing._provider", return_value=provider):
+                spans = dict(await asyncio.gather(emit(uuid4()), emit(uuid4())))
+            with patch("src.tracing._provider", return_value=None):
+                with span("worker.execute", run_id=uuid4()):
+                    log_event(logger, logging.INFO, "disabled")
+            log_event(logger, logging.INFO, "global")
+        events = [json.loads(record.getMessage()) for record in captured.records]
+        for row in events[:2]:
+            self.assertEqual(row["trace_id"], trace_id(row["run_id"]))
+            self.assertEqual(row["span_id"], spans[row["run_id"]])
+            self.assertRegex(row["span_id"], "^[0-9a-f]{16}$")
+        self.assertIsNone(events[2]["span_id"])
+        self.assertEqual(events[2]["trace_id"], trace_id(events[2]["run_id"]))
+        self.assertNotIn("run_id", events[3])

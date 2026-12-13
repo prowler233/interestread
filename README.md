@@ -20,9 +20,21 @@ TRACING_ENDPOINT=http://127.0.0.1:4318/v1/traces
 
 1. 在 `POST /api/runs` 响应的 `trace_id` 或 `X-Trace-ID` 中取得 32 位十六进制标识。已有任务可查询状态、`diagnostics` 或 `analysis/trace`。标识由任务 UUID 稳定推导，关闭导出时仍可用于关联，历史记录不会自动补发。
 2. 打开 [Jaeger](http://127.0.0.1:16686)，选择服务 `interestread` 或直接访问 `http://127.0.0.1:16686/trace/<trace_id>`。查找提交、Outbox 投递、Worker、采集、模型、工具和终态写入的耗时。投递器经 Celery 消息头传递 W3C traceparent。恢复和重投沿用同一 trace，每次调用生成独立 span。未启用追踪时创建的任务可能缺少根 span。
-3. 检查错误标记、`error.type`、`pipeline.failure` 和重试。结合任务诊断中的调用 ID 区分已恢复的错误和最终失败。只导出受控元数据，不导出原始异常消息、堆栈、提示词、正文、工具参数或密钥。追踪采用后台批量发送，服务断连、队列满或进程中断时可能缺失，任务状态以 PostgreSQL 为准。
+3. 检查 Span 状态、耗时、父子关系和 `error.type`。应用不向 Jaeger 发送业务 ID、重试计数、异常正文或事件。保留服务名、操作名、Trace ID、Span ID 和协议所需元数据。追踪采用后台批量发送，服务断连、队列满或进程中断时可能缺失，任务状态以 PostgreSQL 为准。
 
 Collector 接收本机 4318 端口的追踪，通过容器内网转发给 Jaeger。Jaeger 用单实例 Badger 保存，默认保留 168 小时。数据卷为 `interestread-tracing_badger`，使用 `docker compose -f compose.tracing.yaml down` 停止并保留数据，不要附加 `-v`。配置见 `config/tracing/`。Jaeger UI 是运维视图，可查看所有任务的追踪元数据，未接入应用用户认证。两个端口仅绑定本机，远程运维可使用 SSH 端口转发，勿直接对外发布。
+
+### 如何把错误、链路和日志对应起来
+
+| 位置 | 核对内容 |
+| --- | --- |
+| PostgreSQL | `processing_errors` 只保存 `run_id`、`stage`、`error_type`、`reason`、`occurred_at`。用户主动取消只更新任务状态，临时重试不写长期错误表 |
+| Jaeger | 按 `trace_id` 找链路，按 `span_id` 找具体执行，查看 Span 状态、错误类型、耗时和父子关系 |
+| Python logging | 按 `run_id`、`trace_id` 和 `span_id` 过滤结构化运行事件。日志去向和保留时间由现有进程环境决定 |
+
+从 `GET /api/runs/{run_id}/diagnostics` 获取按任务推导的 `trace_id`。用日志中的 `span_id` 定位具体调用。新任务的来源覆盖情况看 `source_results`，不再往 `source_failures` 重复写错误详情。旧任务保留已有采集结果。Agent 模型调用、工具调用和重试事件仍按恢复需求及追踪期限保存，不再新增 SQL 链路标识。
+
+迁移 `20261213_19` 将长期错误表裁减为五列，并移除模型和工具调用表的 `span_id`。升级前备份需要保留的旧字段，降级仅恢复结构。`GET /api/runs/{run_id}/errors` 的每项及 Workflow 结果中的 `errors` 同样只返回五个字段。关闭导出时日志中的 `span_id` 为空。
 
 ## 启动 API
 
@@ -176,7 +188,7 @@ Agent 的采集工具直接由现有来源配置和授权规则生成，不维�
 
 #### 云端存储与全局规则
 
-面向多人部署时开启 `API_AUTH_ENABLED=true`，在服务器环境中提供独立的共享密钥和用户凭据加密主密钥。共享密钥只供系统任务使用，不分发给个人。首次启动 API 自动迁移到 `20261212_17`。多实例使用相同的服务器配置文件和 PostgreSQL 数据库。
+面向多人部署时开启 `API_AUTH_ENABLED=true`，在服务器环境中提供独立的共享密钥和用户凭据加密主密钥。共享密钥只供系统任务使用，不分发给个人。首次启动 API 自动迁移到 `20261213_19`。多实例使用相同的服务器配置文件和 PostgreSQL 数据库。
 
 | 管理范围 | 持久化位置 | 修改方式 |
 | --- | --- | --- |

@@ -1,5 +1,6 @@
 """任务级追踪。只发送受控元数据，不采集异常消息、堆栈、请求或结果。"""
 import hashlib
+import json
 import logging
 import os
 from contextlib import contextmanager
@@ -37,7 +38,27 @@ def trace_id(run_id):
 
 
 _root = ContextVar("interestread_root", default=None)
+_run = ContextVar("interestread_run", default=None)
 _propagator = TraceContextTextMapPropagator()
+
+
+def current_span_id(run_id=None):
+    """仅关联当前任务的有效 span，不把其他任务的上下文带入错误记录。"""
+    ctx = trace.get_current_span().get_span_context()
+    if ctx.is_valid and ctx.trace_flags.sampled and (run_id is None or ctx.trace_id == _ids(run_id)[0]):
+        return trace.format_span_id(ctx.span_id)
+    return None
+
+
+def log_event(logger, level, event, *, run_id=None, **fields):
+    """日志仅由调用方显式提供安全字段，禁用导出时仍保留任务标识。"""
+    if not logger.isEnabledFor(level):
+        return
+    run_id = run_id or _run.get()
+    if run_id is not None:
+        fields.update(run_id=str(run_id), trace_id=trace_id(run_id))
+        fields.setdefault("span_id", current_span_id(run_id))
+    logger.log(level, json.dumps({"event": event, **fields}, ensure_ascii=False))
 
 
 class RunIds(RandomIdGenerator):
@@ -85,7 +106,7 @@ def _parent(run_id, headers):
 
 @contextmanager
 def span(name, *, run_id=None, root=False, headers=None, kind=trace.SpanKind.INTERNAL,
-         start_time=None, **attrs):
+         start_time=None):
     """通过 Outbox 的任务身份恢复父上下文，进程内自动继承当前 span。"""
     current = trace.INVALID_SPAN
     try:
@@ -93,23 +114,26 @@ def span(name, *, run_id=None, root=False, headers=None, kind=trace.SpanKind.INT
         if provider and (run_id is not None or trace.get_current_span().is_recording()):
             ctx = None
             if run_id is not None:
-                attrs["run.id"] = str(run_id)
                 ctx = Context() if root else _parent(run_id, headers)
             token = _root.set(_ids(run_id) if root else None)
             try:
                 current = provider.get_tracer("interestread").start_span(
-                    name, context=ctx, kind=kind, start_time=start_time, attributes=attrs)
+                    name, context=ctx, kind=kind, start_time=start_time)
             finally:
                 _root.reset(token)
     except Exception as exc:
         logging.getLogger(__name__).warning("追踪启动失败 %s", type(exc).__name__)
-    if current is trace.INVALID_SPAN:
-        yield current
-        return
-    with trace.use_span(current, end_on_exit=True, record_exception=False, set_status_on_exception=False):
-        try:
+    run_token = _run.set(run_id or _run.get())
+    try:
+        if current is trace.INVALID_SPAN:
             yield current
-        except BaseException as exc:
-            current.set_attribute("error.type", type(exc).__name__)
-            current.set_status(trace.StatusCode.ERROR)
-            raise
+            return
+        with trace.use_span(current, end_on_exit=True, record_exception=False, set_status_on_exception=False):
+            try:
+                yield current
+            except BaseException as exc:
+                current.set_attribute("error.type", type(exc).__name__)
+                current.set_status(trace.StatusCode.ERROR)
+                raise
+    finally:
+        _run.reset(run_token)

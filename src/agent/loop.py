@@ -17,7 +17,7 @@ from src.agent.hooks import HookBlocked, HookContext, HookError, HookEvent, Hook
 from src.agent.models import (AgentAction, AgentLimit, CompletionIssue, ModelAttemptsExhausted, ToolExecutionContext, ToolCallBusy, ToolCallConflict,
                               ToolVersionMismatch)
 from src.db.database import ExecutionLost, now
-from src.tracing import span
+from src.tracing import current_span_id, log_event, span
 
 logger = logging.getLogger(__name__)
 
@@ -105,24 +105,26 @@ class AgentLoop:
     async def record_hook_issue(self, event, issue, *, active):
         payload = self.scrub({"type": "hook_error", "event_id": str(event.event_id), **issue.model_dump(mode="json"),
                               "run_id": str(self.store.run_id), "analysis_session_id": str(self.store.session_id)})
-        logger.warning(json.dumps(payload, ensure_ascii=False))
+        log_event(logger, logging.WARNING, "hook_error", run_id=self.store.run_id,
+                  event_id=str(event.event_id), hook=event.name, error_type=issue.error_type)
         if active:
             try:
                 await self.store.record_event(payload, event.context.turn_id)
             except (ExecutionLost, AgentLimit, asyncio.CancelledError):
                 raise
             except Exception:
-                logger.warning(json.dumps({"event": "hook_error_journal_failed", "event_id": str(event.event_id)}))
+                log_event(logger, logging.WARNING, "hook_error_journal_failed", run_id=self.store.run_id,
+                          event_id=str(event.event_id))
 
     async def finish(self, status, reason):
-        with span("agent.finish", status=status):
+        with span("agent.finish"):
             await self.store.finish(status, reason)
         if status in ("success", "partial") and self.store.snapshot.get("collection") is not None:
             from src.db.candidate_cache import CandidateCache
             try:
                 await CandidateCache(self.store.session_id).clear()
             except Exception:
-                logger.warning("候选缓存清理失败，将由 TTL 清理；已提交的结果不受影响")
+                log_event(logger, logging.WARNING, "candidate_cleanup_failed", run_id=self.store.run_id)
         # 观察钩子在终态事务提交后执行，其异常不能改写已提交的业务结果。
         await self.emit("agent_end", {"status": status, "reason": reason}, active=False)
 
@@ -390,10 +392,10 @@ class AgentLoop:
                 call_id = await self.store.reserve_model(turn_id, model, model_input, reserved, estimate)
                 started, reply, action, error = perf_counter(), None, None, None
                 diagnostic = {}
+                model_span_id = None
                 try:
-                    with span("agent.model", model_call_id=str(call_id), turn_id=str(turn_id),
-                              phase=state["plan_state"]["phase"] if self.phased else "react",
-                              attempt=len(previous) + 1):
+                    with span("agent.model"):
+                        model_span_id = current_span_id(self.store.run_id)
                         async with asyncio.timeout(self.settings["model_timeout"]):
                             if hasattr(self.client, "call_once"):
                                 prompt_args = ({"system_prompt": system_prompt}
@@ -450,7 +452,7 @@ class AgentLoop:
                            "actual_model": reply.model if reply else model}, status=status,
                     duration_ms=duration_ms, error_type=error)
                 await self.emit("after_model", {"model": model, "status": status, "error_type": error,
-                    "duration_ms": duration_ms, "usage": reply.usage if reply else {},
+                    "duration_ms": duration_ms, "span_id": model_span_id, "usage": reply.usage if reply else {},
                     "response": saved_response[:200000] if saved_response else None},
                     turn_id=turn_id, model_call_id=call_id, attempt=len(previous) + 1)
                 if status == "success":
@@ -481,6 +483,7 @@ class AgentLoop:
         started, error, reused, result = perf_counter(), None, False, None
         claim = None
         execution_attempt = call["attempts"] + 1
+        tool_span_id = None
         try:
             args = self.tools.validate(call["name"], call["arguments"])
             if call["tool_version"] != self.tools.tools[call["name"]].version:
@@ -500,8 +503,8 @@ class AgentLoop:
                 while True:
                     await self.check()
                     try:
-                        with span("agent.tool", tool=call["name"], tool_call_id=str(call["id"]),
-                                  turn_id=str(call["turn_id"]), attempt=claim.attempts):
+                        with span("agent.tool"):
+                            tool_span_id = current_span_id(self.store.run_id)
                             async with asyncio.timeout(self.tools.tools[call["name"]].timeout_seconds or self.settings["tool_timeout"]):
                                 result = await self.tools.execute(call["name"], args,
                                     context=ToolExecutionContext(idempotency_key=claim.idempotency_key, tool_call_id=call["id"]))
@@ -510,6 +513,9 @@ class AgentLoop:
                         policy = classify_error(exc)
                         if policy.kind != "transient" or claim.attempts >= self.settings["tool_retries"] + 1:
                             raise
+                        log_event(logger, logging.WARNING, "tool_retry", run_id=self.store.run_id,
+                                  tool_call_id=str(call["id"]), span_id=tool_span_id,
+                                  attempt=claim.attempts, error_type=type(exc).__name__)
                         await self.wait_retry("tool", claim.attempts, hint=policy.delay_hint,
                             tool_call_id=str(call["id"]), error_type=type(exc).__name__)
                         await self.emit("before_tool", {"name": call["name"], "arguments": canonical},
@@ -545,6 +551,7 @@ class AgentLoop:
         if not saved:
             return
         await self.emit("after_tool", {"name": call["name"], "result": result, "error_type": error,
-            "reused": reused, "duration_ms": duration_ms, "status": "failed" if error else "success"},
+            "reused": reused, "duration_ms": duration_ms, "span_id": tool_span_id,
+            "status": "failed" if error else "success"},
             turn_id=call["turn_id"], model_call_id=call["model_call_id"], tool_call_id=call["id"],
             attempt=execution_attempt)

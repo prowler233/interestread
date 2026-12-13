@@ -809,6 +809,7 @@ class AgentPostgresTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("HTTP 402", report.json()["detail"])
             self.assertNotIn("fixture-private-detail", report.text)
             errors = await client.get(f"/api/runs/{run_id}/errors")
+            self.assertEqual(set(errors.json()["items"][0]), {"run_id", "stage", "error_type", "reason", "occurred_at"})
             self.assertIn("HTTP 402", errors.json()["items"][0]["reason"])
             self.assertNotIn("fixture-private-detail", errors.text)
             async with self.sessions.begin() as session:
@@ -986,14 +987,23 @@ class AgentPostgresTests(unittest.IsolatedAsyncioTestCase):
                 tools.tools["read_news"].execute = flaky
                 final = self.final() if status == 503 else AgentAction(final={
                     "summary": "读取失败", "limitations": ["无可用正文"]})
-                await execute_analysis(self.sessions, run_id, snapshot, tools=tools,
-                    client=ScriptedModel(self.read(), final))
+                from src.tracing import span, RunIds
+                from opentelemetry.sdk.trace import TracerProvider
+                provider = TracerProvider(id_generator=RunIds())
+                self.addCleanup(provider.shutdown)
+                with patch("src.tracing._provider", return_value=provider), span("worker.execute", run_id=run_id):
+                    with self.assertLogs("src", level="INFO") as logs:
+                        await execute_analysis(self.sessions, run_id, snapshot, tools=tools,
+                            client=ScriptedModel(self.read(), final))
                 self.assertEqual(len(attempts), 2 if status == 503 else 1)
                 row = (await self.rows(analysis_tool_calls, run_id))[0]
                 self.assertEqual(row["attempts"], len(attempts))
                 from src.service.diagnostics_service import run_diagnostics
                 trace = await run_diagnostics(self.sessions, run_id, owner_id=None, limit=10, offset=0)
                 event = trace["items"][0]
+                self.assertNotIn("span_id", event)
+                self.assertNotIn("span_id", row)
+                self.assertIn('"span_id": "', str(logs.output))
                 self.assertNotIn("arguments", event["context"])
                 if status == 503:
                     self.assertEqual(event["stage"], "tool_retry")

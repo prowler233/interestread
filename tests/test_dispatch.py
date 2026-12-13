@@ -33,6 +33,35 @@ class DispatchSettingsTests(unittest.TestCase):
 
 
 class DispatchPostgresTests(unittest.IsolatedAsyncioTestCase):
+    async def test_deferred_error_keeps_original_time_and_only_five_fields(self):
+        from opentelemetry.sdk.trace import TracerProvider
+        from src.tracing import RunIds, span, current_span_id
+        from src.db.failures import ProcessingError, RunFailureRecorder
+        provider = TracerProvider(id_generator=RunIds())
+        self.addCleanup(provider.shutdown)
+        run_id = await submit_run(self.sessions, {})
+        version, _ = await begin_run(self.sessions, run_id, {})
+        recorder = RunFailureRecorder(self.sessions, run_id, version)
+        error = ProcessingError(stage="fetch", error_type="TimeoutError", reason="仅供数据库核查", attempts=3)
+        with patch("src.tracing._provider", return_value=provider), self.assertLogs("src.db.failures") as logs:
+            with span("workflow.collect_filter", run_id=run_id):
+                sid = current_span_id(run_id)
+                with patch("src.db.failures.save_run_failure", side_effect=ConnectionError):
+                    await recorder.report(error)
+            before_retry = now()
+            with span("workflow.store", run_id=run_id):
+                errors, failed = await recorder.summarize()
+        self.assertFalse(failed)
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0].reason, error.reason)
+        self.assertNotIn(error.reason, str(logs.output))
+        self.assertIn(sid, str(logs.output))
+        async with self.sessions() as session:
+            row = (await session.execute(select(processing_errors).where(
+                processing_errors.c.run_id == run_id))).mappings().one()
+        self.assertEqual(set(row), {"run_id", "stage", "error_type", "reason", "occurred_at"})
+        self.assertLessEqual(row["occurred_at"], before_retry)
+
     async def asyncSetUp(self):
         self.schema = "test_dispatch_" + uuid4().hex
         self.admin = create_async_engine(DatabaseSettings().sqlalchemy_url())
@@ -262,12 +291,20 @@ class DispatchPostgresTests(unittest.IsolatedAsyncioTestCase):
                         "VALUES (:id, 'queued', 0, :stamp, :stamp, '{}', '{}')"), {"id": run_id, "stamp": stamp})
                     connection.execute(text("INSERT INTO task_outbox (run_id, available_at, dispatch_count) "
                         "VALUES (:id, :stamp, 2)"), {"id": run_id, "stamp": stamp})
+                    connection.execute(text("INSERT INTO processing_errors "
+                        "(id, run_id, occurred_at, stage, error_type, reason, item_positions, attempts, key) "
+                        "VALUES (:err, :id, :stamp, 'run', 'TimeoutError', '等待超时', '[]', 2, 'worker_start')"),
+                        {"err": uuid4(), "id": run_id, "stamp": stamp})
                     command.upgrade(config, "head")
+                    failure = connection.execute(text("SELECT * FROM processing_errors")).mappings().one()
+                    self.assertEqual(dict(failure), {"run_id": run_id, "stage": "worker_start",
+                        "error_type": "TimeoutError", "reason": "等待超时", "occurred_at": stamp})
                     row = connection.execute(text("SELECT pending_since, dispatch_attempts, dispatch_count "
                         "FROM task_outbox")).one()
                     self.assertEqual(tuple(row), (stamp, 2, 2))
                     command.downgrade(config, "20261129_10")
                     command.upgrade(config, "head")
+                    self.assertEqual(connection.execute(text("SELECT * FROM processing_errors")).mappings().one(), failure)
                     self.assertEqual(connection.execute(text("SELECT dispatch_attempts FROM task_outbox")).scalar_one(), 2)
                     connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
             finally:

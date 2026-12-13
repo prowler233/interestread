@@ -1,8 +1,7 @@
 """分析任务的生命周期、恢复执行和受认证保护的追踪查询。"""
 import asyncio
-import json
 import logging
-from src.tracing import span, trace_id
+from src.tracing import log_event, span, trace_id
 from contextlib import suppress
 
 from sqlalchemy import func, select
@@ -34,18 +33,18 @@ def build_analysis_hooks(limits):
 
     async def log_progress(event):
         ctx = event.context
-        record = {"event": f"agent_{event.name}", "event_id": str(event.event_id),
-                  "run_id": str(ctx.run_id), "trace_id": trace_id(ctx.run_id),
+        record = {"event_id": str(event.event_id),
                   "analysis_session_id": str(ctx.analysis_session_id),
                   "execution_version": ctx.execution_version, "attempt": ctx.attempt}
         for name in ("turn_id", "model_call_id", "tool_call_id"):
             value = getattr(ctx, name)
             if value is not None:
                 record[name] = str(value)
-        for name in ("name", "status", "error_type", "duration_ms", "resume_count", "reason"):
+        for name in ("name", "status", "error_type", "duration_ms", "resume_count", "span_id"):
             if name in event.data:
                 record[name] = event.data[name]
-        logger.info(json.dumps(record, ensure_ascii=False))
+        log_event(logger, logging.WARNING if record.get("error_type") else logging.INFO,
+                  f"agent_{event.name}", run_id=ctx.run_id, **record)
 
     for name in ("agent_start", "agent_end", "turn_start", "turn_end", "after_model", "after_tool", "on_error"):
         hooks.on(name, log_progress, name="structured_progress")
@@ -86,7 +85,7 @@ async def execute_analysis(sessions, run_id, snapshot, *, client=None, tools=Non
     if version is None:
         return
     async with maintain_run_lease(sessions, run_id, version) as check:
-        with span("agent.execute", execution_version=version):
+        with span("agent.execute"):
             await _execute_claimed_analysis(sessions, run_id, snapshot, version, check, client, tools, hooks)
 
 

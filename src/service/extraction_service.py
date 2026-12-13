@@ -2,8 +2,7 @@
 
 负责领取和续期执行权，遇到中断整轮的异常时标注阶段并上报。"""
 import asyncio
-from src.tracing import span
-import json
+from src.tracing import log_event, span
 import logging
 from collections import Counter
 from contextlib import AsyncExitStack
@@ -177,7 +176,7 @@ async def run_pipeline(crawl_settings=None, filter_settings=None, *, run_id=None
         execution = await get_run_execution(session_factory, run_id)
         owner_id = execution["owner_id"]
         stage = "filter"
-        with span("workflow.collect_filter", execution_version=version):
+        with span("workflow.collect_filter"):
             collected, outcomes, timing = await select_news(
                 crawl, settings, transport=transport, on_error=failures.report,
                 check_active=check_active,
@@ -185,7 +184,7 @@ async def run_pipeline(crawl_settings=None, filter_settings=None, *, run_id=None
         stage = "statistics"
         summary = statistics(collected, outcomes)
         summary["execution"] = timing
-        logger.info(json.dumps({"event": "statistics", "run_id": str(run_id), **summary}, ensure_ascii=False))
+        log_event(logger, logging.INFO, "statistics", run_id=run_id, collected=len(collected.items))
         stage = "enrich"
         with span("workflow.enrich"):
             accepted, enrichment_summary = await enrich_news(collected, outcomes, enrich, failures.report, owner_id=owner_id)
@@ -201,10 +200,10 @@ async def run_pipeline(crawl_settings=None, filter_settings=None, *, run_id=None
         raise_if_lease_lost(exc)
         if version is not None:
             try:
-                await failures.report(ProcessingError(stage="run", error_type="Cancelled", reason="处理被取消"))
+                log_event(logger, logging.INFO, "workflow_cancelled", run_id=run_id)
                 await mark_terminated(session_factory, run_id, version, "cancelled")
             except Exception:
-                logger.warning(json.dumps({"event": "cancel_or_lease_lost", "run_id": str(run_id)}))
+                log_event(logger, logging.WARNING, "cancel_or_lease_lost", run_id=run_id)
         raise
     except ExecutionLost:
         raise
@@ -222,8 +221,8 @@ async def run_pipeline(crawl_settings=None, filter_settings=None, *, run_id=None
                 await failures.report(ProcessingError(stage=stage, error_type=type(cause).__name__, reason=reason))
                 await mark_terminated(session_factory, run_id, version, "failed")
             except Exception:
-                logger.error(json.dumps({"event": "run_failure_not_saved", "run_id": str(run_id),
-                                         "stage": stage, "error_type": type(exc).__name__}))
+                log_event(logger, logging.ERROR, "run_failure_not_saved", run_id=run_id,
+                          stage=stage, error_type=type(exc).__name__)
         raise
     finally:
         await cleanup.aclose()
@@ -376,14 +375,14 @@ async def commit_run(sessions, run_id, version, result, originals):
         raise
     except Exception as exc:
         raise RunStorageError("最终入库失败，正常数据已回滚；查看本轮错误记录或应用日志") from exc
-    logger.info(json.dumps({"event": "run_finished", "run_id": str(run_id), "status": result.status}))
+    log_event(logger, logging.INFO, "run_finished", run_id=run_id, status=result.status)
     # 返回主表的当前完整资讯，与以后查询同一批次的读取方式一致。
     try:
         saved = await load_run(sessions, run_id)
         if saved is not None:
             return saved.model_copy(update={"errors": result.errors})
     except Exception:
-        logger.warning(json.dumps({"event": "committed_result_read_failed", "run_id": str(run_id)}))
+        log_event(logger, logging.WARNING, "committed_result_read_failed", run_id=run_id)
     return result.model_copy(update={
         "outcomes": [outcome for outcome in result.outcomes if outcome.status != "excluded"],
     })

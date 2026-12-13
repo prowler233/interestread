@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, SecretStr, computed_field, fi
 from src.tracing import trace_id as run_trace_id
 
 from config.filter_settings import KeywordSettings
-from src.db.failures import ProcessingError
+from src.db.failures import ErrorRead
 from src.news.collect import CollectionResult
 from src.news.filter import FilterOutcome
 
@@ -259,16 +259,10 @@ class Page[T](BaseModel):
     limit: int
     offset: int
 
-class ErrorRead(ProcessingError):
-    id: UUID
-    run_id: UUID
-    occurred_at: datetime
-
-
 class PipelineResult(BaseModel):
     run_id: UUID
     status: Literal["success", "partial", "failed", "cancelled"]
     collection: CollectionResult
     outcomes: list[FilterOutcome] = Field(default_factory=list)
-    errors: list[ProcessingError] = Field(default_factory=list)
+    errors: list[ErrorRead] = Field(default_factory=list)
     summary: dict = Field(default_factory=dict)

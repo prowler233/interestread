@@ -1,10 +1,11 @@
 """任务生命周期、执行权、结果查询及可靠投递记录；资讯查询由 news_service 提供。"""
 import asyncio
+import logging
 from time import time_ns
-from src.tracing import span, trace
+from src.tracing import log_event, span, trace
 from contextlib import asynccontextmanager, suppress
 from datetime import timedelta
-from uuid import NAMESPACE_URL, uuid4, uuid5
+from uuid import uuid4
 
 from sqlalchemy import func, or_, select, update, text
 from pydantic import BaseModel
@@ -15,7 +16,7 @@ from src.db.tables import (
     analysis_model_calls, analysis_sessions, analysis_tool_calls,
     processing_errors, processing_runs, task_outbox,
 )
-from src.db.failures import ProcessingError, errors_for, insert_failure, list_failures
+from src.db.failures import ProcessingError, errors_for, failure_context, insert_failure, list_failures
 from src.news.collect import CollectionFailure, CollectionResult, CollectionSourceResult
 from src.schemas import PipelineResult
 from src.service.news_service import load_filter_outcomes, load_kept_news
@@ -102,12 +103,10 @@ async def cancel_run(sessions, run_id, *, owner_id=None):
             processing_runs.c.id == run_id, processing_runs.c.owner_id == owner_id).with_for_update())).mappings().one_or_none()
         if not row or row["status"] not in ("queued", "running"):
             return False
-        error = ProcessingError(stage="run", error_type="Cancelled",
-                                reason="用户取消本轮处理", key="external_cancel")
-        await insert_failure(session, run_id, error, occurred_at=now(),
-                             error_id=uuid5(NAMESPACE_URL, f"{run_id}:external_cancel"))
-        await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
-            status="cancelled", finished_at=now(), execution_version=row["execution_version"] + 1))
+        with span("api.cancel", run_id=run_id, kind=trace.SpanKind.SERVER):
+            log_event(logging.getLogger(__name__), logging.INFO, "cancel_requested", run_id=run_id)
+            await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
+                status="cancelled", finished_at=now(), execution_version=row["execution_version"] + 1))
         await session.execute(update(analysis_sessions).where(analysis_sessions.c.run_id == run_id).values(
             status="cancelled", finished_at=now(), termination_reason="user_cancelled"))
         analysis_ids = select(analysis_sessions.c.id).where(analysis_sessions.c.run_id == run_id)
@@ -210,7 +209,7 @@ async def fail_unclaimed(sessions, run_id, error_type, *, expected_version):
             return
         error = ProcessingError(stage="run", error_type=error_type,
             reason="后台执行未能开始，请检查服务配置后恢复任务", key="worker_start")
-        await insert_failure(session, run_id, error, occurred_at=now(), error_id=uuid4())
+        await insert_failure(session, failure_context(run_id, error))
         await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
             status="failed", finished_at=now(), execution_version=row["execution_version"] + 1))
 
@@ -336,7 +335,8 @@ async def reconcile_runs(sessions, settings):
                 error = ProcessingError(stage="run", error_type=error_type,
                     reason="等待领取超时" if timed_out else "任务投递尝试次数已耗尽",
                     attempts=row["dispatch_attempts"] or 0, key="dispatch_policy")
-                await insert_failure(session, row["id"], error, occurred_at=timestamp)
+                with span("outbox.exhausted", run_id=row["id"]):
+                    await insert_failure(session, failure_context(row["id"], error))
                 await session.execute(update(processing_runs).where(processing_runs.c.id == row["id"]).values(
                     status="failed", finished_at=timestamp, execution_version=row["execution_version"] + 1))
                 await session.execute(update(analysis_sessions).where(

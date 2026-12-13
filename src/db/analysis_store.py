@@ -529,8 +529,8 @@ class AnalysisStore:
                                      if key in ids]}))
             await self.message(session, "event", {"type": "analysis_end", "status": status, "reason": reason})
         current = trace.get_current_span()
-        current.set_attribute("run.status", status)
         if status == "failed":
+            current.set_attribute("error.type", "AnalysisFailed")
             current.set_status(trace.StatusCode.ERROR)
 
     async def retain_candidate_evidence(self, items, *, library_ids=(), origin="collected",

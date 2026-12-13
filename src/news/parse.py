@@ -4,6 +4,7 @@
 import calendar
 import json
 import logging
+from src.tracing import log_event
 from collections import Counter
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -134,13 +135,14 @@ def _normalize(
         stats.examined_count += 1
         if not isinstance(entry, dict):
             stats.reject("invalid_entry", position=position)
-            logger.warning("来源 %s 第 %d 条已跳过：条目应为对象", source.id, position)
+            log_event(logger, logging.WARNING, "invalid_item_type", source_id=source.id, position=position)
             continue
         try:
             row = read_fields(entry, position)
         except (ValueError, TypeError, AttributeError, AssertionError) as exc:
             stats.reject("invalid_fields", position=position)
-            logger.warning("来源 %s 第 %d 条无法读取（%s）", source.id, position, type(exc).__name__)
+            log_event(logger, logging.WARNING, "item_read_failed", source_id=source.id, position=position,
+                      error_type=type(exc).__name__)
             continue
 
         url = row.get("url")
@@ -173,7 +175,8 @@ def _normalize(
         except ValidationError as exc:
             fields = [str(error["loc"][0]) for error in exc.errors(include_input=False)]
             stats.reject(*(f"invalid_{field}" for field in fields), position=position)
-            logger.warning("来源 %s 第 %d 条已跳过：缺少或无效字段 %s", source.id, position, "、".join(fields))
+            log_event(logger, logging.WARNING, "invalid_item_fields", source_id=source.id, position=position,
+                      fields=list(fields))
             continue
 
         invalid = [field for field in ("source_excerpt", "content", "author")
@@ -183,7 +186,8 @@ def _normalize(
         if raw_date not in (None, "") and published_at is None:
             invalid.append("published_at")
         if invalid:
-            logger.warning("来源 %s 第 %d 条可选字段无效，已留空：%s", source.id, position, "、".join(invalid))
+            log_event(logger, logging.WARNING, "invalid_optional_fields", source_id=source.id, position=position,
+                      fields=list(invalid))
         items.append(item)
         if len(items) >= source.limit:
             break
@@ -219,7 +223,7 @@ def parse_feed(source: Source, payload: bytes, base_url: str, *, stats: ParseSta
     if not feed.get("version") or (feed.get("bozo") and not feed.entries):
         raise SourceError("无法解析 RSS 或 Atom 订阅")
     if feed.get("bozo"):
-        logger.warning("来源 %s 的订阅格式异常，继续处理可读条目", source.id)
+        log_event(logger, logging.WARNING, "feed_format_warning", source_id=source.id)
     return _normalize(source, "feed", feed.entries, _xml_feed_fields, base_url=base_url, stats=stats)
 
 
