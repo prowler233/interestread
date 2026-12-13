@@ -1,5 +1,7 @@
 """使用隔离 PostgreSQL 模式验证账户、会话和个人配置边界。"""
 import asyncio
+import os
+from unittest.mock import patch
 import unittest
 from datetime import timedelta
 from pathlib import Path
@@ -41,6 +43,7 @@ class AccountUnitTests(unittest.TestCase):
 class AccountDatabaseFixture(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.schema = "test_accounts_" + uuid4().hex
+        self.enterContext(patch.dict(os.environ, {"TASK_QUEUE_NAME": self.schema}))
         url = DatabaseSettings().sqlalchemy_url()
         self.admin = create_async_engine(url)
         async with self.admin.begin() as connection:
@@ -82,6 +85,54 @@ class AccountDatabaseFixture(unittest.IsolatedAsyncioTestCase):
 
 
 class AccountPostgresTests(AccountDatabaseFixture):
+    async def test_browser_and_password_rotation(self):
+        self.settings.public_mode = True
+        self.client.base_url = "https://test"
+        await self.register()
+        old = self.headers(await self.login())
+        web = {"X-InterestRead": "web"}
+        response = await self.client.post("/api/auth/web-login", headers=web, json=self.credentials())
+        self.assertEqual(set(response.json()), {"expires_at"})
+        for flag in ("HttpOnly", "SameSite=strict", "Secure", "__Host-ir_session"):
+            self.assertIn(flag, response.headers["set-cookie"])
+        self.assertEqual((await self.client.get("/api/me", headers=web)).status_code, 200)
+        for headers in ({}, self.headers("shared-business-key"), {**web, **self.headers("bad")}):
+            self.assertEqual((await self.client.get("/api/runs", headers=headers)).status_code, 401)
+        body = {"current_password": "wrong password", "new_password": "new strong password"}
+        self.assertEqual((await self.client.put("/api/me/password", json=body, headers=web)).status_code, 403)
+        body["current_password"] = self.credentials()["password"]
+        self.assertEqual((await self.client.put("/api/me/password", json=body, headers=web)).status_code, 204)
+        for headers in (old, web):
+            self.assertEqual((await self.client.get("/api/me", headers=headers)).status_code, 401)
+        self.assertEqual((await self.client.post("/api/auth/login", json=self.credentials())).status_code, 401)
+        self.assertEqual((await self.client.post("/api/auth/login",
+            json={"username": "alice", "password": body["new_password"]})).status_code, 200)
+
+    async def test_rate_limit_across_sessions_and_registration(self):
+        self.settings.registrations_per_hour = self.settings.requests_per_minute = 1
+        await self.register()
+        denied = await self.client.post("/api/auth/register", json=self.credentials("bob"))
+        self.assertEqual(denied.status_code, 429)
+        self.assertGreater(int(denied.headers["retry-after"]), 0)
+        first, second = await self.login(), await self.login()
+        self.assertEqual((await self.client.get("/api/me", headers=self.headers(first))).status_code, 200)
+        self.assertEqual((await self.client.get("/api/runs", headers=self.headers(second))).status_code, 429)
+        self.assertEqual((await self.client.post("/api/auth/logout", headers=self.headers(first))).status_code, 204)
+
+    async def test_login_limits_and_unavailable_redis(self):
+        self.settings.login_per_minute = 1
+        await self.register()
+        token = await self.login()
+        denied = await self.client.post("/api/auth/login", json=self.credentials())
+        self.assertEqual(denied.status_code, 429)
+        with patch("src.service.limit_service.Redis.from_url", side_effect=OSError("private details")):
+            failed = await self.client.get("/api/me", headers=self.headers(token))
+            self.assertEqual(failed.status_code, 503)
+            self.assertNotIn("private details", failed.text)
+            logged_out = await self.client.post("/api/auth/logout", headers=self.headers(token))
+            self.assertEqual(logged_out.status_code, 204)
+        self.assertEqual((await self.client.get("/api/me", headers=self.headers(token))).status_code, 401)
+
     async def test_register_login_profile_and_no_plaintext_persistence(self):
         user = await self.register("Alice")
         self.assertEqual(user["username"], "alice")

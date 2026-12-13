@@ -31,7 +31,8 @@ from src.schemas import (
     ErrorRead, FilterStatus, NewsRead, ObservationRead, Page, PipelineResult, RunAccepted,
     RunCreate, RunRead, RunStatus, AccountCredentials, SessionRead, UserPreferencesBody, UserRead, UserSettingsRead,
 )
-from src.service import account_service
+from src.service import account_service, limit_service
+from src.schemas import PasswordChange
 from src.service.evaluation_service import ReportPolicyUnavailable
 
 
@@ -42,12 +43,35 @@ bearer = HTTPBearer(auto_error=False)
 account_router = APIRouter(prefix="/api", tags=["账户"])
 
 
+def cookie_name(request):
+    return "__Host-ir_session" if request.app.state.api_settings.public_mode else "ir_session"
+
+
+def web_token(request):
+    # 仅同源前端主动携带自定义头时接受 Cookie。显式授权头优先，禁止降级。
+    if "authorization" not in request.headers and request.headers.get("x-interestread") == "web":
+        return request.cookies.get(cookie_name(request), "")
+    return ""
+
+
+async def user_session(request, token):
+    identity = await account_service.authenticate_session(request.app.state.sessions, token)
+    # 用户即使耗尽额度或 Redis 离线，仍可撤销当前会话。
+    if request.scope["endpoint"] is not logout_account:
+        await limit_service.check_rate("user", identity.user.id, request.app.state.api_settings.requests_per_minute)
+    return identity
+
+
+@account_router.get("/auth/options")
+async def auth_options(request: Request):
+    return {"registration_enabled": request.app.state.api_settings.registration_enabled}
+
+
 async def current_session(request: Request, response: Response,
                           credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]):
     response.headers["Cache-Control"] = "no-store"
     try:
-        return await account_service.authenticate_session(request.app.state.sessions,
-            credentials.credentials if credentials else "")
+        return await user_session(request, credentials.credentials if credentials else web_token(request))
     except account_service.InvalidSession:
         raise HTTPException(401, "缺少、无效或已过期的用户会话",
                             headers={"WWW-Authenticate": "Bearer", "Cache-Control": "no-store"}) from None
@@ -61,6 +85,8 @@ async def register_account(request: Request, response: Response, body: AccountCr
     response.headers["Cache-Control"] = "no-store"
     if not request.app.state.api_settings.registration_enabled:
         raise HTTPException(403, "当前未开放用户注册")
+    await limit_service.check_rate("register", request.client.host if request.client else "unknown",
+                                   request.app.state.api_settings.registrations_per_hour, 3600)
     try:
         return await account_service.register_user(request.app.state.sessions, body)
     except account_service.UsernameTaken:
@@ -70,6 +96,8 @@ async def register_account(request: Request, response: Response, body: AccountCr
 @account_router.post("/auth/login", response_model=SessionRead)
 async def login_account(request: Request, response: Response, body: AccountCredentials):
     response.headers["Cache-Control"] = "no-store"
+    await limit_service.check_rate("login", request.client.host if request.client else "unknown",
+                                   request.app.state.api_settings.login_per_minute)
     try:
         return await account_service.login(request.app.state.sessions, body,
                                           request.app.state.api_settings.session_ttl_seconds)
@@ -78,14 +106,49 @@ async def login_account(request: Request, response: Response, body: AccountCrede
                             headers={"WWW-Authenticate": "Bearer", "Cache-Control": "no-store"}) from None
 
 
+@account_router.post("/auth/web-login")
+async def web_login(request: Request, response: Response, body: AccountCredentials):
+    if request.headers.get("x-interestread") != "web":
+        raise HTTPException(403, "请使用本站登录页")
+    result = await login_account(request, response, body)
+    settings = request.app.state.api_settings
+    response.set_cookie(cookie_name(request), result["access_token"], httponly=True, samesite="strict",
+                        secure=settings.public_mode or request.url.scheme == "https",
+                        max_age=settings.session_ttl_seconds)
+    return {"expires_at": result["expires_at"]}
+
+
+def signed_out(request):
+    response = Response(status_code=204, headers={"Cache-Control": "no-store"})
+    response.delete_cookie(cookie_name(request), secure=request.app.state.api_settings.public_mode,
+                           httponly=True, samesite="strict")
+    return response
+
+
 @account_router.post("/auth/logout", status_code=204)
 async def logout_account(request: Request, identity: CurrentSession):
     await account_service.logout(request.app.state.sessions, identity)
-    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+    return signed_out(request)
+
+
+@account_router.put("/me/password", status_code=204)
+async def update_password(request: Request, body: PasswordChange, identity: CurrentSession):
+    await limit_service.check_rate("password", identity.user.id, request.app.state.api_settings.login_per_minute)
+    try:
+        await account_service.change_password(request.app.state.sessions, identity, body)
+    except account_service.InvalidSession:
+        raise HTTPException(403, "当前密码不正确或会话已失效") from None
+    return signed_out(request)
+
+
+@account_router.get("/me/usage")
+async def usage(request: Request, identity: CurrentSession):
+    return await limit_service.user_usage(request.app.state.sessions, identity.user.id, request.app.state.api_settings)
 
 
 @account_router.get("/me", response_model=UserRead)
-async def get_current_account(identity: CurrentSession):
+async def get_current_account(identity: CurrentSession, response: Response):
+    response.headers["X-Session-Expires-At"] = identity.expires_at.isoformat()
     return identity.user
 
 
@@ -149,16 +212,17 @@ async def authenticate(request: Request, response: Response,
     settings = request.app.state.api_settings
     response.headers["Cache-Control"] = "no-store"
     request.state.owner_id = None
-    if credentials is not None:
-        if settings.auth_enabled and secrets.compare_digest(
+    token = credentials.credentials if credentials else web_token(request)
+    if token:
+        if credentials and settings.auth_enabled and not settings.public_mode and secrets.compare_digest(
                 credentials.credentials.encode(), settings.key.get_secret_value().encode()):
             return
         try:
-            identity = await account_service.authenticate_session(request.app.state.sessions, credentials.credentials)
+            identity = await user_session(request, token)
         except account_service.InvalidSession:
             raise HTTPException(401, "缺少或无效的访问凭据", headers={"WWW-Authenticate": "Bearer"}) from None
         request.state.owner_id = identity.user.id
-    elif settings.auth_enabled:
+    elif settings.auth_enabled or settings.public_mode or "authorization" in request.headers or "x-interestread" in request.headers:
         raise HTTPException(401, "缺少访问凭据", headers={"WWW-Authenticate": "Bearer"})
 
 router = APIRouter(prefix="/api", dependencies=[Depends(authenticate)])
@@ -180,7 +244,8 @@ def accepted(run_id, status, *, task_type="workflow", resolved_mode="workflow"):
 @router.post("/runs", response_model=RunAccepted, status_code=202, tags=["任务"])
 async def create_run(request: Request, response: Response, body: RunCreate = RunCreate()):
     try:
-        row = await schedule_extraction(request.app.state.sessions, body, owner_id=request.state.owner_id)
+        row = await schedule_extraction(request.app.state.sessions, body, owner_id=request.state.owner_id,
+                                        limits=request.app.state.api_settings)
     except InvalidRunSettings as error:
         raise HTTPException(422, str(error)) from None
     except RunNotFound:
@@ -289,7 +354,8 @@ async def cancel(request: Request, run_id: UUID):
 
 @router.post("/runs/{run_id}/resume", response_model=RunAccepted, status_code=202, tags=["任务"])
 async def resume(request: Request, run_id: UUID):
-    state = await resume_run(request.app.state.sessions, run_id, owner_id=request.state.owner_id)
+    state = await resume_run(request.app.state.sessions, run_id, owner_id=request.state.owner_id,
+                             limits=request.app.state.api_settings)
     if state == "missing":
         raise HTTPException(404, "任务不存在")
     if state == "active":
@@ -345,7 +411,8 @@ from src.service import event_service
 @router.post("/events", status_code=202, tags=["事件"])
 async def create_event(request: Request, response: Response, body: EventCreate):
     try:
-        event_id, run_id = await event_service.create_event(request.app.state.sessions, body, owner_id=request.state.owner_id)
+        event_id, run_id = await event_service.create_event(request.app.state.sessions, body,
+            owner_id=request.state.owner_id, limits=request.app.state.api_settings)
     except NewsNotFound:
         raise HTTPException(404, "资讯不存在") from None
     except RunNotFound:
@@ -374,7 +441,7 @@ async def event_detail(request: Request, event_id: UUID):
 async def refresh_event(request: Request, event_id: UUID, body: EventRefresh = EventRefresh()):
     try:
         run_id = await event_service.refresh_event(request.app.state.sessions, event_id, body.run_id,
-                                                   owner_id=request.state.owner_id)
+            owner_id=request.state.owner_id, limits=request.app.state.api_settings)
     except event_service.EventNotFound:
         raise HTTPException(404, "事件不存在") from None
     except RunNotFound:

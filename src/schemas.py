@@ -36,6 +36,18 @@ class AccountCredentials(BaseModel):
         return value.lower()
 
 
+class PasswordChange(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    current_password: SecretStr = Field(min_length=12, max_length=256)
+    new_password: SecretStr = Field(min_length=12, max_length=256)
+
+    @model_validator(mode="after")
+    def different_password(self):
+        if self.current_password == self.new_password:
+            raise ValueError("新密码与当前密码相同")
+        return self
+
+
 class UserRead(BaseModel):
     id: UUID
     username: str
@@ -196,6 +208,7 @@ class EventRefresh(BaseModel):
     run_id: UUID | None = None
 
 class RunRead(TracedRun):
+    event_id: UUID | None = None
     task_type: ExecutionMode
     resolved_mode: ResolvedMode
     status: RunStatus

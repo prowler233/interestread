@@ -7,11 +7,12 @@ from contextlib import asynccontextmanager, suppress
 from datetime import timedelta
 from uuid import uuid4
 
-from sqlalchemy import func, or_, select, update, text
+from sqlalchemy import case, func, or_, select, update, text
 from pydantic import BaseModel
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from src.db.database import ExecutionLost, fetch_page, guard, now
+from src.service.limit_service import check_admission
 from src.db.tables import (
     analysis_model_calls, analysis_sessions, analysis_tool_calls,
     processing_errors, processing_runs, task_outbox,
@@ -141,7 +142,7 @@ async def load_run(sessions, run_id):
         errors=await errors_for(sessions, run_id), summary=run["summary"])
 
 
-async def submit_run(sessions, snapshot, run_id=None, *, owner_id=None):
+async def submit_run(sessions, snapshot, run_id=None, *, owner_id=None, limits=None):
     started = time_ns()
     run_id = run_id or uuid4()
     async with sessions.begin() as session:
@@ -152,6 +153,7 @@ async def submit_run(sessions, snapshot, run_id=None, *, owner_id=None):
             config_snapshot=snapshot, summary={}
         ).on_conflict_do_nothing().returning(processing_runs.c.id))).scalar_one_or_none()
         if created is not None:
+            await check_admission(session, owner_id, limits)
             await session.execute(pg_insert(task_outbox).values(
                 run_id=run_id, available_at=timestamp, pending_since=timestamp, dispatch_count=0))
         else:
@@ -164,7 +166,7 @@ async def submit_run(sessions, snapshot, run_id=None, *, owner_id=None):
             pass
     return run_id
 
-async def resume_run(sessions, run_id, *, owner_id=None):
+async def resume_run(sessions, run_id, *, owner_id=None, limits=None):
     started = time_ns()
     async with sessions.begin() as session:
         row = (await session.execute(select(processing_runs).where(
@@ -191,6 +193,7 @@ async def resume_run(sessions, run_id, *, owner_id=None):
         await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
             status="queued", finished_at=None, lease_expires_at=timestamp,
             execution_version=row["execution_version"] + 1))
+        await check_admission(session, owner_id, limits, resumed=True)
         await session.execute(pg_insert(task_outbox).values(
             run_id=run_id, available_at=timestamp, pending_since=timestamp, dispatch_count=0
         ).on_conflict_do_update(index_elements=[task_outbox.c.run_id], set_={
@@ -219,6 +222,8 @@ def _run_query():
         processing_errors.c.run_id == processing_runs.c.id).correlate(processing_runs).scalar_subquery()
     return select(
         processing_runs, count.label("error_count"),
+        case((processing_runs.c.config_snapshot["kind"].astext == "event_refresh",
+              processing_runs.c.config_snapshot["event_id"].astext)).label("event_id"),
         func.coalesce(processing_runs.c.config_snapshot["execution"]["task_type"].astext,
                       "workflow").label("task_type"),
         func.coalesce(processing_runs.c.config_snapshot["execution"]["resolved_mode"].astext,

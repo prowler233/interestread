@@ -45,11 +45,12 @@ async def load_news_item(session: AsyncSession, news_item_id: UUID, *, owner_id=
 
 
 async def find_news_url(sessions, url, *, owner_id=None):
-    """只在当前用户范围内按 URL 查找可复用的最新资讯。"""
+    """同一用户同一 URL 可能有多个标题，优先取有正文的最新资讯。"""
     async with sessions() as session:
         row = (await session.execute(select(news_items).where(
             news_items.c.owner_id == owner_id, news_items.c.url == url
-        ).order_by(news_items.c.last_seen_at.desc(), news_items.c.id).limit(1))).mappings().one_or_none()
+        ).order_by(news_items.c.content.op("~")(r"\S").desc(),
+                   news_items.c.last_seen_at.desc(), news_items.c.id).limit(1))).mappings().one_or_none()
         return dict(row) if row is not None else None
 
 

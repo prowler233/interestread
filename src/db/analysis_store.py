@@ -543,10 +543,14 @@ class AnalysisStore:
             for item in items:
                 key = str(item_identity(item, self.owner_id))
                 saved = dict(evidence.get(key, {"title": item.title, "url": str(item.url), "texts": []}))
+                # Redis 补齐空快照后冻结正文，缓存过期仍可继续分段读取。
+                fills_empty = content_request_key and item.content.strip() and not any(
+                    (saved.get(field) or {}).get("content", "").strip()
+                    for field in ("library_snapshot", "snapshot"))
                 if key in library_ids:
                     # 检索库内资讯只冻结读取内容；不生成采集观察，也不覆盖本轮真实采集快照。
                     saved["library_snapshot"] = item.model_dump(mode="json")
-                elif origin == "collected" or (not saved.get("snapshot") and
+                elif origin == "collected" or fills_empty or (not saved.get("snapshot") and
                         (origin == "candidate" or not saved.get("library_snapshot"))):
                     saved["snapshot"] = item.model_dump(mode="json")
                     saved.pop("library_snapshot", None)

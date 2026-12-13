@@ -2,6 +2,22 @@
 
 现有流程已经接入 FastAPI：HTTP 接口提交任务，PostgreSQL 保存状态和配置快照，Redis/Celery 唤醒独立 worker 执行原有六步流程。
 
+## Vue 个人工作台
+
+前端在 `frontend/`，使用 Vue 3、TypeScript 和 Vite。在 WSL 安装 Node.js 24 和 npm 后，首次部署或更新前端时从项目根目录执行以下命令。
+
+```bash
+npm --prefix frontend ci
+npm --prefix frontend run build
+uv run uvicorn src.main:app --host 127.0.0.1 --port 8000
+```
+
+访问 [个人工作台](http://127.0.0.1:8000/)。注册默认关闭，首次使用可按下文创建账户。执行任务还需启动投递器和 Celery worker。仅部署 API 时可跳过构建，此时根路径返回 503。独立构建时请将整个 `frontend/dist/` 随后端部署到同一相对路径。
+
+开发时可另开终端运行 `npm --prefix frontend run dev`，Vite 将 `/api` 转发到本机 8000 端口。生产使用同源 HTTPS 和 `API_PUBLIC_MODE=true`。不要将个人密钥、数据库连接或服务端环境文件放进前端目录。
+
+工作台显示任务配额和分页记录，页面可见且有活动任务时每 15 秒刷新。资讯库支持搜索已保留资讯、阅读正文并创建事件。事件追踪显示分来源的去重资讯数、事实时间线和原文链接。手动规则要求至少两个不同的原文短语。刷新事件会创建独立任务，可从工作台返回对应事件。
+
 ## 任务追踪与 Jaeger
 
 在项目根目录启动追踪容器。API、投递器和 Celery 仍按下节启动，三者使用相同的服务器环境设置。
@@ -188,7 +204,22 @@ Agent 的采集工具直接由现有来源配置和授权规则生成，不维�
 
 #### 云端存储与全局规则
 
-面向多人部署时开启 `API_AUTH_ENABLED=true`，在服务器环境中提供独立的共享密钥和用户凭据加密主密钥。共享密钥只供系统任务使用，不分发给个人。首次启动 API 自动迁移到 `20261213_19`。多实例使用相同的服务器配置文件和 PostgreSQL 数据库。
+面向公网的实例设置 `API_PUBLIC_MODE=true`，通过 HTTPS 访问根路径 `/`。该模式优先于 `API_AUTH_ENABLED`，业务接口仅接受用户会话，匿名和共享 API Key 都无法访问系统任务。内部系统接口如有需要，单独运行在受限网络，开启 `API_AUTH_ENABLED=true` 并设置独立的 `API_KEY`。首次启动 API 自动迁移到 `20261213_19`。多个实例共用服务器配置、PostgreSQL、Redis、队列名和同一份受保护的 `USER_CREDENTIALS_ENCRYPTION_KEY`。
+
+#### 个人工作台
+
+- 默认关闭注册。可由管理员创建账户，或设置 `API_REGISTRATION_ENABLED=true` 开放注册。通过可信反向代理提供 HTTPS，仅信任来自该代理的客户端地址头。避免在代理日志中记录 Cookie、授权头和请求正文。
+- 登录页调用 `POST /api/auth/web-login`，公开模式使用 Secure、HttpOnly、SameSite=Strict 的主机 Cookie。同源网页请求使用 `X-InterestRead: web`。原有 API 客户端继续使用 Bearer。退出只撤销当前会话，`PUT /api/me/password` 验证当前密码，成功后撤销全部会话。
+- 在个人设置中选择 Workflow 来源和关键词。通知邮箱仅保存地址。分析和搜索密钥分别加密，服务商和模型可在创建 Agent 任务时选择。工作台分页显示任务记录，可下载成功任务的离线报告或采集结果。
+- `GET /api/me/usage` 返回当前用量。任务与投递在同一事务内校验，超额返回 HTTP 429 和 `Retry-After`。补采使用原有 Agent 预算。Redis 限流不可用时受保护的请求返回 503，仍可退出。
+
+| 环境变量 | 默认值 | 计数范围 |
+| --- | ---: | --- |
+| API_ACTIVE_RUNS | 3 | 每人排队中和运行中任务合计，包括事件刷新和恢复 |
+| API_DAILY_RUNS | 50 | 每人每日新任务，UTC 零点重置，重复提交同一 ID 和恢复不重复计数 |
+| API_REQUESTS_PER_MINUTE | 120 | 每账户所有设备共享，退出除外 |
+| API_LOGIN_PER_MINUTE | 10 | 登录按 IP，改密按账户，分别计数 |
+| API_REGISTRATIONS_PER_HOUR | 5 | 每 IP 注册请求 |
 
 | 管理范围 | 持久化位置 | 修改方式 |
 | --- | --- | --- |
@@ -494,7 +525,7 @@ uv run python -m src.manage create-user --username alice --migrate
 
 `GET /api/runs/{run_id}/result` 返回 `presentation`，含经过校验的组件和服务端冻结的数据集、样本量、口径、时区及逐项来源。HTML 报告用固定前端注册表动态生成 SVG/数据表，默认展示可视化，三行结论和原文按需展开。禁用脚本时仍可看数据表。仅允许应用内固定脚本的 CSP 哈希，无外部库、字体或网络依赖。图表使用的资料与文字实际引用共同进入最终 sources。
 
-最终展示数据复用任务 summary JSON，追踪过期后仍可展示已冻结结果。旧任务沿用原工具快照，也可查看基于最终引用的概览。个人复核另存于 report_reviews。完整业务 Web 前端仍待实现，圈层语义分类、传播分析和真实模型自主选图质量尚未验收。
+最终展示数据复用任务 summary JSON，追踪过期后仍可展示已冻结结果。旧任务沿用原工具快照，也可查看基于最终引用的概览。个人复核另存于 report_reviews。工作台可下载离线报告，自动订阅、圈层语义分类、传播分析和真实模型自主选图质量尚未验收。
 
 账户与个人配置使用 PostgreSQL 保存。迁移 `20261201_13` 新增 `users`、`user_sessions`、`user_preferences`；`20261201_14` 为任务、资讯和事件增加 `owner_id`。已有数据的归属为空，保留在独立系统范围，不自动分配给新注册用户。API 启动自动迁移，也可执行 `uv run alembic upgrade head`。存在个人业务数据时，新迁移禁止降级移除隔离字段，避免把个人数据变为共享数据。
 
@@ -736,6 +767,30 @@ news_items 在各用户范围内保存当前完整资讯，同一范围内不同
 summary.execution 提供实际批次数、筛选峰值并发，以及首次开始筛选、采集全部完成、筛选全部完成的相对耗时。它们可用于检查采集和筛选是否确实重叠执行。
 
 ## 重复执行、取消和恢复
+
+### 事件创建与刷新
+
+复用已设置 `base_url` 和认证头的 `httpx.AsyncClient`。每次新操作分配一个 `run_id`，遇到传输异常或 HTTP 502、503、504 时自动用原请求重试一次。需要跨进程重试时，提交前保存本次操作的 ID 和参数。
+
+```python
+from uuid import UUID, uuid4
+from src.event_client import EventClient
+from src.schemas import EventCreate
+
+events = EventClient(http)
+creation = EventCreate(news_item_id=news_id, run_id=uuid4())
+created = await events.create(creation)
+refresh_id = uuid4()
+result = await events.refresh(UUID(created["event_id"]), run_id=refresh_id)
+```
+
+直接调用 `POST /api/events` 或 `POST /api/events/{event_id}/refresh` 时，把同一次操作的 `run_id` 放进每次请求的 JSON。省略时服务端每次分配新 ID。用户主动发起下一次刷新时应换新 ID。
+
+### 正文复用
+
+`fetch_news_content` 的 `content_v2` 默认先查本人 SQL 资讯，按 URL 查询时优先取有正文的最新记录。未命中正文再查本次会话的 Redis 候选和证据快照。均无正文时才尝试授权来源。显式 `refresh=true` 可主动补取，同一调用中断后继续复用已保存的结果。
+
+### Agent 执行与恢复
 
 新建 Agent 任务采用 Plan-and-Execute + DAG + ReAct + Reflection + Replanning。
 Planner 提交任务描述、完成条件和依赖；Plan Manager 校验无环依赖，按计划顺序串行领取依赖已完成的任务。

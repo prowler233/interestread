@@ -111,7 +111,7 @@ def prepare_run(body, preferences=None, *, owner_id=None):
     return snapshot
 
 
-async def schedule_extraction(sessions, body, *, owner_id=None):
+async def schedule_extraction(sessions, body, *, owner_id=None, limits=None):
     if body.run_id is not None:
         existing = await get_run_record(sessions, body.run_id, owner_id=owner_id)
         if existing is not None:
@@ -134,7 +134,7 @@ async def schedule_extraction(sessions, body, *, owner_id=None):
         if isinstance(exc, CredentialUnavailable):
             raise InvalidRunSettings(str(exc)) from None
         raise InvalidRunSettings("任务配置无效，请检查服务器模型目录、来源和个人凭据。") from None
-    run_id = await submit_run(sessions, snapshot, body.run_id, owner_id=owner_id)
+    run_id = await submit_run(sessions, snapshot, body.run_id, owner_id=owner_id, limits=limits)
     return await require_run(sessions, run_id, owner_id=owner_id)
 
 

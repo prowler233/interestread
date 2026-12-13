@@ -32,7 +32,8 @@ class EventConflict(ValueError):
     pass
 
 
-async def enqueue(session, event, run_id=None):
+async def enqueue(session, event, run_id=None, *, limits=None):
+    from src.service.limit_service import check_admission
     run_id = run_id or uuid4()
     snapshot = {"kind": "event_refresh", "event_id": str(event["id"]), **event["settings"]}
     timestamp = now()
@@ -41,6 +42,7 @@ async def enqueue(session, event, run_id=None):
         config_snapshot=snapshot, summary={}).on_conflict_do_nothing().returning(
             processing_runs.c.id))).scalar_one_or_none()
     if created:
+        await check_admission(session, event["owner_id"], limits)
         with span("api.event.enqueue", run_id=run_id, root=True, kind=trace.SpanKind.SERVER):
             await session.execute(insert(task_outbox).values(run_id=run_id, available_at=timestamp,
                 pending_since=timestamp, dispatch_count=0))
@@ -54,7 +56,7 @@ async def enqueue(session, event, run_id=None):
     return run_id
 
 
-async def create_event(sessions, body, ai_settings=None, *, owner_id=None):
+async def create_event(sessions, body, ai_settings=None, *, owner_id=None, limits=None):
     settings = {"mode": body.mode, "expected_sources": body.expected_sources,
                 "max_candidates": body.max_candidates, "deadline_seconds": body.deadline_seconds}
     if body.mode == "ai":
@@ -85,17 +87,17 @@ async def create_event(sessions, body, ai_settings=None, *, owner_id=None):
         event = (await session.execute(select(events).where(events.c.id == event_id))).mappings().one()
         if event["settings"] != settings or (identity and event["identity"] != identity):
             raise EventConflict("种子已创建事件，请使用已有事件刷新")
-        run_id = await enqueue(session, event, body.run_id)
+        run_id = await enqueue(session, event, body.run_id, limits=limits)
     return event_id, run_id
 
 
-async def refresh_event(sessions, event_id, run_id=None, *, owner_id=None):
+async def refresh_event(sessions, event_id, run_id=None, *, owner_id=None, limits=None):
     async with sessions.begin() as session:
         event = (await session.execute(select(events).where(events.c.id == event_id,
             events.c.owner_id == owner_id))).mappings().one_or_none()
         if not event:
             raise EventNotFound(event_id)
-        return await enqueue(session, event, run_id)
+        return await enqueue(session, event, run_id, limits=limits)
 
 
 async def list_events(sessions, limit, offset, *, query=None, owner_id=None):

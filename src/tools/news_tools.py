@@ -183,7 +183,11 @@ class NewsTools(ToolRegistry):
         for key, value in state["evidence"].items():
             snapshot = value.get("library_snapshot") or value.get("snapshot")
             if snapshot and (not for_search or value.get("snapshot")):
-                items[key] = NewsItem.model_validate(snapshot)
+                item = NewsItem.model_validate(snapshot)
+                if not item.content.strip() and value.get("snapshot"):
+                    item = NewsItem.model_validate(value["snapshot"])
+                if key not in items or item.content.strip() or not items[key].content.strip():
+                    items[key] = item
         return items, available
 
     async def news_row(self, news_item_id):

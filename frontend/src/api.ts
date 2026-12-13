@@ -1,0 +1,164 @@
+import { ref } from "vue";
+
+export type User = { id: string; username: string; created_at: string };
+export type Page<T> = { items: T[]; total: number };
+export type Key = {
+  purpose: "analysis" | "search";
+  provider: string;
+  updated_at: string;
+};
+export type Settings = {
+  effective: {
+    default_task_type: "agent" | "workflow";
+    keyword: { include: string[]; exclude: string[] };
+    source_ids: string[];
+    notification_email: string | null;
+  };
+  sources: {
+    id: string;
+    name: string;
+    channel: string;
+    enabled: boolean;
+    authorized: boolean;
+    unavailable_reason: string | null;
+  }[];
+  server: {
+    credentials: Key[];
+    llm: {
+      providers: { provider: string; models: string[] }[];
+      search: { provider: string; enabled: boolean };
+    };
+  };
+};
+export const user = ref<User>();
+export const settings = ref<Settings>();
+export const notice = ref({ text: "", error: false });
+let hide: number;
+export function notify(text: string, error = false) {
+  clearTimeout(hide);
+  notice.value = { text, error };
+  hide = window.setTimeout(() => (notice.value.text = ""), 5500);
+}
+const channel =
+  "BroadcastChannel" in window
+    ? new BroadcastChannel("interestread-session")
+    : null;
+if (channel) channel.onmessage = () => location.replace("/");
+window.addEventListener("pageshow", (e) => {
+  if (e.persisted) location.reload();
+});
+export function signedOut() {
+  channel?.postMessage("changed");
+  location.replace("/");
+}
+export class HttpError extends Error {
+  constructor(
+    public status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+async function request(path: string, method: string, data?: unknown) {
+  const headers: Record<string, string> = { "X-InterestRead": "web" };
+  if (data) headers["Content-Type"] = "application/json";
+  const response = await fetch("/api" + path, {
+    method,
+    headers,
+    credentials: "same-origin",
+    cache: "no-store",
+    body: data ? JSON.stringify(data) : undefined,
+    signal: AbortSignal.timeout(30000),
+  });
+  if (!response.ok) {
+    if (response.status === 401 && user.value) signedOut();
+    const { detail } = await response.json().catch(() => ({}));
+    const retry = response.headers.get("Retry-After");
+    throw new HttpError(
+      response.status,
+      (typeof detail === "string" ? detail : "请检查输入内容或稍后重试") +
+        (retry ? "（" + retry + " 秒后可重试）" : ""),
+    );
+  }
+  return response;
+}
+export async function api<T = void>(
+  path: string,
+  method = "GET",
+  body?: unknown,
+): Promise<T> {
+  const r = await request(path, method, body);
+  if (r.status === 204) return undefined as T;
+  return r.json();
+}
+export async function session() {
+  try {
+    const r = await request("/me", "GET");
+    user.value = await r.json();
+    const ms =
+      Date.parse(r.headers.get("X-Session-Expires-At") || "") -
+      Date.parse(r.headers.get("Date") || "");
+    if (Number.isFinite(ms))
+      setTimeout(
+        () => location.reload(),
+        Math.min(2147483647, Math.max(1000, ms + 1000)),
+      );
+  } catch (e) {
+    if (!(e instanceof HttpError && e.status === 401)) throw e;
+  }
+}
+export async function login(body: { username: string; password: string }) {
+  await api("/auth/web-login", "POST", body);
+  await session();
+  if (!user.value) throw Error("会话未保存，请使用 HTTPS 并允许本站 Cookie");
+  channel?.postMessage("changed");
+}
+export async function loadSettings() {
+  settings.value = await api<Settings>("/me/settings");
+}
+export async function download(id: string, report: boolean) {
+  const r = await request(
+    "/runs/" + id + (report ? "/report?download=true" : "/result"),
+    "GET",
+  );
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(await r.blob());
+  a.download = id + (report ? ".html" : ".json");
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+}
+
+// 同一操作的响应丢失时复用原任务 ID，明确成功后才为下一次操作生成新 ID。
+const pending = new Map<string, string>();
+export async function submit(path: string, body: object) {
+  const key = JSON.stringify([path, body]);
+  const run_id = pending.get(key) ?? crypto.randomUUID();
+  pending.set(key, run_id);
+  try {
+    const result = await api<{ run_id: string; event_id?: string }>(
+      path,
+      "POST",
+      { ...body, run_id },
+    );
+    pending.delete(key);
+    return result;
+  } catch (e) {
+    if (e instanceof HttpError && e.status < 500 && e.status !== 408)
+      pending.delete(key);
+    throw e;
+  }
+}
+export function website(url: string) {
+  try {
+    const u = new URL(url);
+    if (["https:", "http:"].includes(u.protocol) && !u.username && !u.password)
+      return u.href;
+  } catch {}
+}
+export const date = (iso: string) =>
+  new Date(iso).toLocaleString("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });

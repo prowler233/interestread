@@ -22,6 +22,8 @@ from src.db.database import ExecutionLost, now
 from src.db.save_run_results import save_collected_news
 from src.db.tables import processing_runs, task_outbox
 from src.events.extract_event import Identity
+from src.event_client import EventClient
+from src.schemas import EventCreate
 from src.news.enrich import item_identity
 from src.news.filter import FilterOutcome, load_filter_settings
 from src.news.parse import NewsItem
@@ -172,6 +174,58 @@ class MultiUserTests(AccountDatabaseFixture):
         self.assertEqual(len([s for s in agent_snapshot["analysis"]["collection"]["RAJ"]["feeds"] if s["enabled"]]), 2)
         self.assertFalse(agent_snapshot["analysis"]["collection"]["platforms"]["enabled"])
         self.assertEqual((await self.client.post("/api/runs", json={}, headers=self.ah)).status_code, 422)
+
+    async def test_event_client_retries_after_commit_once_per_action(self):
+        self.settings.active_runs = 4  # 一条种子任务和三次独立操作。
+        news_id, *_ = await self.seed(self.aid)
+        body = EventCreate(news_item_id=news_id, mode="rules", identity=Identity(
+            subject="Nova", action="battery recall", anchors=["Nova", "battery recall"],
+            description="Nova battery recall", excluded_anchors=[]))
+        submitted = []
+
+        async def deliver(request):
+            response = await self.client.post(request.url.path, content=request.content,
+                                              headers={**self.ah, "Content-Type": "application/json"})
+            self.assertEqual(response.status_code, 202, response.text)
+            submitted.append(response.json()["run_id"])
+            if len(submitted) == 1:
+                raise httpx.ReadTimeout("提交成功后响应丢失", request=request)
+            if len(submitted) == 3:
+                return httpx.Response(504)
+            return httpx.Response(202, json=response.json())
+
+        async with httpx.AsyncClient(base_url="http://test", transport=httpx.MockTransport(deliver)) as http:
+            client = EventClient(http)
+            created = await client.create(body)
+            event_id = UUID(created["event_id"])
+            refreshed = await client.refresh(event_id)
+            again = await client.refresh(event_id)
+            await client.refresh(event_id, run_id=UUID(again["run_id"]))
+        ids = [created["run_id"], refreshed["run_id"], again["run_id"]]
+        listing = (await self.client.get("/api/runs", headers=self.ah)).json()["items"]
+        self.assertCountEqual([r["run_id"] for r in listing if r["event_id"] == str(event_id)], ids)
+        self.assertEqual(submitted, [key for key in ids for _ in range(2)])
+        self.assertEqual(len(set(ids)), 3)
+        async with self.sessions() as session:
+            actual = (await session.scalars(select(task_outbox.c.run_id).where(
+                task_outbox.c.run_id.in_([UUID(key) for key in ids])))).all()
+            self.assertCountEqual(actual, [UUID(key) for key in ids])
+
+    async def test_user_limits_are_atomic_and_idempotent(self):
+        self.settings.active_runs = self.settings.daily_runs = 1
+        replies = await asyncio.gather(*(self.client.post("/api/runs", headers=self.ah,
+            json={"run_id": str(uuid4())}) for _ in range(4)))
+        self.assertEqual(sorted(r.status_code for r in replies), [202, 429, 429, 429])
+        run_id = next(r.json()["run_id"] for r in replies if r.status_code == 202)
+        self.assertEqual(str(await self.new_run(run_id=run_id)), run_id)
+        self.assertEqual((await self.client.get("/api/me/usage", headers=self.ah)).json()["today"], 1)
+        async with self.sessions() as session:
+            self.assertEqual(await session.scalar(select(func.count()).select_from(task_outbox)), 1)
+        await self.new_run(self.bh)
+        self.settings.daily_runs = 2
+        blocked = await self.client.post("/api/runs", headers=self.ah, json={})
+        self.assertEqual(blocked.status_code, 429)
+        self.assertEqual(blocked.headers["Retry-After"], "5")
 
     async def test_news_and_event_tools_cannot_read_other_users_or_system_evidence(self):
         aid, _, _, _ = await self.seed(self.aid)

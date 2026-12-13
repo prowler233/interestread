@@ -15,7 +15,7 @@ from src.news.enrich import item_identity
 from src.news.collect import read_opencli_web, read_platform_detail
 from config.crawl_settings import CrawlSettings
 from src.service.source_service import executable_crawl, snapshot_crawl
-from src.service.news_service import find_news_url
+from src.service.news_service import NewsNotFound, find_news_url, load_news_item
 
 
 class PageContent(BaseModel):
@@ -106,6 +106,36 @@ class ContentService:
                 "content_length": len(item.content), "has_more": len(item.content) > 3000,
                 "scope": "已取得的公开网页正文，可能不完整；不绕过登录或站点限制。"}
 
+    async def _resolve_item(self, args):
+        """按本人资讯、会话候选、空正文目标的顺序解析，保留实际来源身份。"""
+        store = self.store
+        if args.news_item_id is not None:
+            async with store.sessions() as session:
+                row = await load_news_item(session, args.news_item_id, owner_id=store.owner_id)
+        else:
+            public_url(args.url)
+            row = await find_news_url(store.sessions, str(args.url), owner_id=store.owner_id)
+        if row:
+            library = NewsItem.model_validate({**row, "source": row["source_id"]})
+            if args.refresh or library.content.strip():
+                return library, {str(row["id"])}
+
+        candidates = await NewsTools(store.sessions, store, owner_id=store.owner_id).candidate_items()
+        if args.news_item_id is not None:
+            candidate = candidates.get(str(args.news_item_id))
+        else:
+            candidate = max((item for item in candidates.values() if item.url == args.url),
+                            key=lambda item: bool(item.content.strip()), default=None)
+        if candidate and candidate.content.strip():
+            return candidate, set()
+        if row:
+            return library, {str(row["id"])}
+        if candidate:
+            return candidate, set()
+        if args.news_item_id is not None:
+            raise NewsNotFound(args.news_item_id)
+        return NewsItem(channel="web", source="public-page", title=str(args.url), url=args.url), set()
+
     async def fetch(self, args, context):
         """按任务协议保持恢复语义，新增任务按 URL 选择授权详情或公开网页读取。"""
         store = self.store
@@ -122,23 +152,7 @@ class ContentService:
             completed = evidence.get("content_fetch_results", {}).get(context.idempotency_key)
             if completed is not None:
                 return completed
-        tools = NewsTools(store.sessions, store, owner_id=store.owner_id)
-        library_ids = set()
-        if args.news_item_id is not None:
-            row = await tools.news_row(args.news_item_id)
-            if "source_id" in row:
-                library_ids.add(str(args.news_item_id))
-            item = NewsItem.model_validate({**row, "source": row.get("source_id", row.get("source"))})
-        else:
-            public_url(args.url)
-            candidates = await tools.candidate_items()
-            item = next((item for item in candidates.values() if item.url == args.url), None)
-            if item is None:
-                row = await find_news_url(store.sessions, str(args.url), owner_id=store.owner_id)
-                if row:
-                    library_ids.add(str(row["id"]))
-                item = (NewsItem.model_validate({**row, "source": row["source_id"]}) if row else
-                        NewsItem(channel="web", source="public-page", title=str(args.url), url=args.url))
+        item, library_ids = await self._resolve_item(args)
         method = "existing"
         if args.refresh or not item.content.strip():
             public_url(item.url)

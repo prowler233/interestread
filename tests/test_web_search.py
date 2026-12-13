@@ -9,8 +9,8 @@ from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
 import httpx
-from pydantic import SecretStr, ValidationError
-from sqlalchemy import select
+from pydantic import HttpUrl, SecretStr, ValidationError
+from sqlalchemy import select, update
 
 from config.agent_settings import AgentSettings, load_agent_snapshot
 from config.crawl_settings import CrawlSettings, RAJSettings, RAJSource, PlatformSettings, PlatformSource, PlatformDetail
@@ -18,8 +18,11 @@ from src.agent.hooks import HookRegistry
 from src.agent.models import AgentAction, ToolExecutionContext
 from src.ai_client import AISettings, ServerAISettings
 from src.db.analysis_store import AnalysisStore
-from src.db.candidate_cache import CandidateCache
-from src.db.tables import analysis_sessions, analysis_tool_calls
+from src.db.candidate_cache import CandidateBatch, CandidateCache
+from src.db.database import now
+from src.db.save_run_results import save_collected_news
+from src.news.filter import FilterOutcome
+from src.db.tables import analysis_sessions, analysis_tool_calls, news_items
 from src.news.enrich import item_identity
 from src.news.parse import NewsItem
 from src.service.run_service import begin_run, require_run, resume_run, submit_run
@@ -166,6 +169,41 @@ class WebSearchPostgresTests(AccountDatabaseFixture):
         store = AnalysisStore(self.sessions, run, version, snapshot["analysis"])
         await store.open()
         return store
+
+    async def test_content_prefers_sql_then_session_candidates(self):
+        store = await self.content_store(public=False)
+        service = ContentService(store)
+        cache = CandidateCache(store.session_id)
+        self.addAsyncCleanup(cache.clear)
+        full = self.item
+        empty = full.model_copy(update={"content": "", "title": "No body",
+                                        "url": HttpUrl("https://news.example/empty")})
+        blank_title_variant = full.model_copy(update={"content": "  ", "title": "Other headline"})
+        items = [full, empty, blank_title_variant]
+        async with self.sessions.begin() as session:
+            await save_collected_news(session, store.run_id, now(), items, items,
+                [FilterOutcome(index=i, status="kept", reason="fixture") for i in range(len(items))])
+            await session.execute(update(news_items).where(
+                news_items.c.id == item_identity(blank_title_variant, self.owner)).values(last_seen_at=now()))
+        await store.retain_candidate_evidence([empty], library_ids={str(item_identity(empty, self.owner))})
+        await cache.put("with-body", CandidateBatch(output={}, items=[
+            item.model_copy(update={"content": "Redis body"}) for item in items]))
+        await cache.put("empty", CandidateBatch(output={}, items=[empty]))
+
+        async def check(item, expected):
+            key = item_identity(item, self.owner)
+            for args in (ContentFetchArgs(news_item_id=key), ContentFetchArgs(url=item.url)):
+                result = await service.fetch(args, ToolExecutionContext(
+                    idempotency_key=str(uuid4()), tool_call_id=uuid4()))
+                self.assertEqual(result["content"], expected)
+                self.assertEqual(result["news_item_id"], str(key))
+                self.assertEqual(result["retrieval_method"], "existing")
+
+        with patch.object(CandidateCache, "items", side_effect=AssertionError("SQL 命中不读 Redis")):
+            await check(full, full.content)
+        await check(empty, "Redis body")
+        await cache.clear()
+        await check(empty, "Redis body")
 
     async def test_content_url_fallback_reuse_and_user_isolation(self):
         store = await self.content_store()

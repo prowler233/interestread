@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict
-from sqlalchemy import delete, insert, select
+from sqlalchemy import delete, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from src.db.database import now
@@ -91,7 +91,7 @@ async def login(sessions, credentials, ttl_seconds):
     async with sessions.begin() as session:
         # 与账户停用并发时重新核对账户状态，再发放会话。
         active = (await session.execute(select(users).where(users.c.id == user["id"],
-            users.c.disabled_at.is_(None)).with_for_update())).first()
+            users.c.disabled_at.is_(None), users.c.password_hash == user["password_hash"]).with_for_update())).first()
         if active is None:
             raise InvalidSession
         await session.execute(delete(user_sessions).where(user_sessions.c.user_id == user["id"],
@@ -99,6 +99,24 @@ async def login(sessions, credentials, ttl_seconds):
         await session.execute(insert(user_sessions).values(token_hash=token_digest(token), user_id=user["id"],
             created_at=timestamp, expires_at=expires))
     return {"access_token": token, "expires_at": expires}
+
+
+async def change_password(sessions, identity, body):
+    """在事务外计算哈希，再原子核对旧密码版本、替换密码并撤销所有会话。"""
+    owner = identity.user.id
+    async with sessions() as session:
+        previous = await session.scalar(select(users.c.password_hash).where(users.c.id == owner))
+    if not previous or not await asyncio.to_thread(verify_password, body.current_password.get_secret_value(), previous):
+        raise InvalidSession
+    replacement = await asyncio.to_thread(hash_password, body.new_password.get_secret_value())
+    async with sessions.begin() as session:
+        changed = await session.scalar(update(users).where(users.c.id == owner, users.c.disabled_at.is_(None),
+            users.c.password_hash == previous, select(user_sessions.c.token_hash).where(
+                user_sessions.c.user_id == owner, user_sessions.c.token_hash == identity.token_hash,
+                user_sessions.c.expires_at > now()).exists()).values(password_hash=replacement).returning(users.c.id))
+        if not changed:
+            raise InvalidSession
+        await session.execute(delete(user_sessions).where(user_sessions.c.user_id == owner))
 
 
 async def authenticate_session(sessions, token):

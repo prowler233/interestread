@@ -52,7 +52,13 @@ class CandidateCache:
         return await self._call(write)
 
     async def items(self, *, owner_id=None):
-        return {str(item_identity(item, owner_id)): item for batch in (await self.batches()).values() for item in batch.items}
+        items = {}
+        for batch in (await self.batches()).values():
+            for item in batch.items:
+                key = str(item_identity(item, owner_id))
+                if key not in items or item.content.strip() or not items[key].content.strip():
+                    items[key] = item
+        return items
 
     async def clear(self):
         await self._call(lambda client: client.delete(self.prefix))

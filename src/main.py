@@ -2,11 +2,14 @@
 import asyncio
 import json
 import logging
+from pathlib import Path
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, FileResponse
+from fastapi.staticfiles import StaticFiles
+from src.service.limit_service import LimitExceeded, LimiterUnavailable
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -41,6 +44,25 @@ def create_app(*, session_factory=None, api_settings=None):
                   description="按 task_type 选择固定采集流程或 Agent 调查分析，查询任务、资讯、历史及分析追踪。")
     app.include_router(router)
     app.include_router(account_router)
+    web = Path(__file__).resolve().parents[1] / "frontend" / "dist"
+    app.mount("/assets", StaticFiles(directory=web / "assets", check_dir=False), name="assets")
+
+    @app.get("/", include_in_schema=False)
+    async def home():
+        if not (web / "index.html").is_file():
+            return JSONResponse({"detail": "工作台尚未构建，请联系管理员"}, status_code=503)
+        return FileResponse(web / "index.html", headers={
+            "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+            "Content-Security-Policy": "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"})
+
+    @app.exception_handler(LimitExceeded)
+    async def over_limit(request, exc):
+        return JSONResponse({"detail": str(exc)}, status_code=429,
+                            headers={"Retry-After": str(exc.retry_after), "Cache-Control": "no-store"})
+
+    @app.exception_handler(LimiterUnavailable)
+    async def unavailable_limiter(request, exc):
+        return JSONResponse({"detail": "请求限流服务暂不可用"}, status_code=503)
 
     @app.exception_handler(RequestValidationError)
     async def invalid_request(request, exc):
