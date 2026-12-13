@@ -27,11 +27,12 @@ from src.service.run_service import (
     resume_run,
 )
 from src.schemas import (
-    CredentialBody, CredentialRead, CredentialPurpose,
+    CredentialBody, CredentialRead, CredentialPurpose, ReportReviewBody,
     ErrorRead, FilterStatus, NewsRead, ObservationRead, Page, PipelineResult, RunAccepted,
     RunCreate, RunRead, RunStatus, AccountCredentials, SessionRead, UserPreferencesBody, UserRead, UserSettingsRead,
 )
 from src.service import account_service
+from src.service.evaluation_service import ReportPolicyUnavailable
 
 
 bearer = HTTPBearer(auto_error=False)
@@ -185,7 +186,9 @@ async def create_run(request: Request, response: Response, body: RunCreate = Run
     except RunNotFound:
         raise HTTPException(404, "任务不存在") from None
     response.headers["Location"] = f"/api/runs/{row['id']}"
-    return accepted(row["id"], row["status"], task_type=row["task_type"], resolved_mode=row["resolved_mode"])
+    result = accepted(row["id"], row["status"], task_type=row["task_type"], resolved_mode=row["resolved_mode"])
+    response.headers["X-Trace-ID"] = result.trace_id
+    return result
 
 @router.get("/runs", response_model=Page[RunRead], tags=["任务"])
 async def list_runs(request: Request, status: RunStatus | None = None, limit: Limit = 20, offset: Offset = 0):
@@ -213,6 +216,8 @@ async def run_report(request: Request, run_id: UUID, download: bool = False):
     from src.service.report_service import get_analysis_report, report_csp
     try:
         content = await get_analysis_report(request.app.state.sessions, run_id, owner_id=request.state.owner_id)
+    except ReportPolicyUnavailable as error:
+        raise HTTPException(503, str(error)) from None
     except RunNotFound:
         raise HTTPException(404, "任务不存在") from None
     except RunResultUnavailable as error:
@@ -222,6 +227,46 @@ async def run_report(request: Request, run_id: UUID, download: bool = False):
     if download:
         headers["Content-Disposition"] = f'attachment; filename="interestread-{run_id}.html"'
     return HTMLResponse(content, headers=headers)
+
+
+async def _evaluation(request, response, run_id, body=None):
+    from src.service.evaluation_service import report_evaluation
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return await report_evaluation(request.app.state.sessions, run_id,
+                                       owner_id=request.state.owner_id, body=body)
+    except ReportPolicyUnavailable as error:
+        raise HTTPException(503, str(error)) from None
+    except RunNotFound:
+        raise HTTPException(404, "任务不存在") from None
+    except RunResultUnavailable as error:
+        raise HTTPException(409, str(error)) from None
+
+
+@router.get("/runs/{run_id}/evaluation", tags=["分析"])
+async def evaluation(request: Request, response: Response, run_id: UUID):
+    """返回引用覆盖、复核标准及当前报告版本的个人判定。"""
+    return await _evaluation(request, response, run_id)
+
+
+@router.put("/runs/{run_id}/evaluation", tags=["分析"])
+async def review_report(request: Request, response: Response, run_id: UUID, body: ReportReviewBody):
+    """按最终发现顺序提交完整复核，覆盖本人对同版报告的旧判定。"""
+    if request.state.owner_id is None:
+        raise HTTPException(403, "仅个人账户可提交复核")
+    return await _evaluation(request, response, run_id, body)
+
+
+@router.get("/runs/{run_id}/diagnostics", tags=["任务"])
+async def diagnostics(request: Request, response: Response, run_id: UUID, limit: Limit = 20, offset: Offset = 0):
+    """按时间倒序查看异常，包括重试后已经恢复的记录。"""
+    from src.service.diagnostics_service import run_diagnostics
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return await run_diagnostics(request.app.state.sessions, run_id,
+                                     owner_id=request.state.owner_id, limit=limit, offset=offset)
+    except RunNotFound:
+        raise HTTPException(404, "任务不存在") from None
 
 
 @router.get("/runs/{run_id}/errors", response_model=Page[ErrorRead], tags=["任务"])

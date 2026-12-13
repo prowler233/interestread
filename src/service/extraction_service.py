@@ -2,6 +2,7 @@
 
 负责领取和续期执行权，遇到中断整轮的异常时标注阶段并上报。"""
 import asyncio
+from src.tracing import span
 import json
 import logging
 from collections import Counter
@@ -23,7 +24,8 @@ from src.news.filter import build_search_queries, filter_items, load_filter_sett
 from config.snapshot_settings import restore_settings, snapshot_settings
 from src.schemas import PipelineResult
 from src.db.save_run_results import finish_run
-from src.service.run_service import begin_run, get_run_execution, get_run_record, maintain_run_lease, load_run, mark_terminated, require_run, submit_run
+from src.service.run_service import (begin_run, get_run_execution, get_run_record, maintain_run_lease,
+                                     load_run, mark_terminated, raise_if_lease_lost, require_run, submit_run)
 from src.service.source_service import authorized_crawl, snapshot_crawl
 from src.service.account_service import resolve_preferences
 
@@ -167,32 +169,36 @@ async def run_pipeline(crawl_settings=None, filter_settings=None, *, run_id=None
         if version is None:
             return await load_run(session_factory, run_id)
         failures = RunFailureRecorder(session_factory, run_id, version)
+        check_active = await cleanup.enter_async_context(
+            maintain_run_lease(session_factory, run_id, version)
+        )
         require_workflow_mode(snapshot)
         crawl, settings = restore_settings(snapshot, crawl, settings)
         execution = await get_run_execution(session_factory, run_id)
         owner_id = execution["owner_id"]
-        check_active = await cleanup.enter_async_context(
-            maintain_run_lease(session_factory, run_id, version)
-        )
         stage = "filter"
-        collected, outcomes, timing = await select_news(
-            crawl, settings, transport=transport, on_error=failures.report,
-            check_active=check_active,
-        )
+        with span("workflow.collect_filter", execution_version=version):
+            collected, outcomes, timing = await select_news(
+                crawl, settings, transport=transport, on_error=failures.report,
+                check_active=check_active,
+            )
         stage = "statistics"
         summary = statistics(collected, outcomes)
         summary["execution"] = timing
         logger.info(json.dumps({"event": "statistics", "run_id": str(run_id), **summary}, ensure_ascii=False))
         stage = "enrich"
-        accepted, enrichment_summary = await enrich_news(collected, outcomes, enrich, failures.report, owner_id=owner_id)
+        with span("workflow.enrich"):
+            accepted, enrichment_summary = await enrich_news(collected, outcomes, enrich, failures.report, owner_id=owner_id)
         stage = "statistics"
         errors, error_store_failed = await failures.summarize()
         result = build_run_result(
             run_id, collected, outcomes, accepted, summary, enrichment_summary, errors, error_store_failed,
         )
         stage = "store"
-        return await commit_run(session_factory, run_id, version, result, collected.items)
-    except asyncio.CancelledError:
+        with span("workflow.store"):
+            return await commit_run(session_factory, run_id, version, result, collected.items)
+    except asyncio.CancelledError as exc:
+        raise_if_lease_lost(exc)
         if version is not None:
             try:
                 await failures.report(ProcessingError(stage="run", error_type="Cancelled", reason="处理被取消"))

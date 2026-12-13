@@ -144,6 +144,9 @@ class VisualizationTests(AccountDatabaseFixture):
         response = await self.client.get(f"/api/runs/{self.run}/report", headers=self.headers(token))
         self.assertEqual(response.status_code, 200)
         self.assertIn('id="visualization-data"', response.text)
+        self.assertLess(response.text.index('id="visualizations"'), response.text.index('id="overview"'))
+        self.assertLess(response.text.index('id="visualizations"'), response.text.index('id="brief"'))
+        self.assertIn("引用资料（篇）</dt><dd>2", response.text)
         self.assertIn('<details class="report-details">', response.text)
         script = re.findall(r'<script>([\s\S]*?)</script>', response.text)[0]
         digest = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()

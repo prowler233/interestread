@@ -1,5 +1,7 @@
 """任务生命周期、执行权、结果查询及可靠投递记录；资讯查询由 news_service 提供。"""
 import asyncio
+from time import time_ns
+from src.tracing import span, trace
 from contextlib import asynccontextmanager, suppress
 from datetime import timedelta
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -8,7 +10,7 @@ from sqlalchemy import func, or_, select, update, text
 from pydantic import BaseModel
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from src.db.database import fetch_page, guard, now
+from src.db.database import ExecutionLost, fetch_page, guard, now
 from src.db.tables import (
     analysis_model_calls, analysis_sessions, analysis_tool_calls,
     processing_errors, processing_runs, task_outbox,
@@ -24,22 +26,22 @@ class RunInProgress(RuntimeError):
 
 
 LEASE_SECONDS = 120
+HEARTBEAT_SECONDS = 30
 
 
 async def begin_run(sessions, run_id, snapshot):
     async with sessions.begin() as session:
         timestamp = now()
-        statement = pg_insert(processing_runs).values(id=run_id, status="running",
-            execution_version=1, lease_expires_at=timestamp + timedelta(seconds=LEASE_SECONDS),
-            started_at=timestamp, config_snapshot=snapshot, summary={}).on_conflict_do_nothing().returning(processing_runs.c.id)
-        created = (await session.execute(statement)).scalar_one_or_none() is not None
+        await session.execute(pg_insert(processing_runs).values(id=run_id, status="queued",
+            execution_version=0, lease_expires_at=timestamp,
+            started_at=timestamp, config_snapshot=snapshot, summary={}).on_conflict_do_nothing())
         row = (await session.execute(select(processing_runs).where(
             processing_runs.c.id == run_id).with_for_update())).mappings().one()
         # 失败任务只能先由 resume 恢复为 queued，防止旧消息越过巡检终态重新领取。
         if row["status"] in ("success", "partial", "cancelled", "failed"):
             return None, row["config_snapshot"]
-        if created:
-            return 1, row["config_snapshot"]
+        # 等待并发事务释放行锁的时间不能占用新执行者的租期。
+        timestamp = now()
         if row["status"] == "running" and row["lease_expires_at"] > timestamp:
             raise RunInProgress("该批次仍在执行，请稍后查询或使用新批次 ID")
         version = row["execution_version"] + 1
@@ -65,12 +67,12 @@ async def maintain_run_lease(sessions, run_id, version):
 
     async def pulse():
         while True:
-            await asyncio.sleep(30)
+            await asyncio.sleep(HEARTBEAT_SECONDS)
             try:
                 await check_active()
             except Exception:
                 # 执行者失去租约后，先取消当前执行，防止继续处理任务。
-                owner.cancel()
+                owner.cancel(ExecutionLost("任务心跳未能确认执行权"))
                 return
 
     task = asyncio.create_task(pulse())
@@ -80,6 +82,12 @@ async def maintain_run_lease(sessions, run_id, version):
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
+
+
+def raise_if_lease_lost(exc: asyncio.CancelledError):
+    """心跳中断不能当作用户取消或业务失败写回，留给巡检恢复。"""
+    if exc.args and isinstance(exc.args[0], ExecutionLost):
+        raise exc.args[0] from None
 
 
 async def mark_terminated(sessions, run_id, version, status):
@@ -135,6 +143,7 @@ async def load_run(sessions, run_id):
 
 
 async def submit_run(sessions, snapshot, run_id=None, *, owner_id=None):
+    started = time_ns()
     run_id = run_id or uuid4()
     async with sessions.begin() as session:
         timestamp = now()
@@ -151,9 +160,13 @@ async def submit_run(sessions, snapshot, run_id=None, *, owner_id=None):
                 processing_runs.c.id == run_id))).scalar_one()
             if existing_owner != owner_id:
                 raise RunNotFound(run_id)
+    if created is not None:
+        with span("api.submit", run_id=run_id, root=True, kind=trace.SpanKind.SERVER, start_time=started):
+            pass
     return run_id
 
 async def resume_run(sessions, run_id, *, owner_id=None):
+    started = time_ns()
     async with sessions.begin() as session:
         row = (await session.execute(select(processing_runs).where(
             processing_runs.c.id == run_id, processing_runs.c.owner_id == owner_id).with_for_update())).mappings().one_or_none()
@@ -184,14 +197,15 @@ async def resume_run(sessions, run_id, *, owner_id=None):
         ).on_conflict_do_update(index_elements=[task_outbox.c.run_id], set_={
             "available_at": timestamp, "pending_since": timestamp,
             "dispatch_attempts": 0, "last_error": None}))
+    with span("api.resume", run_id=run_id, start_time=started, kind=trace.SpanKind.SERVER):
         return "queued"
 
-async def fail_unclaimed(sessions, run_id, error_type):
+async def fail_unclaimed(sessions, run_id, error_type, *, expected_version):
     """配置加载等领取前错误也必须可查询，不能无限留在排队中。"""
     async with sessions.begin() as session:
         row = (await session.execute(select(processing_runs).where(
             processing_runs.c.id == run_id).with_for_update())).mappings().one_or_none()
-        if not row or not (row["status"] == "queued" or
+        if not row or row["execution_version"] != expected_version or not (row["status"] == "queued" or
                 row["status"] == "running" and row["lease_expires_at"] <= now()):
             return
         error = ProcessingError(stage="run", error_type=error_type,
@@ -234,7 +248,8 @@ async def get_run_status(sessions, run_id):
 async def get_run_execution(sessions, run_id):
     """后台调度内部读取；执行者从数据库恢复归属，不信任模型或客户端身份字段。"""
     async with sessions() as session:
-        query = select(processing_runs.c.status, processing_runs.c.config_snapshot, processing_runs.c.owner_id).where(
+        query = select(processing_runs.c.status, processing_runs.c.config_snapshot,
+                       processing_runs.c.owner_id, processing_runs.c.execution_version).where(
             processing_runs.c.id == run_id,
         )
         return (await session.execute(query)).mappings().one_or_none()

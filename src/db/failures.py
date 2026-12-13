@@ -12,6 +12,7 @@ from sqlalchemy.dialects.postgresql import insert
 
 from src.db.database import ExecutionLost, fetch_page, guard, now
 from src.db.tables import processing_errors
+from src.tracing import trace
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +71,10 @@ class RunFailureRecorder:
         self.pending = []
 
     async def report(self, error):
+        current = trace.get_current_span()
+        current.add_event("pipeline.failure", {"stage": error.stage, "error.type": error.error_type,
+                                               "attempts": error.attempts})
+        current.set_status(trace.StatusCode.ERROR)
         self.errors.append(error)
         try:
             await save_run_failure(self.sessions, self.run_id, self.version, error)

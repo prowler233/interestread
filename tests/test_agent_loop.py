@@ -991,7 +991,17 @@ class AgentPostgresTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(attempts), 2 if status == 503 else 1)
                 row = (await self.rows(analysis_tool_calls, run_id))[0]
                 self.assertEqual(row["attempts"], len(attempts))
+                from src.service.diagnostics_service import run_diagnostics
+                trace = await run_diagnostics(self.sessions, run_id, owner_id=None, limit=10, offset=0)
+                event = trace["items"][0]
+                self.assertNotIn("arguments", event["context"])
+                if status == 503:
+                    self.assertEqual(event["stage"], "tool_retry")
+                    self.assertEqual(event["context"]["tool_call_id"], str(row["id"]))
                 if status == 401:
+                    self.assertEqual(event["stage"], "tool")
+                    self.assertEqual(event["context"]["http_status"], 401)
+                    self.assertEqual(event["context"]["tool"], "read_news")
                     self.assertFalse(row["result"]["retryable"])
                     self.assertEqual(row["result"]["http_status"], 401)
 

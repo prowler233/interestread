@@ -19,8 +19,8 @@ from src.db.database import ExecutionLost, guard, now
 from src.db.analysis_store import AnalysisStore
 from src.db.tables import metadata, processing_runs, processing_errors, task_outbox
 from src.service.dispatch_service import DispatchAdmission, DispatchDecision
-from src.service.run_service import begin_run, cancel_run, reconcile_runs, resume_run, submit_run
-from src.worker import dispatch_one
+from src.service.run_service import begin_run, cancel_run, heartbeat, reconcile_runs, resume_run, submit_run
+from src.worker import dispatch_one, execute_run
 
 
 class DispatchSettingsTests(unittest.TestCase):
@@ -65,6 +65,68 @@ class DispatchPostgresTests(unittest.IsolatedAsyncioTestCase):
         async with self.sessions() as session:
             return (await session.execute(select(processing_runs).where(
                 processing_runs.c.id == run_id))).mappings().one()
+
+    async def test_analysis_renews_during_setup_and_failure_write(self):
+        from src.service.analysis_service import execute_analysis
+        from src.service.run_service import mark_terminated
+        snapshot = {"analysis": {"limits": {}}}
+        run_id = await submit_run(self.sessions, snapshot)
+        renewed = asyncio.Event()
+
+        async def renew(*args):
+            await heartbeat(*args)
+            renewed.set()
+
+        async def slow_setup(sessions):
+            await asyncio.wait_for(renewed.wait(), 3)
+            raise ValueError("模拟初始化失败")
+
+        async def slow_finish(*args):
+            renewed.clear()
+            await asyncio.wait_for(renewed.wait(), 3)
+            await mark_terminated(*args)
+
+        with (patch("src.service.run_service.HEARTBEAT_SECONDS", 0.05),
+              patch("src.service.run_service.heartbeat", renew),
+              patch("src.service.analysis_service.purge_expired_traces", slow_setup),
+              patch("src.service.analysis_service.mark_terminated", slow_finish)):
+            with self.assertRaisesRegex(ValueError, "模拟初始化失败"):
+                await execute_analysis(self.sessions, run_id, snapshot)
+        self.assertEqual((await self.run_row(run_id))["status"], "failed")
+
+    async def test_workflow_heartbeat_failure_during_owner_lookup_is_recoverable(self):
+        from src.service.extraction_service import run_pipeline
+        run_id = await submit_run(self.sessions, {})
+
+        async def delayed_lookup(*args):
+            await asyncio.wait_for(asyncio.Event().wait(), 3)
+
+        with (patch("src.service.run_service.HEARTBEAT_SECONDS", 0.05),
+              patch("src.service.run_service.heartbeat", side_effect=ConnectionError),
+              patch("src.service.extraction_service.CrawlSettings.load", return_value=object()),
+              patch("src.service.extraction_service.restore_settings", return_value=(None, None)),
+              patch("src.service.extraction_service.get_run_execution", delayed_lookup)):
+            with self.assertRaises(ExecutionLost):
+                await run_pipeline(session_factory=self.sessions, run_id=run_id, prepared_snapshot={})
+        self.assertEqual((await self.run_row(run_id))["status"], "running")
+
+    async def test_stale_worker_error_cannot_fail_requeued_run(self):
+        run_id = await submit_run(self.sessions, {})
+
+        async def delayed_error(**kwargs):
+            await begin_run(self.sessions, run_id, {})
+            async with self.sessions.begin() as session:
+                await session.execute(update(processing_runs).where(processing_runs.c.id == run_id)
+                                      .values(lease_expires_at=now() - timedelta(seconds=1)))
+            await reconcile_runs(self.sessions, self.settings)
+            raise ValueError("旧执行者延迟报错")
+
+        with patch("src.worker.run_pipeline", delayed_error):
+            await execute_run(run_id, session_factory=self.sessions)
+        self.assertEqual((await self.run_row(run_id))["status"], "queued")
+        with patch("src.worker.run_pipeline", side_effect=ValueError):
+            await execute_run(run_id, session_factory=self.sessions)
+        self.assertEqual((await self.run_row(run_id))["status"], "failed")
 
     async def test_backoff_limit_and_explicit_resume(self):
         run_id = await submit_run(self.sessions, {})

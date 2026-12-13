@@ -1,5 +1,6 @@
 """复用现有任务、租约和发件箱，组织事件持久化及刷新。"""
 import asyncio
+from src.tracing import span, trace
 import hashlib
 from uuid import UUID, uuid4, uuid5, NAMESPACE_URL
 from sqlalchemy import func, select, update
@@ -15,7 +16,7 @@ from src.db.tables import (
 )
 from src.db.database import now, guard, fetch_page, ExecutionLost
 from src.db.failures import ProcessingError, save_run_failure
-from src.service.run_service import RunNotFound, begin_run, maintain_run_lease, mark_terminated
+from src.service.run_service import RunNotFound, begin_run, maintain_run_lease, mark_terminated, raise_if_lease_lost
 from src.service.news_service import NewsNotFound
 from src.events.extract_event import Identity, PROMPT, extract_event
 from src.events.find_candidates import find_candidates, evidence_input, fingerprint
@@ -40,8 +41,9 @@ async def enqueue(session, event, run_id=None):
         config_snapshot=snapshot, summary={}).on_conflict_do_nothing().returning(
             processing_runs.c.id))).scalar_one_or_none()
     if created:
-        await session.execute(insert(task_outbox).values(run_id=run_id, available_at=timestamp,
-            pending_since=timestamp, dispatch_count=0))
+        with span("api.event.enqueue", run_id=run_id, root=True, kind=trace.SpanKind.SERVER):
+            await session.execute(insert(task_outbox).values(run_id=run_id, available_at=timestamp,
+                pending_since=timestamp, dispatch_count=0))
     else:
         existing = (await session.execute(select(processing_runs).where(
             processing_runs.c.id == run_id))).mappings().one()
@@ -178,9 +180,15 @@ async def update_event(sessions, run_id, snapshot, client=None):
     version, snapshot = await begin_run(sessions, run_id, snapshot)
     if version is None:
         return
-    event_id = UUID(snapshot["event_id"])
+    async with maintain_run_lease(sessions, run_id, version) as check:
+        with span("event.refresh", execution_version=version):
+            await _update_claimed_event(sessions, run_id, snapshot, version, check, client)
+
+
+async def _update_claimed_event(sessions, run_id, snapshot, version, check, client):
     try:
-        async with maintain_run_lease(sessions, run_id, version) as check, asyncio.timeout(snapshot["deadline_seconds"]):
+        event_id = UUID(snapshot["event_id"])
+        async with asyncio.timeout(snapshot["deadline_seconds"]):
             if snapshot["mode"] == "ai" and client is None:
                 from src.service.llm_service import execution_settings
                 settings = await execution_settings(sessions, run_id, snapshot["ai"])
@@ -245,7 +253,10 @@ async def update_event(sessions, run_id, snapshot, client=None):
                 await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
                     status="success", finished_at=now(), collected_at=now(),
                     summary={"event_id": str(event_id), "analyzed": processed, "reused": reused}))
-    except (ExecutionLost, asyncio.CancelledError):
+    except asyncio.CancelledError as exc:
+        raise_if_lease_lost(exc)
+        raise
+    except ExecutionLost:
         raise
     except Exception as exc:
         await save_run_failure(sessions, run_id, version, ProcessingError(stage="run",

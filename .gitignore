@@ -16,3 +16,6 @@ AGENTS.md
 
 # 原子迁移中断时也不能把含凭据的临时文件提交。
 .credential-migration-*
+
+!/config/tracing/collector.yaml
+!/config/tracing/jaeger.yaml

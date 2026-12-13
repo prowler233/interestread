@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "domain_limit": 5,
+  "min_cited_items": 2,
+  "rubric": {
+    "supported": "原文直接支持发现，且时间、对象、数值和单位一致",
+    "contradicted": "原文或已核实的事实与发现冲突",
+    "uncertain": "证据不足、含义不明或无法核实"
+  }
+}

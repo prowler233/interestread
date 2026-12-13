@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+from src.tracing import span, trace_id
 from contextlib import suppress
 
 from sqlalchemy import func, select
@@ -16,7 +17,8 @@ from src.tools.event_tools import EventTools
 from src.db.database import ExecutionLost, fetch_page, now
 from src.db.tables import analysis_messages, analysis_model_calls, analysis_sessions, analysis_tool_calls
 from src.db.failures import ProcessingError, save_run_failure
-from src.service.run_service import RunResultUnavailable, begin_run, maintain_run_lease, mark_terminated, require_run
+from src.service.run_service import (RunResultUnavailable, begin_run, maintain_run_lease,
+                                     mark_terminated, raise_if_lease_lost, require_run)
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +35,8 @@ def build_analysis_hooks(limits):
     async def log_progress(event):
         ctx = event.context
         record = {"event": f"agent_{event.name}", "event_id": str(event.event_id),
-                  "run_id": str(ctx.run_id), "analysis_session_id": str(ctx.analysis_session_id),
+                  "run_id": str(ctx.run_id), "trace_id": trace_id(ctx.run_id),
+                  "analysis_session_id": str(ctx.analysis_session_id),
                   "execution_version": ctx.execution_version, "attempt": ctx.attempt}
         for name in ("turn_id", "model_call_id", "tool_call_id"):
             value = getattr(ctx, name)
@@ -82,6 +85,12 @@ async def execute_analysis(sessions, run_id, snapshot, *, client=None, tools=Non
     version, snapshot = await begin_run(sessions, run_id, snapshot)
     if version is None:
         return
+    async with maintain_run_lease(sessions, run_id, version) as check:
+        with span("agent.execute", execution_version=version):
+            await _execute_claimed_analysis(sessions, run_id, snapshot, version, check, client, tools, hooks)
+
+
+async def _execute_claimed_analysis(sessions, run_id, snapshot, version, check, client, tools, hooks):
     store = AnalysisStore(sessions, run_id, version, snapshot["analysis"])
     opened = False
     loop = None
@@ -91,11 +100,14 @@ async def execute_analysis(sessions, run_id, snapshot, *, client=None, tools=Non
             await loop.finish(status, reason)
         else:
             await store.finish(status, reason)
+    stage = "trace_cleanup"
     try:
         await purge_expired_traces(sessions)
+        stage = "session_open"
         await store.open()
         opened = True
         if client is None:
+            stage = "model_setup"
             from src.service.llm_service import execution_settings
             settings = await execution_settings(sessions, run_id, snapshot["analysis"]["ai"])
             from functools import partial
@@ -105,18 +117,19 @@ async def execute_analysis(sessions, run_id, snapshot, *, client=None, tools=Non
             secrets = (settings.api_key.get_secret_value(),)
         else:
             secrets = ()
-        # 所有执行路径统一使用任务服务提供的租约续期机制。
-        async with maintain_run_lease(sessions, run_id, version) as check:
-            registry = hooks if hooks is not None else build_analysis_hooks(store.limits)
-            loop = AgentLoop(store, client, tools if tools is not None else build_analysis_tools(sessions, store),
-                             check, secrets=secrets, hooks=registry)
-            state = await store.state()
-            remaining = max(0, (state["deadline_at"] - now()).total_seconds())
-            async with asyncio.timeout(remaining):
-                await loop.run()
+        stage = "agent_setup"
+        registry = hooks if hooks is not None else build_analysis_hooks(store.limits)
+        loop = AgentLoop(store, client, tools if tools is not None else build_analysis_tools(sessions, store),
+                         check, secrets=secrets, hooks=registry)
+        state = await store.state()
+        remaining = max(0, (state["deadline_at"] - now()).total_seconds())
+        stage = "agent_loop"
+        async with asyncio.timeout(remaining):
+            await loop.run()
     except ExecutionLost:
         raise
-    except asyncio.CancelledError:
+    except asyncio.CancelledError as exc:
+        raise_if_lease_lost(exc)
         # 执行进程退出后允许恢复；如果用户已取消任务，数据库中的执行权已经被撤销。
         with suppress(ExecutionLost):
             if opened:
@@ -125,6 +138,11 @@ async def execute_analysis(sessions, run_id, snapshot, *, client=None, tools=Non
                 await mark_terminated(sessions, run_id, version, "failed")
         raise
     except (AgentLimit, TimeoutError) as exc:
+        if not opened:
+            await save_run_failure(sessions, run_id, version, ProcessingError(stage="run",
+                error_type=type(exc).__name__, reason="分析会话初始化未完成", key=stage))
+            await mark_terminated(sessions, run_id, version, "failed")
+            raise
         reason = str(exc) if isinstance(exc, AgentLimit) else "deadline"
         state = await store.state()
         if state["status"] in ("success", "partial", "cancelled"):
@@ -142,7 +160,7 @@ async def execute_analysis(sessions, run_id, snapshot, *, client=None, tools=Non
         await finish("failed", "hook_blocked" if isinstance(exc, HookBlocked) else "hook_error")
     except Exception as exc:
         await save_run_failure(sessions, run_id, version, ProcessingError(stage="run",
-            error_type=type(exc).__name__, reason="分析未完成；已保存会话与工具结果，可恢复原任务", key="analysis"))
+            error_type=type(exc).__name__, reason="分析未完成，请检查异常环节和已有记录。", key=stage))
         if opened:
             await finish("failed", "model_or_runtime_error")
         else:
@@ -175,7 +193,7 @@ async def analysis_result(sessions, run_id, *, run=None, owner_id=None):
 async def analysis_trace(sessions, run_id, kind, *, limit, offset, owner_id=None):
     state = await analysis_state(sessions, run_id, owner_id=owner_id)
     if not state or state["expires_at"] <= now():
-        return {"items": [], "total": 0, "limit": limit, "offset": offset,
+        return {"items": [], "total": 0, "limit": limit, "offset": offset, "trace_id": trace_id(run_id),
                 "expired": bool(state), "analysis_session_id": state["id"] if state else None}
     table = {"messages": analysis_messages, "model_calls": analysis_model_calls,
              "tool_calls": analysis_tool_calls}[kind]
@@ -183,4 +201,4 @@ async def analysis_trace(sessions, run_id, kind, *, limit, offset, owner_id=None
     order = table.c.sequence if kind == "messages" else table.c.started_at
     page = await fetch_page(sessions, select(table).where(condition).order_by(order, table.c.id),
         select(func.count()).select_from(table).where(condition), limit=limit, offset=offset)
-    return {**page, "expired": False, "analysis_session_id": state["id"]}
+    return {**page, "expired": False, "analysis_session_id": state["id"], "trace_id": trace_id(run_id)}

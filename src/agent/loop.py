@@ -17,6 +17,7 @@ from src.agent.hooks import HookBlocked, HookContext, HookError, HookEvent, Hook
 from src.agent.models import (AgentAction, AgentLimit, CompletionIssue, ModelAttemptsExhausted, ToolExecutionContext, ToolCallBusy, ToolCallConflict,
                               ToolVersionMismatch)
 from src.db.database import ExecutionLost, now
+from src.tracing import span
 
 logger = logging.getLogger(__name__)
 
@@ -114,7 +115,8 @@ class AgentLoop:
                 logger.warning(json.dumps({"event": "hook_error_journal_failed", "event_id": str(event.event_id)}))
 
     async def finish(self, status, reason):
-        await self.store.finish(status, reason)
+        with span("agent.finish", status=status):
+            await self.store.finish(status, reason)
         if status in ("success", "partial") and self.store.snapshot.get("collection") is not None:
             from src.db.candidate_cache import CandidateCache
             try:
@@ -389,23 +391,26 @@ class AgentLoop:
                 started, reply, action, error = perf_counter(), None, None, None
                 diagnostic = {}
                 try:
-                    async with asyncio.timeout(self.settings["model_timeout"]):
-                        if hasattr(self.client, "call_once"):
-                            prompt_args = ({"system_prompt": system_prompt}
-                                           if self.store.snapshot.get("phase_prompts") is not None else {})
-                            reply = await self.client.call_once(request, self.action_model, model, **prompt_args)
-                        else:
-                            if self.store.snapshot.get("phase_prompts") is not None:
-                                raise ValueError("分阶段提示词要求模型适配器实现支持 system_prompt 的 call_once")
-                            # 测试客户端和其他模型适配器可以继续实现已有的结构化调用接口。
-                            value = await self.client.complete(request, self.action_model)
-                            reply = ModelReply(content=value.model_dump_json(), model=model)
-                    if len(reply.content) > 200000:
-                        raise ValueError("模型输出超过持久化上限")
-                    safe_content = json.dumps(self.scrub(json.loads(reply.content)), ensure_ascii=False)
-                    action = (decode_action(safe_content, self.action_model, state["plan_state"]) if self.phased else
-                              AgentAction.model_validate_json(safe_content, strict=True))
-                    await self.validate_completion(action)
+                    with span("agent.model", model_call_id=str(call_id), turn_id=str(turn_id),
+                              phase=state["plan_state"]["phase"] if self.phased else "react",
+                              attempt=len(previous) + 1):
+                        async with asyncio.timeout(self.settings["model_timeout"]):
+                            if hasattr(self.client, "call_once"):
+                                prompt_args = ({"system_prompt": system_prompt}
+                                               if self.store.snapshot.get("phase_prompts") is not None else {})
+                                reply = await self.client.call_once(request, self.action_model, model, **prompt_args)
+                            else:
+                                if self.store.snapshot.get("phase_prompts") is not None:
+                                    raise ValueError("分阶段提示词要求模型适配器实现支持 system_prompt 的 call_once")
+                                # 测试客户端和其他模型适配器可以继续实现已有的结构化调用接口。
+                                value = await self.client.complete(request, self.action_model)
+                                reply = ModelReply(content=value.model_dump_json(), model=model)
+                        if len(reply.content) > 200000:
+                            raise ValueError("模型输出超过持久化上限")
+                        safe_content = json.dumps(self.scrub(json.loads(reply.content)), ensure_ascii=False)
+                        action = (decode_action(safe_content, self.action_model, state["plan_state"]) if self.phased else
+                                  AgentAction.model_validate_json(safe_content, strict=True))
+                        await self.validate_completion(action)
                     status = "success"
                 except (ExecutionLost, asyncio.CancelledError):
                     raise
@@ -495,9 +500,11 @@ class AgentLoop:
                 while True:
                     await self.check()
                     try:
-                        async with asyncio.timeout(self.tools.tools[call["name"]].timeout_seconds or self.settings["tool_timeout"]):
-                            result = await self.tools.execute(call["name"], args,
-                                context=ToolExecutionContext(idempotency_key=claim.idempotency_key, tool_call_id=call["id"]))
+                        with span("agent.tool", tool=call["name"], tool_call_id=str(call["id"]),
+                                  turn_id=str(call["turn_id"]), attempt=claim.attempts):
+                            async with asyncio.timeout(self.tools.tools[call["name"]].timeout_seconds or self.settings["tool_timeout"]):
+                                result = await self.tools.execute(call["name"], args,
+                                    context=ToolExecutionContext(idempotency_key=claim.idempotency_key, tool_call_id=call["id"]))
                         break
                     except Exception as exc:
                         policy = classify_error(exc)

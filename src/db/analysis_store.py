@@ -20,6 +20,7 @@ from src.db.tables import (
     processing_runs,
 )
 from src.db.database import ExecutionLost, guard, now
+from src.tracing import trace
 
 
 def key_for(name, arguments, version="1"):
@@ -527,6 +528,10 @@ class AnalysisStore:
                                      for key, item in state["evidence"].items()
                                      if key in ids]}))
             await self.message(session, "event", {"type": "analysis_end", "status": status, "reason": reason})
+        current = trace.get_current_span()
+        current.set_attribute("run.status", status)
+        if status == "failed":
+            current.set_status(trace.StatusCode.ERROR)
 
     async def retain_candidate_evidence(self, items, *, library_ids=(), origin="collected",
                                         content_request_key=None, content_result=None):

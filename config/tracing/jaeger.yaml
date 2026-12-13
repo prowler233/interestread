@@ -1,0 +1,30 @@
+extensions:
+  jaeger_storage:
+    backends:
+      local:
+        badger:
+          ephemeral: false
+          directories:
+            keys: /tmp/badger/keys
+            values: /tmp/badger/values
+          ttl:
+            spans: 168h
+  jaeger_query:
+    storage:
+      traces: local
+    http:
+      endpoint: 0.0.0.0:16686
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+exporters:
+  jaeger_storage_exporter:
+    trace_storage: local
+service:
+  extensions: [jaeger_storage, jaeger_query]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [jaeger_storage_exporter]

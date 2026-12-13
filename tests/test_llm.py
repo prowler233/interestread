@@ -316,6 +316,8 @@ class UserCredentialTests(AccountDatabaseFixture):
         from sqlalchemy import text
         async with self.engine.begin() as connection:
             # 夹具由当前 metadata 建表；先移除空的新表，还原旧版再实际执行迁移。
+            from src.db.tables import report_reviews
+            await connection.run_sync(report_reviews.drop)
             await connection.run_sync(user_credentials.drop)
             def migrate(sync):
                 config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))

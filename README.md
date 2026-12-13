@@ -2,6 +2,28 @@
 
 现有流程已经接入 FastAPI：HTTP 接口提交任务，PostgreSQL 保存状态和配置快照，Redis/Celery 唤醒独立 worker 执行原有六步流程。
 
+## 任务追踪与 Jaeger
+
+在项目根目录启动追踪容器。API、投递器和 Celery 仍按下节启动，三者使用相同的服务器环境设置。
+
+```bash
+docker compose -f compose.tracing.yaml up -d
+docker compose -f compose.tracing.yaml ps
+```
+
+将以下设置加入服务端 `.env` 并重启已有业务进程。示例配置默认关闭导出。端点是完整的 OTLP/HTTP traces 地址。
+
+```dotenv
+TRACING_ENABLED=true
+TRACING_ENDPOINT=http://127.0.0.1:4318/v1/traces
+```
+
+1. 在 `POST /api/runs` 响应的 `trace_id` 或 `X-Trace-ID` 中取得 32 位十六进制标识。已有任务可查询状态、`diagnostics` 或 `analysis/trace`。标识由任务 UUID 稳定推导，关闭导出时仍可用于关联，历史记录不会自动补发。
+2. 打开 [Jaeger](http://127.0.0.1:16686)，选择服务 `interestread` 或直接访问 `http://127.0.0.1:16686/trace/<trace_id>`。查找提交、Outbox 投递、Worker、采集、模型、工具和终态写入的耗时。投递器经 Celery 消息头传递 W3C traceparent。恢复和重投沿用同一 trace，每次调用生成独立 span。未启用追踪时创建的任务可能缺少根 span。
+3. 检查错误标记、`error.type`、`pipeline.failure` 和重试。结合任务诊断中的调用 ID 区分已恢复的错误和最终失败。只导出受控元数据，不导出原始异常消息、堆栈、提示词、正文、工具参数或密钥。追踪采用后台批量发送，服务断连、队列满或进程中断时可能缺失，任务状态以 PostgreSQL 为准。
+
+Collector 接收本机 4318 端口的追踪，通过容器内网转发给 Jaeger。Jaeger 用单实例 Badger 保存，默认保留 168 小时。数据卷为 `interestread-tracing_badger`，使用 `docker compose -f compose.tracing.yaml down` 停止并保留数据，不要附加 `-v`。配置见 `config/tracing/`。Jaeger UI 是运维视图，可查看所有任务的追踪元数据，未接入应用用户认证。两个端口仅绑定本机，远程运维可使用 SSH 端口转发，勿直接对外发布。
+
 ## 启动 API
 
 在 WSL/Linux 的项目根目录执行（现有 PostgreSQL、Redis 必须可连接）：
@@ -150,7 +172,48 @@ Agent 的采集工具直接由现有来源配置和授权规则生成，不维�
 
 `GET /api/runs/{run_id}/report` 返回完整 HTML；追加 `?download=true` 下载单文件报告。沿用现有 Bearer 认证和用户范围，当前账户只能读取自己的报告；系统共享密钥只能读取系统范围。任务尚未完成、没有分析结果或属于 Workflow 时返回 409，跨用户任务返回 404。现有 JSON 结果接口保留。
 
-报告直接渲染已保存的 `summary/findings/limitations/sources`，不调用模型，不发起补采，不新增报告表或迁移。采用浅灰白、低饱和绿灰配色，结论前置、分析发现、可展开原文摘录、限制及标题/URL 参考来源；引用编号可跳转与返回。来源按实际引用顺序编号并按资讯 ID 去重，未引用资料不展示；无证据不生成虚假时间线或图表。桌面侧边目录、手机折叠目录，支持离线阅读和浏览器打印。
+报告从已保存结果生成，不调用模型或发起补采。默认展示引用资料、域名分布、复核结果和调查图表。点击发现编号可回查原文，结论、详细分析、限制与参考资料默认折叠。域名按原文主机名计数，同一机构可能有多个域名。按资讯 ID 去重的引用总量包含图表样本，无法识别域名的资料仍计入占比分母。没有数据时保留空状态。
+
+#### 云端存储与全局规则
+
+面向多人部署时开启 `API_AUTH_ENABLED=true`，在服务器环境中提供独立的共享密钥和用户凭据加密主密钥。共享密钥只供系统任务使用，不分发给个人。首次启动 API 自动迁移到 `20261212_17`。多实例使用相同的服务器配置文件和 PostgreSQL 数据库。
+
+| 管理范围 | 持久化位置 | 修改方式 |
+| --- | --- | --- |
+| 全局来源、采集限制、模型目录、调查策略 | `config/crawl.yaml`、`filter.yaml`、`llm.yaml`、`agent.yaml`、`config/prompts/` | 管理员维护，个人选择不改写文件 |
+| 全局展示与评测规则 | `config/report_policy.json` | 管理员设置展示域名上限、单项引用目标和复核定义。读取报告时加载，修改后不改写原始证据 |
+| 个人偏好和密钥 | `user_preferences`、`user_credentials` | 按登录账户隔离，个人密钥加密 |
+| 任务、资讯、事件和复核 | `processing_runs`、`news_items`、`events`、`report_reviews` | 按业务分表，以用户 ID 或父任务确定归属。系统范围独立，个人结果不写共享文件 |
+
+#### 如何判断一份报告能否采用
+
+1. 先确认任务是否完整，查看限制与缺失来源。没有发现时不计算百分比。
+2. 用 `GET /api/runs/{run_id}/evaluation` 读取当前报告的 `result_hash`、引用篇数和复核标准。默认每项发现对照 2 篇资料。该目标用于提示薄弱项，一份一手公告也可能充分，多篇转载也可能只对应一条证据。
+3. 按报告顺序核对每项发现与原文的对象、日期、数字和单位。用个人会话调用 `PUT /api/runs/{run_id}/evaluation`，逐项填写 `supported`、`uncertain` 或 `contradicted`，另用 `answered` 标记是否回答了问题。以下示例对应两项发现。
+
+```json
+{
+  "result_hash": "替换为上一步返回的64位哈希",
+  "answered": true,
+  "verdicts": ["supported", "uncertain"]
+}
+```
+
+4. 再次打开报告查看复核分布。涉及核心结论的冲突应先核查，待核实项单独保留。未复核时 `review_counts` 为 null。复核只能通过接口提交，离线 HTML 只展示导出时的结果。同版重复提交整体替换，过期版本或项数不符返回 409。人工复核表达使用者的判断，不能直接推断模型整体准确率。
+
+#### 如何定位一次任务异常
+
+先请求 `GET /api/runs/{run_id}/diagnostics?limit=20&offset=0`。结合任务状态、终止原因、投递异常和租约状态查看倒序异常记录。成功任务也可能有已经纠正的历史错误。记录条数包含各层上报和重试，不等于故障次数。
+
+| 环节 | 排查入口 |
+| --- | --- |
+| `dispatch_policy`、`worker_start` | 投递次数、队列与 Worker 启动配置 |
+| `trace_cleanup`、`session_open`、`model_setup`、`agent_setup` | 追踪清理、会话创建、模型凭据或工具初始化 |
+| `model`、`model_validation` | 按记录 ID 和 turn_id 查询 `analysis/trace?kind=model_calls`，核对 HTTP 状态、调查阶段和校验反馈 |
+| `tool`、`tool_retry` | 按调用 ID 查询 `analysis/trace?kind=tool_calls`，核对工具、尝试次数和关联模型调用 |
+| `fetch`、`parse`、`filter`、`enrich`、`store` 等 | 从同一任务的 `errors` 接口核对来源与错误详情 |
+
+当 `trace_expired=true` 时不再展示模型和工具事件。仍可读取任务错误与已保存结果。诊断列表不返回工具参数、模型输入或响应正文。
 
 服务编排位于 `src/service/report_service.py`，模板与自包含 CSS 位于 `src/reports/`。模型文字作为纯文本转义，外链仅允许无凭据的 HTTP(S)，不引用外部字体、脚本或样式资源。响应禁止缓存，报告文件不包含登录令牌；已有客户端以认证请求获取 HTML 后可展示或下载，浏览器直接访问认证接口仍需按现有认证机制提供凭据。
 
@@ -417,9 +480,9 @@ uv run python -m src.manage create-user --username alice --migrate
 
 服务端在行动校验、保存决定及最终提交时复算统计，拒绝未知/跨会话数据集、未保留样本、失效数据、重复图表、不适合的数据维度及无效分析关联。条形图需 2～20 类，时间图需 2～31 个连续且已知的发布日期，未知或不连续日期可用数据表；不填造日期、情绪比例、传播链或全网热度。数量单位是“篇”，按用户范围内资讯 ID 去重，重复报道仍可能存在，不能当作独立信源数或真实民意。统计选择与分析意义仍由模型判断，程序只能确保数据与计算可追溯。
 
-`GET /api/runs/{run_id}/result` 返回 `presentation`，含经过校验的组件和服务端冻结的数据集、样本量、口径、时区及逐项来源。HTML 报告用固定前端注册表动态生成 SVG/数据表，默认展示三行结论和可视化，详细分析/限制/原文按需展开，统计数据和依据也可展开核对。无合适数据时不强行画图；禁用脚本时仍可看数据表。仅允许应用内固定脚本的 CSP 哈希，无外部库/字体/网络依赖，下载后可离线阅读。图表使用的资料与文字实际引用共同进入最终 sources，图表不会把未使用候选列为参考来源。
+`GET /api/runs/{run_id}/result` 返回 `presentation`，含经过校验的组件和服务端冻结的数据集、样本量、口径、时区及逐项来源。HTML 报告用固定前端注册表动态生成 SVG/数据表，默认展示可视化，三行结论和原文按需展开。禁用脚本时仍可看数据表。仅允许应用内固定脚本的 CSP 哈希，无外部库、字体或网络依赖。图表使用的资料与文字实际引用共同进入最终 sources。
 
-最终展示数据复用现有任务 summary JSON 保存，统计工具复用现有工具追踪及幂等机制，无新表或迁移；追踪过期后仍可展示已冻结结果。旧任务不开放统计工具，沿用原快照及报告行为。当前只扩展既有结果 API 和报告入口，完整业务 Web 前端仍待实现；圈层语义分类、传播分析和真实模型自主选图质量尚未验收。
+最终展示数据复用任务 summary JSON，追踪过期后仍可展示已冻结结果。旧任务沿用原工具快照，也可查看基于最终引用的概览。个人复核另存于 report_reviews。完整业务 Web 前端仍待实现，圈层语义分类、传播分析和真实模型自主选图质量尚未验收。
 
 账户与个人配置使用 PostgreSQL 保存。迁移 `20261201_13` 新增 `users`、`user_sessions`、`user_preferences`；`20261201_14` 为任务、资讯和事件增加 `owner_id`。已有数据的归属为空，保留在独立系统范围，不自动分配给新注册用户。API 启动自动迁移，也可执行 `uv run alembic upgrade head`。存在个人业务数据时，新迁移禁止降级移除隔离字段，避免把个人数据变为共享数据。
 

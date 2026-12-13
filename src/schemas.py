@@ -3,7 +3,8 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, computed_field, field_validator, model_validator
+from src.tracing import trace_id as run_trace_id
 
 from config.filter_settings import KeywordSettings
 from src.db.failures import ProcessingError
@@ -15,6 +16,13 @@ RunStatus = Literal["queued", "running", "success", "partial", "failed", "cancel
 ExecutionMode = Literal["workflow", "agent"]
 ResolvedMode = Literal["workflow", "agent"]
 FilterStatus = Literal["kept", "excluded", "insufficient", "failed"]
+
+
+class ReportReviewBody(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    result_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
+    answered: bool
+    verdicts: list[Literal["supported", "contradicted", "uncertain"]] = Field(max_length=30)
 
 
 class AccountCredentials(BaseModel):
@@ -152,8 +160,16 @@ class RunCreate(BaseModel):
             raise ValueError("独立分析不接受采集参数；请先采集入库，再提交调查问题")
         return self
 
-class RunAccepted(BaseModel):
+class TracedRun(BaseModel):
     run_id: UUID
+
+    @computed_field
+    @property
+    def trace_id(self) -> str:
+        return run_trace_id(self.run_id)
+
+
+class RunAccepted(TracedRun):
     task_type: ExecutionMode
     resolved_mode: ResolvedMode
     status: RunStatus
@@ -179,8 +195,7 @@ class EventRefresh(BaseModel):
     model_config = ConfigDict(extra="forbid")
     run_id: UUID | None = None
 
-class RunRead(BaseModel):
-    run_id: UUID
+class RunRead(TracedRun):
     task_type: ExecutionMode
     resolved_mode: ResolvedMode
     status: RunStatus

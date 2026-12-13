@@ -1,0 +1,115 @@
+"""任务级追踪。只发送受控元数据，不采集异常消息、堆栈、请求或结果。"""
+import hashlib
+import logging
+import os
+from contextlib import contextmanager
+from contextvars import ContextVar
+from functools import lru_cache
+from pathlib import Path
+from uuid import UUID
+
+from opentelemetry import trace
+from opentelemetry.context import Context
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.id_generator import RandomIdGenerator
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
+from opentelemetry.sdk.resources import Resource
+from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
+from pydantic import AnyHttpUrl
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class TraceSettings(BaseSettings):
+    model_config = SettingsConfigDict(env_file=Path(__file__).resolve().parents[1] / ".env",
+                                      env_prefix="TRACING_", extra="ignore", hide_input_in_errors=True)
+    enabled: bool = False
+    endpoint: AnyHttpUrl = "http://127.0.0.1:4318/v1/traces"
+
+
+def _ids(run_id):
+    # 任务主键全局唯一，旧任务和恢复任务无需修改数据库或业务快照。
+    digest = hashlib.sha256(b"interestread/run/v1/" + UUID(str(run_id)).bytes).digest()
+    return int.from_bytes(digest[:16]) or 1, int.from_bytes(digest[16:24]) or 1
+
+
+def trace_id(run_id):
+    return trace.format_trace_id(_ids(run_id)[0])
+
+
+_root = ContextVar("interestread_root", default=None)
+_propagator = TraceContextTextMapPropagator()
+
+
+class RunIds(RandomIdGenerator):
+    def generate_trace_id(self):
+        return _root.get()[0] if _root.get() else super().generate_trace_id()
+
+    def generate_span_id(self):
+        return _root.get()[1] if _root.get() else super().generate_span_id()
+
+
+@lru_cache(maxsize=1)
+def _provider(pid):
+    # Celery 在 fork 后才初始化本进程的批量导出线程。
+    try:
+        settings = TraceSettings()
+        if not settings.enabled:
+            return None
+        from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
+        exporter = OTLPSpanExporter(endpoint=str(settings.endpoint), timeout=2)
+        provider = TracerProvider(resource=Resource({"service.name": "interestread"}), id_generator=RunIds())
+        provider.add_span_processor(BatchSpanProcessor(exporter, schedule_delay_millis=500))
+        return provider
+    except Exception as exc:
+        logging.getLogger(__name__).warning("追踪初始化失败 %s", type(exc).__name__)
+        return None
+
+
+def trace_headers():
+    headers = {}
+    if _provider(os.getpid()):
+        _propagator.inject(headers)
+    return headers
+
+
+def _parent(run_id, headers):
+    tid, sid = _ids(run_id)
+    if isinstance(headers, dict) and isinstance(headers.get("traceparent"), str):
+        ctx = _propagator.extract({"traceparent": headers.get("traceparent", "")})
+        remote = trace.get_current_span(ctx).get_span_context()
+        if remote.is_valid and remote.trace_id == tid and remote.trace_flags.sampled:
+            return ctx
+    parent = trace.SpanContext(tid, sid, True, trace.TraceFlags(trace.TraceFlags.SAMPLED))
+    return trace.set_span_in_context(trace.NonRecordingSpan(parent), Context())
+
+
+@contextmanager
+def span(name, *, run_id=None, root=False, headers=None, kind=trace.SpanKind.INTERNAL,
+         start_time=None, **attrs):
+    """通过 Outbox 的任务身份恢复父上下文，进程内自动继承当前 span。"""
+    current = trace.INVALID_SPAN
+    try:
+        provider = _provider(os.getpid())
+        if provider and (run_id is not None or trace.get_current_span().is_recording()):
+            ctx = None
+            if run_id is not None:
+                attrs["run.id"] = str(run_id)
+                ctx = Context() if root else _parent(run_id, headers)
+            token = _root.set(_ids(run_id) if root else None)
+            try:
+                current = provider.get_tracer("interestread").start_span(
+                    name, context=ctx, kind=kind, start_time=start_time, attributes=attrs)
+            finally:
+                _root.reset(token)
+    except Exception as exc:
+        logging.getLogger(__name__).warning("追踪启动失败 %s", type(exc).__name__)
+    if current is trace.INVALID_SPAN:
+        yield current
+        return
+    with trace.use_span(current, end_on_exit=True, record_exception=False, set_status_on_exception=False):
+        try:
+            yield current
+        except BaseException as exc:
+            current.set_attribute("error.type", type(exc).__name__)
+            current.set_status(trace.StatusCode.ERROR)
+            raise

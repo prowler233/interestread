@@ -16,6 +16,7 @@ from src.service.extraction_service import run_pipeline
 from src.service.run_service import (RunInProgress, fail_unclaimed, get_run_execution,
     next_dispatch, record_dispatch, reconcile_runs, lock_dispatcher)
 from src.service.dispatch_service import DispatchAdmission
+from src.tracing import span, trace, trace_headers, trace_id
 
 
 logger = logging.getLogger(__name__)
@@ -31,7 +32,12 @@ celery_app.conf.update(
     task_publish_retry=False, broker_connection_retry_on_startup=True,
 )
 
-async def execute_run(run_id, *, session_factory=None, transport=None, ai_client=None, hooks=None):
+async def execute_run(run_id, *, session_factory=None, transport=None, ai_client=None, hooks=None, headers=None):
+    with span("worker.execute", run_id=run_id, headers=headers, kind=trace.SpanKind.CONSUMER) as current:
+        await _execute_run(run_id, session_factory, transport, ai_client, hooks, current)
+
+
+async def _execute_run(run_id, session_factory, transport, ai_client, hooks, current):
     engine = None
     if session_factory is None:
         engine = create_async_engine(DatabaseSettings().sqlalchemy_url(), hide_parameters=True)
@@ -39,6 +45,7 @@ async def execute_run(run_id, *, session_factory=None, transport=None, ai_client
     try:
         row = await get_run_execution(session_factory, run_id)
         if row is None or row["status"] not in ("queued", "running"):
+            current.set_attribute("run.skipped", True)
             return
         try:
             if row["config_snapshot"].get("execution", {}).get("resolved_mode") == "agent":
@@ -48,22 +55,29 @@ async def execute_run(run_id, *, session_factory=None, transport=None, ai_client
                 from src.service.event_service import update_event
                 await update_event(session_factory, run_id, row["config_snapshot"], ai_client)
             else:
-                await run_pipeline(run_id=run_id, session_factory=session_factory,
+                result = await run_pipeline(run_id=run_id, session_factory=session_factory,
                     transport=transport, prepared_snapshot=row["config_snapshot"])
-        except (RunInProgress, ExecutionLost):
+                current.set_attribute("run.status", result.status)
+                if result.status == "failed":
+                    current.set_status(trace.StatusCode.ERROR)
+        except (RunInProgress, ExecutionLost) as exc:
+            current.set_attribute("run.skipped_reason", type(exc).__name__)
             # 重复投递或任务已取消，由数据库状态决定结果。
             return
         except Exception as exc:
-            await fail_unclaimed(session_factory, run_id, type(exc).__name__)
+            current.set_status(trace.StatusCode.ERROR)
+            current.set_attribute("error.type", type(exc).__name__)
+            await fail_unclaimed(session_factory, run_id, type(exc).__name__,
+                                 expected_version=row["execution_version"])
             logger.error(json.dumps({"event": "worker_run_failed", "run_id": str(run_id),
-                                     "error_type": type(exc).__name__}))
+                                     "trace_id": trace_id(run_id), "error_type": type(exc).__name__}))
     finally:
         if engine is not None:
             await engine.dispose()
 
-@celery_app.task(name="interetread.execute_run")
-def process_run(run_id):
-    asyncio.run(execute_run(UUID(run_id)))
+@celery_app.task(name="interetread.execute_run", bind=True)
+def process_run(self, run_id):
+    asyncio.run(execute_run(UUID(run_id), headers=self.request.headers))
 
 
 async def dispatch_one(sessions, publish, redispatch_seconds=None, *, settings=None, admission=None):
@@ -83,14 +97,16 @@ async def dispatch_one(sessions, publish, redispatch_seconds=None, *, settings=N
                 return False
         failure = None
         try:
-            await publish(run_id)
+            with span("outbox.publish", run_id=run_id, kind=trace.SpanKind.PRODUCER):
+                await publish(run_id)
         except Exception as exc:
             # 异常消息可能包含凭据，因此只保存异常类型。
             failure = type(exc).__name__
         await record_dispatch(session, run_id, timestamp=now(),
             redispatch_seconds=redispatch_seconds if redispatch_seconds is not None else settings.redispatch_seconds,
             redispatch_max_seconds=settings.redispatch_max_seconds, failure=failure)
-        logger.info(json.dumps({"event": "task_dispatched", "run_id": str(run_id), "error_type": failure}))
+        logger.info(json.dumps({"event": "task_dispatched", "run_id": str(run_id),
+                                "trace_id": trace_id(run_id), "error_type": failure}))
         return True
 
 
@@ -103,7 +119,7 @@ async def serve():
     next_reconcile = 0
     async def publish(run_id):
         await asyncio.to_thread(celery_app.send_task, "interetread.execute_run",
-                                args=[str(run_id)], task_id=str(run_id))
+                                args=[str(run_id)], task_id=str(run_id), headers=trace_headers())
     try:
         while True:
             try:

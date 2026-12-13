@@ -44,7 +44,7 @@
     const max = Math.max(...dataset.rows.map(row => row.value), 1);
     // 坐标从零开始，避免裁剪坐标夸大差异。
     if (type === 'bar') {
-      const labelWidth = Math.min(150, width * 0.3), plotWidth = width - labelWidth - 40;
+      const labelWidth = Math.min(150, width * 0.3), plotWidth = width - labelWidth - 92;
       const labelChars = Math.max(3, Math.floor(labelWidth / 14) - 1);
       dataset.rows.forEach((row, i) => {
         const y = i * 40 + 20;
@@ -52,7 +52,8 @@
         label.append(svgNode('title', {}, row.label)); svg.append(label);
         const bar = svgNode('rect', {x: labelWidth, y, width: plotWidth * row.value / max, height: 24, rx: 3, tabindex: 0});
         bar.append(svgNode('title', {}, `${row.label}：${row.value} 篇`)); svg.append(bar);
-        svg.append(svgNode('text', {x: labelWidth + 8 + plotWidth * row.value / max, y: y + 17}, row.value));
+        const share = (100 * row.value / dataset.sample_size).toFixed(1);
+        svg.append(svgNode('text', {x: width - 1, y: y + 17, 'text-anchor': 'end'}, `${row.value} · ${share}%`));
       });
       svg.append(svgNode('text', {x: labelWidth, y: height - 4}, '0'));
     } else {
@@ -64,8 +65,20 @@
       points.forEach(([x, y], i) => {
         const point = svgNode('circle', {cx: x, cy: y, r: 5, tabindex: 0});
         point.append(svgNode('title', {}, `${dataset.rows[i].label}：${dataset.rows[i].value} 篇`)); svg.append(point);
+        if ((width - 70) / (points.length - 1) >= 32) {
+          svg.append(svgNode('text', {x, y: y - 11, 'text-anchor': 'middle'}, dataset.rows[i].value));
+        }
       });
-      [0, dataset.rows.length - 1].forEach(i => svg.append(svgNode('text', {x: points[i][0], y: 255, 'text-anchor': i ? 'end' : 'start'}, width < 400 ? dataset.rows[i].label.slice(5) : dataset.rows[i].label)));
+      const last = points.length - 1;
+      const shortDates = dataset.rows[0].label.slice(0, 4) === dataset.rows[last].label.slice(0, 4);
+      const step = Math.ceil(last / Math.max(1, Math.floor((width - 70) / (shortDates ? 60 : 105))));
+      dataset.rows.forEach((row, i) => {
+        if (i !== last && (i % step || (i && last - i < step))) return;
+        const anchor = shortDates ? 'middle' : i === 0 ? 'start' : i === last ? 'end' : 'middle';
+        svg.append(svgNode('text', {x: points[i][0], y: 255, 'text-anchor': anchor},
+          shortDates ? row.label.slice(5) : row.label));
+      });
+      if (shortDates) svg.append(svgNode('text', {x: width / 2, y: 277, 'text-anchor': 'middle'}, dataset.rows[0].label.slice(0, 4) + ' 年'));
     }
     return svg;
   };

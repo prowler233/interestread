@@ -204,6 +204,19 @@ class ProcessingRun(Base):
 processing_runs = ProcessingRun.__table__
 
 
+class ReportReview(Base):
+    """个人复核按父任务继承归属，结果版本变化后不沿用旧判定。"""
+    __tablename__ = 'report_reviews'
+
+    run_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('processing_runs.id', ondelete='CASCADE'), primary_key=True)
+    result_hash: Mapped[str] = mapped_column(Text, primary_key=True)
+    verdicts: Mapped[Any] = mapped_column(JSONB, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+report_reviews = ReportReview.__table__
+
+
 class ProcessingError(Base):
     __tablename__ = 'processing_errors'
 

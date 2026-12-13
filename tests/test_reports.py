@@ -1,6 +1,6 @@
 """验证报告引用、HTML 转义及真实认证接口；不调用模型。"""
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from html.parser import HTMLParser
 from uuid import UUID, uuid4
 
@@ -35,6 +35,23 @@ class ReportParser(HTMLParser):
 
 
 class ReportUnitTests(unittest.TestCase):
+    def test_data_first_with_partial_domain_coverage_and_legacy_summary(self):
+        sources = [{"news_item_id": str(uuid4()), "title": "资料", "url": url} for url in
+                   ("https://A.example/1", "https://a.example/2", "https://b.example/3", "", "https://unused.example")]
+        citations = [{"news_item_id": item["news_item_id"], "quote": "原文"} for item in sources[:4]]
+        result = AnalysisResult(run_id=uuid4(), analysis_session_id=None, status="success", termination_reason=None,
+            analysis={"summary": "旧版完整结论" * 20, "findings": [
+                {"text": "发现", "citations": citations}, {"text": "补充", "citations": citations[:1]}],
+                "limitations": []}, sources=sources)
+        html = render_analysis_report(result, question="分布如何？")
+        self.assertIn("引用资料（篇）</dt><dd>4", html)
+        self.assertIn("已识别域名</dt><dd>2", html)
+        self.assertIn("单一域名最高占比</dt><dd>50.0%", html)
+        self.assertIn("有 1 篇无法识别域名", html)
+        self.assertIn('<meter min="0" max="4" value="2">', html)
+        self.assertLess(html.index('id="overview"'), html.index("<details><summary>展开完整结论"))
+        self.assertNotIn("unused.example", html)
+
     def test_plain_text_escaping_reference_dedup_and_anchor_targets(self):
         identity = str(uuid4())
         result = AnalysisResult(run_id=uuid4(), analysis_session_id=None, status="partial", termination_reason="unresolved",
@@ -92,7 +109,16 @@ class ReportAPITests(AccountDatabaseFixture):
             AgentAction(final={"summary": "一大段自由格式的说明", "findings": [], "limitations": ["证据不足"]}),
             AgentAction(final={"summary": summary, "findings": [], "limitations": ["证据不足"]}))
         run = await submit_run(self.sessions, snapshot, owner_id=owner)
-        await execute_run(run, session_factory=self.sessions, ai_client=model)
+        from src.tracing import trace_headers, trace_id
+        from src.worker import dispatch_one
+        headers = {}
+
+        async def publish(run_id):
+            self.assertEqual(run_id, run)
+            headers.update(trace_headers())
+
+        self.assertTrue(await dispatch_one(self.sessions, publish))
+        await execute_run(run, session_factory=self.sessions, ai_client=model, headers=headers)
         self.assertIn("validation_feedback", model.calls[1])
         result = await analysis_result(self.sessions, run, owner_id=owner)
         self.assertEqual(result.analysis.summary, summary)
@@ -101,6 +127,36 @@ class ReportAPITests(AccountDatabaseFixture):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.text.count('class="conclusion-row"'), 3)
         self.assertIn("<dt>待确认</dt>", response.text)
+        self.assertLess(response.text.index('<details class="report-details">'), response.text.index('id="brief"'))
+        trace = await self.client.get(f"/api/runs/{run}/diagnostics", headers=self.headers(token))
+        self.assertEqual(trace.status_code, 200)
+        self.assertEqual(trace.json()["trace_id"], trace_id(run))
+        for suffix in ("", "/analysis/trace"):
+            status = await self.client.get(f"/api/runs/{run}{suffix}", headers=self.headers(token))
+            self.assertEqual(status.json()["trace_id"], trace_id(run))
+        self.assertNotIn("system_prompt", trace.text)
+        self.assertNotIn("一大段自由格式", trace.text)
+        self.assertEqual(trace.json()["status"], result.status)
+        self.assertEqual(trace.json()["items"][0]["stage"], "model_validation")
+        self.assertEqual(trace.json()["items"][0]["error_type"], "CompletionIssue")
+        async with self.sessions.begin() as session:
+            await session.execute(update(analysis_sessions).where(analysis_sessions.c.run_id == run)
+                .values(expires_at=datetime.now(UTC) - timedelta(seconds=1)))
+        expired = (await self.client.get(f"/api/runs/{run}/diagnostics", headers=self.headers(token))).json()
+        self.assertTrue(expired["trace_expired"])
+        self.assertEqual(expired["items"], [])
+
+    async def test_diagnostics_before_session_open(self):
+        from unittest.mock import patch
+        owner = UUID((await self.register())["id"])
+        snapshot = {"execution": {"resolved_mode": "agent"}, "analysis": {"limits": {}}}
+        run = await submit_run(self.sessions, snapshot, owner_id=owner)
+        with patch("src.service.analysis_service.purge_expired_traces", side_effect=TimeoutError("secret")):
+            await execute_run(run, session_factory=self.sessions)
+        response = await self.client.get(f"/api/runs/{run}/diagnostics", headers=self.headers(await self.login()))
+        self.assertNotIn("secret", response.text)
+        self.assertEqual(response.json()["items"][0]["stage"], "trace_cleanup")
+        self.assertEqual(response.json()["status"], "failed")
 
     async def test_report_reads_saved_analysis_downloads_and_preserves_owner_scope(self):
         owner = UUID((await self.register())["id"])
@@ -132,10 +188,39 @@ class ReportAPITests(AccountDatabaseFixture):
         download = await self.client.get(f"/api/runs/{run}/report?download=true", headers=self.headers(token))
         self.assertIn(f"interestread-{run}.html", download.headers["Content-Disposition"])
         self.assertEqual(download.text, response.text)
+        path = f"/api/runs/{run}/evaluation"
+        headers = self.headers(token)
+        initial = (await self.client.get(path, headers=headers)).json()
+        self.assertEqual(initial["cited_items_per_finding"], [1])
+        self.assertEqual(initial["meeting_citation_target"], 0)
+        self.assertIsNone(initial["review_counts"])
+        body = {"result_hash": initial["result_hash"], "answered": True, "verdicts": ["supported"]}
+        for changes, status in [({"result_hash": "0" * 64}, 409), ({"verdicts": []}, 409),
+                                ({"owner_id": str(owner)}, 422), ({"verdicts": ["made_up"]}, 422)]:
+            self.assertEqual((await self.client.put(path, headers=headers, json=body | changes)).status_code, status)
+        saved = await self.client.put(path, headers=headers, json=body)
+        self.assertEqual(saved.json()["review_counts"]["supported"], 1)
+        self.assertEqual((await self.client.get(path, headers=headers)).json(), saved.json())
+        rendered = await self.client.get(f"/api/runs/{run}/report", headers=headers)
+        self.assertIn("原文支持", rendered.text)
+        self.assertIn("1/1 · 100%", rendered.text)
         await self.register("other")
         other = await self.login("other")
         for headers, expected in ((self.headers(other), 404), (self.headers("shared-business-key"), 404), ({}, 401)):
             self.assertEqual((await self.client.get(f"/api/runs/{run}/report", headers=headers)).status_code, expected)
+            self.assertEqual((await self.client.get(path, headers=headers)).status_code, expected)
+            self.assertEqual((await self.client.get(f"/api/runs/{run}/diagnostics", headers=headers)).status_code, expected)
+        self.assertEqual((await self.client.put(path, headers=self.headers(other), json=body)).status_code, 404)
+        from alembic import command
+        from alembic.config import Config
+        def check_downgrade(sync):
+            config = Config("alembic.ini")
+            config.attributes["connection"] = sync
+            command.stamp(config, "20261212_17")
+            with self.assertRaisesRegex(RuntimeError, "存在报告复核记录"):
+                command.downgrade(config, "20261204_16")
+        async with self.engine.begin() as connection:
+            await connection.run_sync(check_downgrade)
         pending = await submit_run(self.sessions, snapshot, owner_id=owner)
         self.assertEqual((await self.client.get(f"/api/runs/{pending}/report", headers=self.headers(token))).status_code, 409)
         workflow = await submit_run(self.sessions, {"execution": {"task_type": "workflow", "resolved_mode": "workflow"}},
