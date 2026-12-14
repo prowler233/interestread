@@ -116,10 +116,16 @@ async def fetch_source(client, settings, source, opencli_lock) -> tuple[bytes, s
         return await _download(client, settings, str(settings.newsnow.api_url),
                                params={"id": source.id}, headers=settings.newsnow.headers)
     if isinstance(source, RAJSource):
+        if source.id.startswith("feed-usr-"):
+            from src.news.public_feed import download_feed
+            return await download_feed(source.url, settings)
         return await _download(client, settings, str(source.url))
 
     # 多个 OpenCLI 来源可能共用同一个浏览器会话。
     async with opencli_lock:
+        if source.id.startswith("device-"):
+            from src.service.device_service import request_local
+            return await request_local(settings, source), None, 1
         for attempt in range(1, settings.retries + 2):
             try:
                 return await _opencli(settings, source), None, attempt

@@ -128,14 +128,21 @@ async function create() {
                 }
               : {}),
           };
-    await submit("/runs", body);
+    const created = await submit("/runs", body);
     creating.value = false;
     question.value = "";
     notify("任务已提交");
+    if (body.task_type === "agent") {
+      location.hash = "investigation/" + created.run_id;
+      return;
+    }
     await refresh(0);
   } finally {
     busy.value = false;
   }
+}
+function openInvestigation(run: Run) {
+  location.hash = "investigation/" + run.run_id;
 }
 async function inspect(run: Run) {
   errors.value = (
@@ -175,8 +182,7 @@ onUnmounted(() => clearInterval(timer));
   <div class="metrics">
     <article class="card" v-for="m in metrics" :key="m.title">
       <div class="row">
-        <span>{{ m.title }}</span
-        ><component :is="m.icon" />
+        <span>{{ m.title }}</span><component :is="m.icon" />
       </div>
       <div class="row">
         <b
@@ -216,7 +222,12 @@ onUnmounted(() => clearInterval(timer));
         </button>
       </div>
       <div v-for="run in runs?.items" :key="run.run_id" class="item run">
-        <button class="name" @click="inspect(run)">
+        <button
+          class="name"
+          @click="
+            run.task_type === 'agent' ? openInvestigation(run) : inspect(run)
+          "
+        >
           <component
             :is="
               run.event_id ? Orbit : run.task_type === 'agent' ? Bot : Layers
@@ -245,7 +256,12 @@ onUnmounted(() => clearInterval(timer));
             <Download />{{
               run.task_type === "agent" ? "报告" : "结果"
             }}</button
-          ><button class="link" @click="inspect(run)">详情</button>
+          ><a
+            v-if="run.task_type === 'agent'"
+            :href="'#investigation/' + run.run_id"
+            >调查详情</a
+          >
+          <button v-else class="link" @click="inspect(run)">详情</button>
         </div>
       </div>
     </div>
@@ -289,7 +305,7 @@ onUnmounted(() => clearInterval(timer));
         </p>
       </template>
       <p v-else>
-        已选择 {{ settings?.effective.source_ids.length }} 个来源，使用<a
+        已选择 <a href="#sources">{{ settings?.effective.source_ids.length }} 个信息源</a>，使用<a
           href="#preferences"
           >个人设置</a
         >中保存的关键词。

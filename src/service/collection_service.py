@@ -26,14 +26,24 @@ class SupplementaryCollection:
     def __init__(self, store, *, transport=None):
         self.store, self.transport = store, transport
 
-    def settings(self):
+    def settings(self, personal=None):
         # 业务来源沿用快照；请求头凭据不持久化，执行时从服务器安全配置读取。
-        current = CrawlSettings.load()
+        from src.service.personal_source_service import merge_directory
+        current = merge_directory(CrawlSettings.load(), personal)
         return executable_crawl(self.store.snapshot["collection"], current, self.store.owner_id)
 
     def capabilities(self):
         """工具协议按任务快照稳定生成；执行时再核对当前配置，保证恢复可复用决定。"""
         return collection_capabilities(snapshot_crawl(self.store.snapshot["collection"], self.store.owner_id))
+
+    async def live_settings(self):
+        from src.service.personal_source_service import directory
+        store = self.store
+        personal = await directory(store.sessions, store.owner_id) if store.owner_id and hasattr(store, "sessions") else None
+        return self.settings(personal)
+
+    async def live_catalog(self):
+        return {"items": [item.model_dump() for item in collection_capabilities(await self.live_settings())]}
 
     def catalog(self):
         return {"items": [capability.model_dump() for capability in collection_capabilities(self.settings())]}
@@ -55,7 +65,7 @@ class SupplementaryCollection:
         batch_size = store.limits.get("candidate_batch_size", 20)
         if store.limits.get("max_collection_calls", 3) == 0:
             raise ValueError("补充采集次数预算已耗尽")
-        crawl = self.settings()
+        crawl = await self.live_settings()
         selected = set(args.source_ids)
         allowed = {source.id for source in crawl.iter_sources() if source.enabled}
         if not selected <= allowed:
@@ -85,7 +95,12 @@ class SupplementaryCollection:
             "platforms": crawl.platforms.model_copy(update={"sources": sources(crawl.platforms.sources)})})
         queries = {source.id: [query] for source in crawl.iter_sources()
                    if source.enabled and getattr(source, "needs_query", False)}
-        result = await collect_result(crawl, transport=self.transport, search_queries=queries)
+        from contextlib import nullcontext
+        from src.service.device_service import local_execution
+        execution = local_execution(store.sessions, store.run_id, store.version, context.idempotency_key) if any(
+            key.startswith("device-") for key in selected) else nullcontext()
+        with execution:
+            result = await collect_result(crawl, transport=self.transport, search_queries=queries)
         items = result.items
         # 原生搜索交给来源检索，不以完整查询词逐字匹配二次删掉平台命中；刷新时过滤是可选行为。
         accepted = [item for item in items if operation == "search" or query is None or query.casefold() in

@@ -4,7 +4,7 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import (
-    CheckConstraint, Computed, DateTime, ForeignKey, Index, Integer,
+    Table, Column, CheckConstraint, Computed, DateTime, ForeignKey, Index, Integer,
     Text, UniqueConstraint, Uuid, text, func,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -27,9 +27,39 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(Text, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     disabled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    is_admin: Mapped[bool] = mapped_column(server_default=text("false"))
+    recovery_email: Mapped[str | None] = mapped_column(Text)
+    active_limit: Mapped[int | None] = mapped_column(Integer)
+    daily_limit: Mapped[int | None] = mapped_column(Integer)
 
 
 users = User.__table__
+
+
+class AccountCode(Base):
+    """每个账户的每种用途仅一份未消费的验证码摘要。"""
+    __tablename__ = "account_codes"
+    user_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    purpose: Mapped[str] = mapped_column(Text, primary_key=True)
+    digest: Mapped[str] = mapped_column(Text)
+    email: Mapped[str] = mapped_column(Text)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+
+
+account_codes = AccountCode.__table__
+
+
+class AdminAction(Base):
+    """后台操作审计，仅保存操作者、目标、动作与时间。"""
+    __tablename__ = "admin_actions"
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    actor: Mapped[str] = mapped_column(Text)
+    target: Mapped[str] = mapped_column(Text)
+    action: Mapped[str] = mapped_column(Text)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
+
+
+admin_actions = AdminAction.__table__
 
 
 class UserSession(Base):
@@ -385,3 +415,28 @@ class AnalysisToolCall(Base):
 
 
 analysis_tool_calls = AnalysisToolCall.__table__
+
+
+user_feeds = Table("user_feeds", metadata,
+    Column("id", Uuid, primary_key=True),
+    Column("user_id", Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False),
+    Column("name", Text, nullable=False), Column("url", Text, nullable=False),
+    Column("verified_at", DateTime(timezone=True), nullable=False),
+    UniqueConstraint("user_id", "url"))
+
+user_devices = Table("user_devices", metadata,
+    Column("id", Uuid, primary_key=True),
+    Column("user_id", Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True),
+    Column("name", Text, nullable=False), Column("digest", Text, unique=True, nullable=False),
+    Column("capabilities", JSONB, nullable=False), Column("authorized", JSONB, nullable=False),
+    Column("seen_at", DateTime(timezone=True)))
+
+device_jobs = Table("device_jobs", metadata,
+    Column("id", Uuid, primary_key=True),
+    Column("device_id", Uuid, ForeignKey("user_devices.id", ondelete="CASCADE"), nullable=False, index=True),
+    Column("run_id", Uuid, ForeignKey("processing_runs.id", ondelete="CASCADE"), nullable=False),
+    Column("version", Integer, nullable=False), Column("key", Text, nullable=False),
+    Column("capability", Text, nullable=False), Column("query", Text),
+    Column("item_limit", Integer, nullable=False), Column("expires_at", DateTime(timezone=True), nullable=False),
+    Column("claim", Uuid), Column("result", JSONB),
+    UniqueConstraint("run_id", "key"))

@@ -1,6 +1,7 @@
 """API 请求和响应模型。集中定义 body 和 response_model 的字段与校验规则。"""
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
+from pydantic import HttpUrl, StringConstraints
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, computed_field, field_validator, model_validator
@@ -46,6 +47,37 @@ class PasswordChange(BaseModel):
         if self.current_password == self.new_password:
             raise ValueError("新密码与当前密码相同")
         return self
+
+
+class RecoveryRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    username: str = Field(min_length=3, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+
+
+class VerifyCode(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    code: SecretStr = Field(min_length=12, max_length=32)
+
+
+class RecoverPassword(RecoveryRequest, VerifyCode):
+    new_password: SecretStr = Field(min_length=12, max_length=256)
+
+
+class BindEmail(BaseModel):
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+    email: str = Field(max_length=254, pattern=r"^[A-Za-z0-9_+.-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}$")
+    current_password: SecretStr = Field(min_length=12, max_length=256)
+
+
+class UserLimits(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    active_limit: int | None = Field(ge=1, le=1000)
+    daily_limit: int | None = Field(ge=1, le=100000)
+
+
+class RegistrationSwitch(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    enabled: bool
 
 
 class UserRead(BaseModel):
@@ -120,6 +152,48 @@ class SettingLocation(BaseModel):
     edit_via: str
 
 
+Capability = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62} (search|hot|trending|latest|top|hot-search|ranking)$")]
+
+
+class NamedSource(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    name: str = Field(min_length=1, max_length=64)
+
+
+class FeedBody(NamedSource):
+    url: HttpUrl
+
+
+class DeviceGrants(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    authorized: list[Capability] = Field(max_length=300)
+
+
+class LocalItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(min_length=1, max_length=1000)
+    url: HttpUrl
+    author: str = Field(default="", max_length=256)
+    source_excerpt: str = Field(default="", max_length=2000)
+    content: str = Field(default="", max_length=10000)
+    published_at: str = Field(default="", max_length=80)
+
+
+class DeviceExchange(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    capabilities: list[Capability] | None = Field(default=None, max_length=300)
+    job_id: UUID | None = None
+    claim: UUID | None = None
+    ok: bool = False
+    items: list[LocalItem] = Field(default_factory=list, max_length=100)
+
+    @model_validator(mode="after")
+    def valid_exchange(self):
+        if bool(self.job_id) != bool(self.claim) or (self.job_id and self.capabilities is not None):
+            raise ValueError("设备请求与领取凭证不匹配")
+        return self
+
+
 class SettingsSource(BaseModel):
     id: str
     name: str
@@ -136,6 +210,8 @@ class UserSettingsRead(BaseModel):
     defaults: UserPreferencesBody
     effective: UserPreferencesBody
     origins: dict[str, str]
+    devices: list[dict] = Field(default_factory=list)
+    feeds: list[dict] = Field(default_factory=list)
     sources: list[SettingsSource]
     server: dict
     locations: list[SettingLocation]

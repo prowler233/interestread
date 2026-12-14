@@ -4,7 +4,8 @@ import logging
 from src.tracing import log_event, span, trace_id
 from contextlib import suppress
 
-from sqlalchemy import func, select
+from sqlalchemy import column, func, select
+from sqlalchemy.dialects.postgresql import JSONB
 from src.ai_client import AIClient, AISettings
 from src.agent.loop import AgentLoop
 from src.agent.hooks import HookBlocked, HookError, HookRegistry
@@ -14,9 +15,9 @@ from src.db.analysis_store import AnalysisStore, purge_expired_traces
 from src.tools.news_tools import NewsTools, align_delivery
 from src.tools.event_tools import EventTools
 from src.db.database import ExecutionLost, fetch_page, now
-from src.db.tables import analysis_messages, analysis_model_calls, analysis_sessions, analysis_tool_calls
+from src.db.tables import analysis_messages, analysis_model_calls, analysis_sessions, analysis_tool_calls, processing_runs
 from src.db.failures import ProcessingError, save_run_failure
-from src.service.run_service import (RunResultUnavailable, begin_run, maintain_run_lease,
+from src.service.run_service import (RunNotFound, RunResultUnavailable, begin_run, maintain_run_lease,
                                      mark_terminated, raise_if_lease_lost, require_run)
 
 logger = logging.getLogger(__name__)
@@ -187,6 +188,56 @@ async def analysis_result(sessions, run_id, *, run=None, owner_id=None):
         presentation=run["summary"].get("presentation"),
         termination_reason=state["termination_reason"] if state else "not_started",
         usage=state["usage"] if state else {})
+
+
+async def analysis_progress(sessions, run_id, *, owner_id, limit, offset):
+    """读取本人任务的计划与调用摘要。轮询不返回模型消息、工具输入输出或证据正文。"""
+    run, state, tool = processing_runs.c, analysis_sessions.c, analysis_tool_calls.c
+    snapshot = run.config_snapshot
+    async with sessions() as session:
+        row = (await session.execute(select(
+            run.status, run.started_at, run.finished_at, snapshot["analysis"]["question"].astext,
+            state.id, state.expires_at, state.plan_state, state.termination_reason,
+            state.final_result["summary"].astext.is_not(None).label("has_result"),
+        ).select_from(processing_runs.outerjoin(analysis_sessions, state.run_id == run.id)).where(
+            run.id == run_id, run.owner_id == owner_id,
+            snapshot["execution"]["resolved_mode"].astext == "agent"))).one_or_none()
+        if not row:
+            raise RunNotFound(run_id)
+        status, started, finished, question, session_id, expires, plan, reason, has_result = row
+        expired = bool(expires and expires <= now())
+        result = {"run_id": run_id, "trace_id": trace_id(run_id), "status": status,
+                  "question": question, "started_at": started, "finished_at": finished,
+                  "termination_reason": reason, "expired": expired, "plan": None,
+                  "report_ready": has_result and status in ("success", "partial"),
+                  "tools": None, "screening": None, "retained": []}
+        if expired or not session_id:
+            return result
+        if plan:
+            result["plan"] = {"phase": plan["phase"], "replans": plan.get("replans", 0),
+                "tasks": [{k: task.get(k) for k in ("id", "description", "status", "depends_on",
+                                                      "completion_conditions")} for task in plan.get("tasks", [])]}
+        calls = select(tool.id, tool.task_id, tool.name, tool.status, tool.started_at,
+            tool.duration_ms, tool.attempts, tool.reused, tool.error_type).where(tool.session_id == session_id)
+        total = await session.scalar(select(func.count()).select_from(analysis_tool_calls)
+                                     .where(tool.session_id == session_id))
+        items = (await session.execute(calls.order_by(tool.started_at.desc().nulls_first(),
+            tool.position, tool.id).offset(offset).limit(limit))).mappings().all()
+        result["tools"] = {"items": [dict(item) for item in items], "total": total}
+        # 只提取已交付候选的筛选状态与来源，避免把缓存快照随轮询传回。
+        entry = func.jsonb_each(state.evidence).table_valued("key", column("value", JSONB))
+        value = entry.c.value
+        candidates = (await session.execute(select(entry.c.key, value["screening"]["status"].astext,
+            value["title"].astext, value["url"].astext).select_from(analysis_sessions.join(
+                entry, state.id == session_id)).where(value["screening"]["status"].astext.is_not(None)))).all()
+        counts = dict.fromkeys(("keep", "pending", "skip", "defer"), 0)
+        for key, decision, title, url in candidates:
+            if decision in counts:
+                counts[decision] += 1
+            if decision == "keep":
+                result["retained"].append({"news_item_id": key, "title": title, "url": url})
+        result["screening"] = counts
+        return result
 
 
 async def analysis_trace(sessions, run_id, kind, *, limit, offset, owner_id=None):

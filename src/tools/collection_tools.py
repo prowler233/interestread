@@ -57,7 +57,7 @@ class CollectionTools(ToolRegistry):
         async def unavailable(args):
             raise ValueError("采集工具需要服务器生成的执行上下文")
         async def catalog(args):
-            return service.catalog()
+            return await service.live_catalog()
         if store.snapshot.get("collection_tool_protocol") == "search_refresh_v2":
             tools = [Tool(name="list_collection_sources", description="查看当前允许来源及 operation：refresh 拉取列表，search 原生搜索；不是库内已观察来源统计。",
                           arguments=CatalogArgs, execute=catalog)]

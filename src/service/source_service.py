@@ -20,7 +20,9 @@ class CollectionCapability(BaseModel):
 def authorized_crawl(crawl, owner_id):
     """当前只有系统范围可执行服务器 OpenCLI，个人订阅选择不构成平台授权。"""
     if owner_id is not None:
-        return crawl.model_copy(update={"platforms": crawl.platforms.model_copy(update={"enabled": False})})
+        remote = [s for s in crawl.platforms.sources if s.id.startswith("device-") and s.detail is None]
+        return crawl.model_copy(update={"platforms": crawl.platforms.model_copy(update={
+            "enabled": crawl.platforms.enabled and bool(remote), "sources": remote, "web_read_hosts": []})})
     return crawl
 
 

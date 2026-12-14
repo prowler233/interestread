@@ -34,96 +34,143 @@ newsnow:
     limit: 30
   - id: weibo
     name: 微博热搜
-    enabled: false
+    enabled: true
     limit: 30
   - id: baidu
     name: 百度热搜
-    enabled: false
+    enabled: true
     limit: 30
   - id: toutiao
     name: 今日头条
-    enabled: false
+    enabled: true
     limit: 30
   - id: douyin
     name: 抖音热榜
-    enabled: false
+    enabled: true
     limit: 30
   - id: bilibili-hot-search
     name: 哔哩哔哩热搜
-    enabled: false
+    enabled: true
     limit: 30
   - id: thepaper
     name: 澎湃新闻
-    enabled: false
+    enabled: true
     limit: 30
   - id: ifeng
     name: 凤凰网
-    enabled: false
+    enabled: true
     limit: 30
   - id: tieba
     name: 百度贴吧
-    enabled: false
+    enabled: true
     limit: 30
   - id: ithome
     name: IT之家
-    enabled: false
+    enabled: true
     limit: 30
   - id: v2ex-share
     name: V2EX 最新分享
-    enabled: false
+    enabled: true
     limit: 30
   - id: solidot
     name: Solidot
-    enabled: false
+    enabled: true
     limit: 30
   - id: sspai
     name: 少数派
-    enabled: false
+    enabled: true
     limit: 30
   - id: juejin
     name: 稀土掘金
-    enabled: false
+    enabled: true
     limit: 30
   - id: coolapk
     name: 酷安
-    enabled: false
+    enabled: true
     limit: 30
   - id: nowcoder
     name: 牛客
-    enabled: false
+    enabled: true
     limit: 30
   - id: wallstreetcn-hot
     name: 华尔街见闻最热
-    enabled: false
+    enabled: true
     limit: 30
   - id: wallstreetcn-quick
     name: 华尔街见闻快讯
-    enabled: false
+    enabled: true
     limit: 30
   - id: cls-hot
     name: 财联社热门
-    enabled: false
+    enabled: true
     limit: 30
   - id: cls-telegraph
     name: 财联社电报
-    enabled: false
+    enabled: true
     limit: 30
   - id: xueqiu-hotstock
     name: 雪球热门股票
-    enabled: false
+    enabled: true
     limit: 30
   - id: gelonghui
     name: 格隆汇
-    enabled: false
+    enabled: true
     limit: 30
   - id: hupu
     name: 虎扑
-    enabled: false
+    enabled: true
     limit: 30
   - id: dongqiudi
     name: 懂球帝
-    enabled: false
+    enabled: true
     limit: 30
+  - id: zaobao
+    name: "联合早报"
+  - id: mktnews-flash
+    name: "MKTNews 快讯"
+  - id: wallstreetcn-news
+    name: "华尔街见闻 最新"
+  - id: aihot
+    name: "AIHOT"
+  - id: sputniknewscn
+    name: "卫星通讯社"
+  - id: cankaoxiaoxi
+    name: "参考消息"
+  - id: pcbeta-windows11
+    name: "远景论坛 Win11"
+  - id: cls-depth
+    name: "财联社 深度"
+  - id: fastbull-express
+    name: "法布财经 快讯"
+  - id: fastbull-news
+    name: "法布财经 头条"
+  - id: hackernews
+    name: "Hacker News"
+  - id: producthunt
+    name: "Product Hunt"
+  - id: github-trending-today
+    name: "Github Today"
+  - id: kaopu
+    name: "靠谱新闻"
+  - id: jin10
+    name: "金十数据"
+  - id: chongbuluo-latest
+    name: "虫部落 最新"
+  - id: chongbuluo-hot
+    name: "虫部落 最热"
+  - id: douban
+    name: "豆瓣 热门电影"
+  - id: steam
+    name: "Steam 在线人数"
+  - id: tencent-hot
+    name: "腾讯新闻 综合早报"
+  - id: freebuf
+    name: "Freebuf 网络安全"
+  - id: qqvideo-tv-hotsearch
+    name: "腾讯视频 热搜榜"
+  - id: iqiyi-hot-ranklist
+    name: "爱奇艺 热播榜"
+
 # OpenCLI 自选平台来源
 # 在 Python 所在系统环境安装 OpenCLI，并确保能执行 opencli 命令。
 # site / command 填 OpenCLI 的站点和只读命令。args 填参数，fields 填“项目字段: 返回字段”。

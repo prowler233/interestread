@@ -18,6 +18,30 @@ uv run uvicorn src.main:app --host 127.0.0.1 --port 8000
 
 工作台显示任务配额和分页记录，页面可见且有活动任务时每 15 秒刷新。资讯库支持搜索已保留资讯、阅读正文并创建事件。事件追踪显示分来源的去重资讯数、事实时间线和原文链接。手动规则要求至少两个不同的原文短语。刷新事件会创建独立任务，可从工作台返回对应事件。
 
+### 忘记账户密码
+
+具有服务器及项目数据库操作权限的维护者可以在项目根目录运行 `uv run python -m src.manage reset-password --username admin`。将 admin 换成目标用户名，在终端两次输入新密码。此操作会撤销该账户的全部会话，保留个人配置、密钥和业务数据。账户名 admin 不授予管理权限，后台权限须由服务器终端单独授予。
+
+### 自助找回与管理后台
+
+普通用户从 `/login` 登录或注册，在个人账户安全页 `/#security` 输入当前密码并用邮件验证码绑定恢复邮箱。通知邮箱不会自动成为恢复邮箱。忘记密码时在登录页输入用户名申请重置，使用 10 分钟内有效的一次性验证码设置新密码。未绑定时由服务器维护者核实身份后使用上述终端命令。部署前配置 SMTP 并开启 `SMTP_ENABLED=true`，在实际收件箱验证收信。
+
+管理员使用同一账户密码从 `/admin/login` 登录，访问 `/admin`。仅在服务器终端对已有账户运行 `uv run python -m src.manage grant-admin --username NAME --migrate` 授权，使用 `uv run python -m src.manage revoke-admin --username NAME` 撤权。角色变更会注销旧会话。后台可查看任务状态、账户和操作记录，调整普通用户并发与每日额度、停用或启用账户、强制退出、申请向已验证邮箱发送重置邮件。后台不展示用户密钥和调查正文。
+
+`API_REGISTRATION_ENABLED=true` 允许开放注册。管理员可以在后台暂停或恢复注册，状态写入服务器的 `config/registration.json`。多实例部署需共享此可写文件所在的持久化目录。环境开关关闭时后台不能重新开放注册。
+
+### Agent 调查详情
+
+新建 Agent 任务后自动进入调查详情，也可从工作台点击「调查详情」重新打开。排队和运行期间，页面可见时每 6 秒读取一次 `GET /api/runs/{run_id}/analysis/progress`。任务完成后停止轮询。可在详情页取消运行或申请恢复失败任务。
+
+| 页面 | 数据口径 |
+| --- | --- |
+| 执行过程 | 当前计划中的已完成子任务数和总数。重新规划会改变分母。工具按调用记录计数，重试和缓存复用单独标记。耗时从任务提交时起算，包含排队。 |
+| 证据来源 | 调查中的保留候选仅代表相关性。结束后按资讯 ID 关联发现、原文引句、最终引用和图表样本。 |
+| 可视化报告 | 使用同源用户会话加载已保存报告，支持下载离线 HTML。查看报告不会重新采集或调用模型。 |
+
+执行记录过期后隐藏计划、工具和临时候选，仍可访问已保存的最终来源和报告。进度接口按当前用户隔离，工具摘要不返回工具参数、结果正文或模型消息。旧任务没有分步计划或筛选记录时不补造历史数据。
+
 ## 任务追踪与 Jaeger
 
 在项目根目录启动追踪容器。API、投递器和 Celery 仍按下节启动，三者使用相同的服务器环境设置。
@@ -165,7 +189,7 @@ run_id 可用作客户端幂等 ID：重复 ID 返回已有任务，忽略新请
 
 Agent 的采集工具直接由现有来源配置和授权规则生成，不维护第二份“给 LLM 开放哪些来源”的设置。新任务按来源能力分别生成 `refresh_sources.source_ids` 和 `search_sources.source_ids` 的严格枚举：全局、渠道、单来源都启用且当前身份有权使用时才能进入对应工具。没有某类来源时不注册该工具；无可采来源或 `max_collection_calls=0` 时不注册采集及目录工具，库内查询仍保留。
 
-`list_collection_sources` 查询当前仍可执行的来源，返回 source_id、名称、渠道、operation（refresh/search）、是否支持平台搜索及每次采集的条数上限；不向模型公开连接 URL、Shell 参数或请求头。Workflow 的个人来源选择不控制此目录，当前授权仍沿用用户与系统范围：个人可使用启用的 NewsNow/Feed，服务器 OpenCLI 只供系统范围使用。
+`list_collection_sources` 查询当前仍可执行的来源，返回 source_id、名称、渠道、operation（refresh/search）、是否支持平台搜索及每次采集的条数上限；不向模型公开连接 URL、Shell 参数或请求头。Workflow 的个人来源选择不控制此目录，当前授权仍沿用用户与系统范围：个人可使用启用的 NewsNow/Feed 和本人设备已授权的 OpenCLI 能力，服务器 OpenCLI 只供系统范围使用。
 
 | 工具 | 获取方式 | 参数语义 |
 |---|---|---|
@@ -204,7 +228,7 @@ Agent 的采集工具直接由现有来源配置和授权规则生成，不维�
 
 #### 云端存储与全局规则
 
-面向公网的实例设置 `API_PUBLIC_MODE=true`，通过 HTTPS 访问根路径 `/`。该模式优先于 `API_AUTH_ENABLED`，业务接口仅接受用户会话，匿名和共享 API Key 都无法访问系统任务。内部系统接口如有需要，单独运行在受限网络，开启 `API_AUTH_ENABLED=true` 并设置独立的 `API_KEY`。首次启动 API 自动迁移到 `20261213_19`。多个实例共用服务器配置、PostgreSQL、Redis、队列名和同一份受保护的 `USER_CREDENTIALS_ENCRYPTION_KEY`。
+面向公网的实例设置 `API_PUBLIC_MODE=true`，通过 HTTPS 访问根路径 `/`。该模式优先于 `API_AUTH_ENABLED`，业务接口仅接受用户会话，匿名和共享 API Key 都无法访问系统任务。内部系统接口如有需要，单独运行在受限网络，开启 `API_AUTH_ENABLED=true` 并设置独立的 `API_KEY`。首次启动 API 自动迁移到 `20261213_20`。多个实例共用服务器配置、PostgreSQL、Redis、队列名和同一份受保护的 `USER_CREDENTIALS_ENCRYPTION_KEY`。
 
 #### 个人工作台
 
@@ -274,7 +298,7 @@ Agent 的采集工具直接由现有来源配置和授权规则生成，不维�
 
 工具协议使用任务快照，恢复时不会因为新启用来源而扩大范围；执行前再次核对当前配置，关闭来源、关闭渠道/总开关或更换采集目标会阻止旧任务继续调用该来源。当前配置降低条数上限时取较小值；新增来源或来源 URL/OpenCLI 命令变更需新建任务才能使用。此处是执行权限复核，不改写原业务快照、预算或已保存证据。配置读取失败不会回退到旧快照继续联网采集。
 
-来源采集复用 `service/source_service.py` 和原有工具注册机制；全网搜索通过独立 `web_search` 调用当前模型服务商的搜索 API。本地设备授权与 OpenCLI 动态发现尚未接入，当前不会把任意 OpenCLI 命令自动交给模型。
+来源采集复用 `service/source_service.py` 和原有工具注册机制；全网搜索通过独立 `web_search` 调用当前模型服务商的搜索 API。本地设备按用户授权的只读搜索或榜单能力执行任务，模型不能提交命令行。
 
 ### 使用模型服务商自身的全网搜索
 
@@ -292,7 +316,7 @@ Agent 的采集工具直接由现有来源配置和授权规则生成，不维�
 
 部署时，在启动 Celery worker 的同一用户和环境中确认 `command -v opencli` 能找到命令，再用 `opencli doctor` 检查浏览器连接。首次验收可先在这个环境运行 `opencli web read --url https://huggingface.co/blog/allenai/molmoweb2 --stdout true --download-images false`。加入主机授权后创建新的系统任务。正文补取在候选筛选后进行，每次联网读取消耗一个补采名额。例如一次 RSS 刷新和两篇正文补取至少要三个名额。
 
-OpenCLI 详情复用原有执行器、超时、输出大小限制和字段解析，在已有平台来源下可选声明 `detail.command/args/url_hosts/fields`；必须使用实际存在的只读适配器命令，URL 主机精确匹配，`{url}` 为独立参数。见配置示例中的注释说明，不新增另一份适配器目录。普通用户仍无服务器 OpenCLI 登录态权限，设备授权及动态发现尚未接入。OpenCLI 详情可独立于 DeepSeek 搜索开放；公开网页回退才要求可用的官方连接及费用预算。
+OpenCLI 详情复用原有执行器、超时、输出大小限制和字段解析，在已有平台来源下可选声明 `detail.command/args/url_hosts/fields`；必须使用实际存在的只读适配器命令，URL 主机精确匹配，`{url}` 为独立参数。见配置示例中的注释说明，不新增另一份适配器目录。普通用户仍无服务器 OpenCLI 登录态权限，个人设备的动态发现仅面向搜索与榜单。OpenCLI 详情可独立于 DeepSeek 搜索开放；公开网页回退才要求可用的官方连接及费用预算。
 
 资讯 ID 只读取本人范围或本次候选；直接 URL 先在同一范围查找可复用资讯，否则创建本次候选，最终引用才入库。拒绝带凭据和显式私有地址。正文及可用作者/时间等元数据进入现有 PostgreSQL 证据快照，补取后刷新读取缓存，保持已有标题和 URL 身份。成功请求的结果按工具幂等键保存，主动补取后的中断重试也能复用结果；旧任务继续沿用原参数和恢复协议。
 
@@ -496,7 +520,7 @@ TASK_QUEUE_LOW_WATERMARK=500
 
 ## 用户账户、数据隔离与个人配置
 
-个人默认模式、Workflow 来源选择、关键词和通知收件邮箱仅保存在 `user_preferences`。新账户采用中性初值：agent、未选择来源、空关键词、未设收件邮箱。可在 WSL 项目根目录创建账户：
+个人默认模式、Workflow 来源选择、关键词和通知收件邮箱仅保存在 `user_preferences`。新账户采用 agent、空关键词和空通知邮箱。首次创建账户时，若知乎热榜可用就预选它。已有账户保持原选择，主动清空后不会重新勾选。可在 WSL 项目根目录创建账户：
 
 ```bash
 uv run python -m src.manage create-user --username alice --migrate
@@ -505,6 +529,21 @@ uv run python -m src.manage create-user --username alice --migrate
 命令交互读取密码且不回显（12～256 字符），`--migrate` 应用已有迁移；账户和中性个人初值同事务创建，重名时拒绝，不覆盖原密码或个人设置。也可通过 `--password-file` 从单行文件读取。命令不要求开放网络注册，不从共享文件复制个人偏好。账户名 admin 不自动授予跨用户或服务器 OpenCLI 权限；共享 API Key 的系统范围仍独立。
 
 旧部署可执行 `uv run python -m src.manage migrate-personal-settings --username admin --migrate`，将旧 task.yaml 默认模式、filter.yaml 关键词及 `.env` 中的旧个人环境变量、SMTP_TO_EMAIL 迁入指定已有账户，再删除个人字段及 task.yaml。数据库值与旧文件冲突时拒绝覆盖和清理；先提交数据库再清理文件，重跑保持个人值，不另存含密钥的文件副本。实际开发库已完成迁移，admin 的原模式、9 个来源和两条关键词规则保留，收件邮箱也已迁入。通知发送尚未实现，邮箱设置不代表已启用通知。
+
+### 管理 Workflow 的三个来源渠道
+
+升级时运行 `uv run alembic upgrade head` 和 `npm --prefix frontend run build`，随后重启 API 与采集进程。登录后打开「信息源」，勾选需要的来源并保存。个人设置页管理包含及排除关键词。全网搜索仅供 Agent 使用。
+
+- NewsNow 的公共目录取自 [上游 sources.json](https://github.com/newsnext/newsnow/blob/main/shared/sources.json)，示例包含 47 个非别名且未停用的来源。旧部署请对照 `config/crawl.example.yaml` 更新公共目录，保留管理员主动停用的项目。目录开关限制服务可用范围，个人选择只写入 `user_preferences.source_ids`。
+- Feed 支持 RSS、Atom、JSON Feed。在页面输入名称和公开 URL，验证成功即保存到本人目录。个人地址和每次重定向都要通过公网检查，仅用 HTTP/HTTPS 标准端口，禁止提交私有订阅或携带凭据的链接。删除个人源会同步清理本人选择。
+- OpenCLI 需要在安装 OpenCLI 的设备上运行本地 Worker。先在「信息源」绑定设备，保管仅展示一次的令牌。在该设备的项目目录执行以下命令，按终端提示输入令牌。远程部署将地址替换成实际 HTTPS 服务地址。
+
+```bash
+uv run python -m src.local_worker --list
+uv run python -m src.local_worker http://127.0.0.1:8000
+```
+
+Worker 从 PATH 或 nvm 目录寻找 OpenCLI，启动及每十分钟调用一次分页目录发现。刷新设备，展开设备名授权具体能力，再勾选 Workflow 来源。授权即时生效，Agent 可用已授权能力，取消 Workflow 勾选不会撤权。解绑立即撤销设备凭证。只支持只读 search 及 hot、trending、latest、top、hot-search、ranking 等列表，搜索需要包含关键词。执行前核对本机命令说明，额外必填参数或没有标题和链接的返回不适用。平台登录由本机维护，Worker 离线时不会回退服务器。设备回传校验任务归属、租约、版本与领取凭证。每次能力同步时清理过期超过一天的设备任务。
 
 登录后先查看 `GET /api/me/settings`：`preferences` 是数据库个人配置，`defaults` 是固定的应用中性初值，`effective` 是个人值与中性初值合并后的设置；`origins` 标记 user_preferences 或 application_default，不再指向个人配置文件。`sources` 展示选中、启用和授权状态，`locations` 说明修改入口。`server` 只返回安全执行限制摘要，不返回连接密钥、请求头、平台命令或提示词正文。此接口仅接受用户会话，新增代码后需重启未自动重载的 API 进程。
 
@@ -574,7 +613,8 @@ uv run python -m src.manage create-user --username alice --migrate
 | 个人分析 Key、个人搜索 Key | PostgreSQL `user_credentials`（加密） | 按本人、用途、服务商隔离，不回退服务器 Key；主密钥在部署环境 |
 | 用户默认模式、Workflow 来源选择、包含/排除关键词、通知收件邮箱 | PostgreSQL `user_preferences` | 请求 > 本人记录 > 应用中性初值；不从共享文件读取个人默认值 |
 | 用户身份、会话、个人任务及证据 | PostgreSQL 业务表及归属关系 | 身份由认证决定，客户端不能指定 owner_id |
-| 后续订阅周期、来源授权、设备绑定 | 后续个人业务表（尚未实现） | 不写共享 YAML；平台登录态留在本地环境 |
+| 个人订阅地址、设备、授权、设备任务 | user_feeds、user_devices、device_jobs | 仅保存设备令牌摘要，平台登录态留在本地环境 |
+| 订阅周期 | 后续个人业务表 | 定时调度尚未实现 |
 
 系统示例配置可提交，实际 `.env` 和本地 YAML 不提交。个人选择与来源执行授权分开，不能把“勾选来源”解释为“获得平台账户访问权”。
 

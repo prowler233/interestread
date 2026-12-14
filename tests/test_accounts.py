@@ -1,6 +1,7 @@
 """使用隔离 PostgreSQL 模式验证账户、会话和个人配置边界。"""
 import asyncio
 import os
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 import unittest
 from datetime import timedelta
@@ -43,6 +44,8 @@ class AccountUnitTests(unittest.TestCase):
 class AccountDatabaseFixture(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.schema = "test_accounts_" + uuid4().hex
+        directory = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch("src.service.admin_service.REGISTRATION_FILE", Path(directory)/"registration.json"))
         self.enterContext(patch.dict(os.environ, {"TASK_QUEUE_NAME": self.schema}))
         url = DatabaseSettings().sqlalchemy_url()
         self.admin = create_async_engine(url)
@@ -85,6 +88,27 @@ class AccountDatabaseFixture(unittest.IsolatedAsyncioTestCase):
 
 
 class AccountPostgresTests(AccountDatabaseFixture):
+    async def test_operator_reset_preserves_account_and_revokes_only_its_sessions(self):
+        from src.schemas import AccountCredentials
+        from src.service.account_service import InvalidSession, reset_password
+        account = await self.register("admin")
+        await self.register("other")
+        old = [await self.login("admin"), await self.login("admin")]
+        other = await self.login("other")
+        prefs = {"default_task_type": "workflow", "source_ids": ["wire"]}
+        saved = await self.client.put("/api/me/preferences", json=prefs, headers=self.headers(old[0]))
+        body = {"username": "admin", "password": "another long passphrase"}
+        await reset_password(self.sessions, AccountCredentials(**body))
+        for token in old:
+            self.assertEqual((await self.client.get("/api/me", headers=self.headers(token))).status_code, 401)
+        self.assertEqual((await self.client.get("/api/me", headers=self.headers(other))).status_code, 200)
+        self.assertEqual((await self.client.post("/api/auth/login", json=self.credentials("admin"))).status_code, 401)
+        token = (await self.client.post("/api/auth/login", json=body)).json()["access_token"]
+        self.assertEqual((await self.client.get("/api/me", headers=self.headers(token))).json(), account)
+        self.assertEqual((await self.client.get("/api/me/preferences", headers=self.headers(token))).json(), saved.json())
+        with self.assertRaises(InvalidSession):
+            await reset_password(self.sessions, AccountCredentials(**self.credentials("missing")))
+
     async def test_browser_and_password_rotation(self):
         self.settings.public_mode = True
         self.client.base_url = "https://test"
@@ -203,7 +227,7 @@ class AccountPostgresTests(AccountDatabaseFixture):
         alice_token, bob_token = await self.login(), await self.login("bob")
         alice_headers, bob_headers = self.headers(alice_token), self.headers(bob_token)
         empty = {"default_task_type": None, "source_ids": None, "keyword": None, "notification_email": None}
-        neutral = {"default_task_type": "agent", "source_ids": [], "keyword": {"include": [], "exclude": []}, "notification_email": None}
+        neutral = {"default_task_type": "agent", "source_ids": ["zhihu"], "keyword": {"include": [], "exclude": []}, "notification_email": None}
         self.assertEqual((await self.client.get("/api/me/preferences", headers=bob_headers)).json(), neutral)
         body = {"default_task_type": "workflow", "source_ids": ["rss-huggingface"],
                 "keyword": {"include": ["agent -> AI"], "exclude": ["广告"]}, "notification_email": None}

@@ -136,6 +136,10 @@ class ReportAPITests(AccountDatabaseFixture):
             self.assertEqual(status.json()["trace_id"], trace_id(run))
         self.assertNotIn("system_prompt", trace.text)
         self.assertNotIn("一大段自由格式", trace.text)
+        progress_path = f"/api/runs/{run}/analysis/progress"
+        progress = await self.client.get(progress_path, headers=self.headers(token))
+        self.assertTrue(progress.json()["report_ready"])
+        self.assertNotIn("fixture", progress.text)
         self.assertEqual(trace.json()["status"], result.status)
         self.assertEqual(trace.json()["items"][0]["stage"], "model_validation")
         self.assertEqual(trace.json()["items"][0]["error_type"], "CompletionIssue")
@@ -143,6 +147,10 @@ class ReportAPITests(AccountDatabaseFixture):
             await session.execute(update(analysis_sessions).where(analysis_sessions.c.run_id == run)
                 .values(expires_at=datetime.now(UTC) - timedelta(seconds=1)))
         expired = (await self.client.get(f"/api/runs/{run}/diagnostics", headers=self.headers(token))).json()
+        after = (await self.client.get(progress_path, headers=self.headers(token))).json()
+        self.assertTrue(after["expired"] and after["report_ready"])
+        self.assertIsNone(after["tools"])
+        self.assertEqual(after["retained"], [])
         self.assertTrue(expired["trace_expired"])
         self.assertEqual(expired["items"], [])
 
@@ -164,6 +172,10 @@ class ReportAPITests(AccountDatabaseFixture):
         snapshot = {"execution": {"task_type": "agent", "resolved_mode": "agent"}, "analysis": {
             "question": "示例事件的调查结论是什么？", "limits": AgentSettings(_env_file=None).effective_limits()}}
         run = await submit_run(self.sessions, snapshot, owner_id=owner)
+        progress_path = f"/api/runs/{run}/analysis/progress"
+        queued = (await self.client.get(progress_path, headers=self.headers(token))).json()
+        self.assertEqual(queued["status"], "queued")
+        self.assertIsNone(queued["plan"])
         version, _ = await begin_run(self.sessions, run, snapshot)
         store = AnalysisStore(self.sessions, run, version, snapshot["analysis"])
         await store.open()
@@ -171,12 +183,32 @@ class ReportAPITests(AccountDatabaseFixture):
                         url="https://example.org/notice?a=1&b=2", content="示例公告的原文证据")
         await store.retain_candidate_evidence([item])
         identity = str(item_identity(item, owner))
+        evidence = (await store.state())["evidence"]
+        evidence[identity]["screening"] = {"status": "keep", "reason": "不应透传"}
+        async with self.sessions.begin() as session:
+            await session.execute(update(analysis_sessions).where(analysis_sessions.c.run_id == run).values(
+                evidence=evidence, plan_state={"phase": "executing", "tasks": [{"id": "T1",
+                    "description": "检查公告", "status": "running", "result": "不应透传"}]}))
+        live = await self.client.get(progress_path, headers=self.headers(token))
+        self.assertEqual(live.json()["plan"]["tasks"][0]["description"], "检查公告")
+        self.assertEqual(live.json()["retained"][0]["news_item_id"], identity)
+        self.assertEqual(live.json()["screening"]["keep"], 1)
+        self.assertNotIn("不应透传", live.text)
+        self.assertNotIn(item.content, live.text)
         analysis = {"summary": "已核实公告内容", "findings": [{"text": "公告包含调整信息", "citations": [
             {"news_item_id": identity, "quote": item.content}]}], "limitations": []}
         async with self.sessions.begin() as session:
             await session.execute(update(analysis_sessions).where(analysis_sessions.c.id == store.session_id).values(
                 final_result=analysis))
         await store.finish("success", "completed")
+        preview = f"/api/runs/{run}/report/preview"
+        await self.client.post("/api/auth/web-login", json=self.credentials(), headers={"X-InterestRead": "web"})
+        frame = {"Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "iframe"}
+        embedded = await self.client.get(preview, headers=frame)
+        self.assertEqual(embedded.status_code, 200)
+        self.assertIn("frame-ancestors 'self'", embedded.headers["content-security-policy"])
+        self.assertEqual((await self.client.get(preview, headers={**frame,"Sec-Fetch-Site":"cross-site"})).status_code, 401)
+        self.assertEqual((await self.client.get(progress_path, headers=frame)).status_code, 401)
         response = await self.client.get(f"/api/runs/{run}/report", headers=self.headers(token))
         self.assertEqual(response.status_code, 200, response.text)
         self.assertIn("text/html", response.headers["Content-Type"])
@@ -207,6 +239,9 @@ class ReportAPITests(AccountDatabaseFixture):
         await self.register("other")
         other = await self.login("other")
         for headers, expected in ((self.headers(other), 404), (self.headers("shared-business-key"), 404), ({}, 401)):
+            self.assertEqual((await self.client.get(progress_path, headers=headers)).status_code, expected)
+            self.assertEqual((await self.client.get(preview, headers=headers)).status_code,
+                             404 if headers == self.headers(other) else 401)
             self.assertEqual((await self.client.get(f"/api/runs/{run}/report", headers=headers)).status_code, expected)
             self.assertEqual((await self.client.get(path, headers=headers)).status_code, expected)
             self.assertEqual((await self.client.get(f"/api/runs/{run}/diagnostics", headers=headers)).status_code, expected)
@@ -218,7 +253,9 @@ class ReportAPITests(AccountDatabaseFixture):
             config.attributes["connection"] = sync
             command.stamp(config, "head")
             with self.assertRaisesRegex(RuntimeError, "存在报告复核记录"):
-                command.downgrade(config, "20261204_16")
+                # 预期中的降级失败也要回滚先前已执行的迁移，后续接口继续使用最新结构。
+                with sync.begin_nested():
+                    command.downgrade(config, "20261204_16")
         async with self.engine.begin() as connection:
             await connection.run_sync(check_downgrade)
         pending = await submit_run(self.sessions, snapshot, owner_id=owner)

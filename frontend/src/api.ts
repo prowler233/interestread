@@ -14,6 +14,14 @@ export type Settings = {
     source_ids: string[];
     notification_email: string | null;
   };
+  devices: {
+    id: string;
+    name: string;
+    capabilities: string[];
+    authorized: string[];
+    seen_at: string | null;
+  }[];
+  feeds: { id: string; url: string; verified_at: string }[];
   sources: {
     id: string;
     name: string;
@@ -31,6 +39,15 @@ export type Settings = {
   };
 };
 export const user = ref<User>();
+export const security = ref<{
+  is_admin: boolean;
+  recovery_email: string | null;
+}>();
+export const adminPage = ["/admin", "/admin/login"].includes(location.pathname);
+export async function loadSecurity() {
+  security.value =
+    await api<NonNullable<typeof security.value>>("/me/security");
+}
 export const settings = ref<Settings>();
 export const notice = ref({ text: "", error: false });
 let hide: number;
@@ -49,7 +66,7 @@ window.addEventListener("pageshow", (e) => {
 });
 export function signedOut() {
   channel?.postMessage("changed");
-  location.replace("/");
+  location.replace(adminPage ? "/admin/login" : "/");
 }
 export class HttpError extends Error {
   constructor(

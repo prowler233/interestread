@@ -8,7 +8,7 @@ from sqlalchemy import func, select
 
 from config.api_settings import QueueSettings
 from src.db.database import now
-from src.db.tables import processing_runs as runs
+from src.db.tables import processing_runs as runs, users
 
 
 class LimitExceeded(Exception):
@@ -47,8 +47,10 @@ async def usage(session, owner_id, limits):
     today = runs.c.started_at >= midnight
     pending, daily = (await session.execute(select(func.count().filter(active), func.count().filter(today))
         .where(runs.c.owner_id == owner_id, active | today))).one()
-    return {"active": pending, "active_limit": limits.active_runs, "today": daily,
-            "daily_limit": limits.daily_runs, "resets_at": midnight + timedelta(days=1),
+    active_limit, daily_limit = (await session.execute(select(users.c.active_limit, users.c.daily_limit)
+        .where(users.c.id == owner_id))).one()
+    return {"active": pending, "active_limit": active_limit or limits.active_runs, "today": daily,
+            "daily_limit": daily_limit or limits.daily_runs, "resets_at": midnight + timedelta(days=1),
             "requests_per_minute": limits.requests_per_minute}
 
 
@@ -63,7 +65,7 @@ async def check_admission(session, owner_id, limits, *, resumed=False):
         return
     await session.execute(select(func.pg_advisory_xact_lock(owner_id.int & ((1 << 63) - 1))))
     counts = await usage(session, owner_id, limits)
-    if not resumed and counts["today"] > limits.daily_runs:
+    if not resumed and counts["today"] > counts["daily_limit"]:
         raise LimitExceeded("今日新任务已达上限", (counts["resets_at"] - now()).total_seconds())
-    if counts["active"] > limits.active_runs:
+    if counts["active"] > counts["active_limit"]:
         raise LimitExceeded("排队和执行中的任务已达上限", 5)

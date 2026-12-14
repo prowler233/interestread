@@ -17,12 +17,13 @@ from src.service.run_service import RunResultUnavailable, require_run
 REPORT_ROOT = Path(__file__).resolve().parents[1] / "reports"
 
 
-def report_csp():
+def report_csp(*, preview=False):
     """仅允许随应用发布的固定渲染脚本，模型内容不能形成可执行脚本。"""
     script = (REPORT_ROOT / "visualizations.js").read_text(encoding="utf-8")
     digest = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
+    ancestors = "'self'" if preview else "'none'"
     return ("default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-" + digest +
-            "'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'")
+            f"'; base-uri 'none'; frame-ancestors {ancestors}; form-action 'none'")
 
 
 def paragraphs(value):

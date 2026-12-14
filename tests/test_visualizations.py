@@ -141,6 +141,21 @@ class VisualizationTests(AccountDatabaseFixture):
             stored = (await session.execute(select(news_items.c.id).where(news_items.c.owner_id == self.owner))).scalars().all()
         self.assertEqual({str(key) for key in stored}, set(self.ids))
         token = await self.login()
+        progress_path = f"/api/runs/{self.run}/analysis/progress"
+        progress = (await self.client.get(progress_path, params={"limit": 2},
+                                          headers=self.headers(token))).json()
+        self.assertEqual(progress["plan"]["tasks"][0]["status"], "completed")
+        self.assertEqual(progress["tools"]["total"], 3)
+        self.assertEqual(progress["screening"]["keep"], 2)
+        self.assertEqual(len(progress["tools"]["items"]), 2)
+        tail = (await self.client.get(progress_path, params={"offset": 2},
+                                      headers=self.headers(token))).json()
+        calls = progress["tools"]["items"] + tail["tools"]["items"]
+        self.assertCountEqual([c["name"] for c in calls], ["search_news", "screen_news", "analyze_evidence"])
+        for call in calls:
+            self.assertNotIn("result", call)
+            self.assertNotIn("arguments", call)
+            self.assertEqual(call["task_id"], "inspect")
         response = await self.client.get(f"/api/runs/{self.run}/report", headers=self.headers(token))
         self.assertEqual(response.status_code, 200)
         self.assertIn('id="visualization-data"', response.text)
@@ -158,6 +173,9 @@ class VisualizationTests(AccountDatabaseFixture):
         async with self.sessions.begin() as session:
             await session.execute(update(analysis_sessions).where(analysis_sessions.c.run_id == self.run).values(expires_at=now() - timedelta(days=1)))
         await purge_expired_traces(self.sessions)
+        expired = (await self.client.get(progress_path, headers=self.headers(token))).json()
+        self.assertIsNone(expired["plan"])
+        self.assertTrue(expired["expired"] and expired["report_ready"])
         after = await analysis_result(self.sessions, self.run, owner_id=self.owner)
         self.assertEqual(after.presentation, report.presentation)
         self.assertEqual(render_analysis_report(after, question="调查"), render_analysis_report(report, question="调查"))

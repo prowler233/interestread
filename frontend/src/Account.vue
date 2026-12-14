@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, reactive, ref } from "vue";
 import { Trash2, Check, KeyRound } from "@lucide/vue";
+import Recovery from "./Recovery.vue";
 import {
   user,
   settings,
@@ -17,13 +18,6 @@ const mode = ref(prefs?.default_task_type),
   exclude = ref(prefs?.keyword.exclude.join("\n"));
 const ids = ref([...(prefs?.source_ids ?? [])]),
   email = ref(prefs?.notification_email ?? "");
-const sources =
-  settings.value?.sources.filter(
-    (s) => s.enabled && s.authorized && !s.unavailable_reason,
-  ) ?? [];
-const unavailable = computed(() =>
-  ids.value.filter((id) => !sources.some((s) => s.id === id)),
-);
 const words = (s = "") =>
   s
     .split(/\r?\n/)
@@ -120,23 +114,7 @@ async function change() {
         <option value="workflow">Workflow 采集</option>
       </select></label
     >
-    <div class="row">
-      <h3>Workflow 资讯来源</h3>
-      <small>已选 {{ ids.length }} 项</small>
-    </div>
-    <p>仅影响固定采集任务，不改变 Agent 可使用的来源。</p>
-    <div id="sources">
-      <label v-for="s in sources" :key="s.id"
-        ><input type="checkbox" :value="s.id" v-model="ids" />{{ s.name }}
-        <small>{{ s.channel }}</small></label
-      >
-      <label v-for="id in unavailable" :key="id"
-        ><input type="checkbox" :value="id" v-model="ids" />{{
-          id
-        }}（不可用，可取消）</label
-      >
-      <p v-if="!sources.length">当前没有已授权的可用来源。</p>
-    </div>
+    <p>已选择 {{ ids.length }} 个 Workflow 来源。<a href="#sources">管理信息源</a></p>
     <div class="fields">
       <label
         >包含关键词<textarea
@@ -222,6 +200,7 @@ async function change() {
         注册于 {{ new Date(user.created_at).toLocaleDateString() }}
       </p>
     </div>
+    <Recovery binding />
     <form id="change" class="card" method="post" @submit.prevent="change">
       <h3>修改密码</h3>
       <label

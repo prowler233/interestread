@@ -47,6 +47,9 @@ def create_app(*, session_factory=None, api_settings=None):
     web = Path(__file__).resolve().parents[1] / "frontend" / "dist"
     app.mount("/assets", StaticFiles(directory=web / "assets", check_dir=False), name="assets")
 
+    @app.get("/admin", include_in_schema=False)
+    @app.get("/admin/login", include_in_schema=False)
+    @app.get("/login", include_in_schema=False)
     @app.get("/", include_in_schema=False)
     async def home():
         if not (web / "index.html").is_file():

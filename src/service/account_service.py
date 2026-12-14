@@ -10,7 +10,7 @@ from sqlalchemy import delete, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from src.db.database import now
-from src.db.tables import user_preferences, user_sessions, users
+from src.db.tables import account_codes, user_preferences, user_sessions, users
 from src.schemas import UserPreferencesBody, UserRead
 
 PASSWORD_ITERATIONS = 600000
@@ -40,6 +40,8 @@ class SessionIdentity(BaseModel):
     user: UserRead
     token_hash: str
     expires_at: datetime
+    is_admin: bool
+    recovery_email: str | None
 
 
 def hash_password(password, *, salt=None):
@@ -64,7 +66,21 @@ def token_digest(token):
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def initial_preferences():
+    """仅在新建账户时预选可用的知乎热榜，后续允许保存空选择。"""
+    from config.crawl_settings import CrawlSettings
+    from yaml import YAMLError
+    preferences = neutral_preferences()
+    try:
+        if any(s.adapter == "newsnow" and s.enabled and s.id == "zhihu" for s in CrawlSettings.load().iter_sources()):
+            preferences.source_ids = ["zhihu"]
+    except (ValueError, OSError, YAMLError):
+        pass
+    return preferences
+
+
 async def register_user(sessions, credentials):
+    initial = await asyncio.to_thread(initial_preferences)
     password_hash = await asyncio.to_thread(hash_password, credentials.password.get_secret_value())
     async with sessions.begin() as session:
         row = (await session.execute(pg_insert(users).values(id=uuid4(), username=credentials.username,
@@ -73,7 +89,7 @@ async def register_user(sessions, credentials):
         if row is None:
             raise UsernameTaken
         await session.execute(insert(user_preferences).values(user_id=row["id"],
-            preferences=neutral_preferences().model_dump(mode="json", exclude_none=True), updated_at=now()))
+            preferences=initial.model_dump(mode="json", exclude_none=True), updated_at=now()))
         return UserRead.model_validate(row)
 
 
@@ -116,7 +132,25 @@ async def change_password(sessions, identity, body):
                 user_sessions.c.expires_at > now()).exists()).values(password_hash=replacement).returning(users.c.id))
         if not changed:
             raise InvalidSession
-        await session.execute(delete(user_sessions).where(user_sessions.c.user_id == owner))
+        await revoke_access(session, owner)
+
+
+async def revoke_access(session, owner):
+    """凭据变更或账户停用时，一并作废此前签发的邮件验证码。"""
+    await session.execute(delete(account_codes).where(account_codes.c.user_id == owner))
+    await session.execute(delete(user_sessions).where(user_sessions.c.user_id == owner))
+
+
+async def reset_password(sessions, credentials):
+    """仅供服务器运维命令使用。保留账户归属和设置，撤销该账户所有会话。"""
+    replacement = await asyncio.to_thread(hash_password, credentials.password.get_secret_value())
+    async with sessions.begin() as session:
+        owner = await session.scalar(update(users).where(
+            users.c.username == credentials.username, users.c.disabled_at.is_(None)
+        ).values(password_hash=replacement).returning(users.c.id))
+        if owner is None:
+            raise InvalidSession
+        await revoke_access(session, owner)
 
 
 async def authenticate_session(sessions, token):
@@ -129,7 +163,8 @@ async def authenticate_session(sessions, token):
             users.c.disabled_at.is_(None)))).mappings().one_or_none()
     if row is None:
         raise InvalidSession
-    return SessionIdentity(user=UserRead.model_validate(row), token_hash=digest, expires_at=row["expires_at"])
+    return SessionIdentity(user=UserRead.model_validate(row), token_hash=digest, expires_at=row["expires_at"],
+                           is_admin=row["is_admin"], recovery_email=row["recovery_email"])
 
 
 async def logout(sessions, identity):

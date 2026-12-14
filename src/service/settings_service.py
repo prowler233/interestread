@@ -35,12 +35,15 @@ LOCATIONS = [
     {"key": "encryption_key, database, redis, registration, dispatch", "scope": "server", "storage": ".env / 环境变量",
      "edit_via": "部署者修改并按部署方式重启相应进程；这里只保存服务连接和加密主密钥，个人 AI Key 仅在用户凭据表"},
     {"key": "platform_login, worker_identity", "scope": "device", "storage": "所属设备的本地安全存储",
-     "edit_via": "设备绑定和 Local Worker 尚未实现；用户账户不能使用服务器 OpenCLI 登录态"},
+     "edit_via": "个人设备通过 Local Worker 同步只读能力；用户账户不能使用服务器 OpenCLI 登录态"},
 ]
 
 
-def build_user_settings(preferences, owner_id):
+def build_user_settings(preferences, owner_id, personal=None):
     crawl, filter_settings = CrawlSettings.load(), FilterSystemSettings.load()
+    from src.service.personal_source_service import merge_directory
+    static = crawl.platforms.sources if personal is not None else []
+    crawl = merge_directory(crawl, personal)
     defaults = neutral_preferences()
     personal = preferences.model_dump(mode="json", exclude_none=True)
     effective = resolve_preferences(preferences)
@@ -48,10 +51,10 @@ def build_user_settings(preferences, owner_id):
     selected = set(effective.source_ids or [])
     channels = {"newsnow": "newsnow", "RAJ": "feed", "platforms": "opencli"}
     sources = [SettingsSource(id=source.id, name=source.name, channel=channels[source.adapter], enabled=source.enabled,
-        authorized=source.adapter != "platforms", selected=source.id in selected,
-        unavailable_reason=("device_authorization_required" if source.adapter == "platforms" else
+        authorized=source.adapter != "platforms" or source.id.startswith("device-"), selected=source.id in selected,
+        unavailable_reason=("device_authorization_required" if source.adapter == "platforms" and not source.id.startswith("device-") else
                             "disabled_by_server" if source.id not in allowed_ids else None))
-        for source in crawl.iter_sources()]
+        for source in [*crawl.iter_sources(), *(s.model_copy(update={"enabled": False}) for s in static)]]
     origins = {field: "user_preferences" if field in personal else "application_default"
                for field in ("default_task_type", "source_ids", "keyword", "notification_email")}
     from src.service.llm_service import model_catalog
@@ -65,7 +68,12 @@ def build_user_settings(preferences, owner_id):
 async def get_user_settings(sessions, owner_id):
     preferences = await get_preferences(sessions, owner_id)
     try:
-        result = await asyncio.to_thread(build_user_settings, preferences, owner_id)
+        from src.service.personal_source_service import directory
+        personal = await directory(sessions, owner_id)
+        result = await asyncio.to_thread(build_user_settings, preferences, owner_id, personal)
+        result.devices = [dict(row) for row in personal[1]]
+        result.feeds = [{"id": "feed-usr-" + row["id"].hex, "url": row["url"],
+                                   "verified_at": row["verified_at"]} for row in personal[0]]
         from src.service.credential_service import list_credentials
         result.server["credentials"] = [item.model_dump(mode="json") for item in await list_credentials(sessions, owner_id)]
         return result
@@ -76,7 +84,8 @@ async def get_user_settings(sessions, owner_id):
 async def create_user_with_preferences(sessions, credentials, preferences=None):
     """原子创建账户及明确给出的个人设置，不再从共享文件复制偏好。"""
     owner_id = uuid4()
-    preferences = resolve_preferences(preferences)
+    from src.service.account_service import initial_preferences
+    preferences = resolve_preferences(preferences) if preferences is not None else await asyncio.to_thread(initial_preferences)
     password_hash = await asyncio.to_thread(hash_password, credentials.password.get_secret_value())
     async with sessions.begin() as session:
         row = (await session.execute(insert(users).values(id=owner_id, username=credentials.username,

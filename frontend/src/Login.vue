@@ -8,8 +8,9 @@ import {
   LockKeyhole,
   UserRound,
 } from "@lucide/vue";
-import { api, login } from "./api";
-const emit = defineEmits(["entered"]);
+import { api, login, adminPage, notify } from "./api";
+import Recovery from "./Recovery.vue";
+const forgot = ref(false);
 const opened = ref(false),
   register = ref(false),
   busy = ref(false),
@@ -29,9 +30,10 @@ async function enter() {
     if (register.value) {
       await api("/auth/register", "POST", body);
       register.value = false;
+      location.hash = "security";
+      notify("注册成功，请验证恢复邮箱以便以后找回密码");
     }
     await login(body);
-    emit("entered");
   } finally {
     busy.value = false;
   }
@@ -80,13 +82,18 @@ async function enter() {
         </g>
       </svg>
     </div>
-    <form id="login" @submit.prevent="enter" method="post">
-      <h2>{{ register ? "创建账户" : "欢迎回来" }}</h2>
+    <Recovery v-if="forgot" @back="forgot = false" />
+    <form v-else id="login" @submit.prevent="enter" method="post">
+      <h2>
+        {{ adminPage ? "管理员登录" : register ? "创建账户" : "欢迎回来" }}
+      </h2>
       <p>
         {{
-          register
-            ? "注册后进入你的个人工作台。"
-            : "登录 InterestRead，继续你的调查。"
+          adminPage
+            ? "使用已授权的管理账户登录。"
+            : register
+              ? "注册后请验证你的密码恢复邮箱。"
+              : "登录 InterestRead，继续你的调查。"
         }}
       </p>
       <label
@@ -126,7 +133,7 @@ async function enter() {
         {{ busy ? "处理中…" : register ? "注册并登录" : "登录" }} <ArrowRight />
       </button>
       <button
-        v-if="opened"
+        v-if="opened && !adminPage"
         id="toggle"
         type="button"
         class="link"
@@ -134,7 +141,21 @@ async function enter() {
       >
         {{ register ? "已有账户？返回登录" : "还没有账户？立即注册" }}
       </button>
-      <p v-else>暂未开放注册，请联系管理员创建账户。</p>
+      <p v-else-if="!adminPage">暂未开放注册，请联系管理员创建账户。</p>
+      <div class="row">
+        <button
+          v-if="!register"
+          type="button"
+          class="link"
+          id="forgot"
+          @click="forgot = true"
+        >
+          忘记密码？
+        </button>
+        <a :href="adminPage ? '/' : '/admin/login'">{{
+          adminPage ? "用户登录" : "管理员登录"
+        }}</a>
+      </div>
     </form>
   </section>
 </template>

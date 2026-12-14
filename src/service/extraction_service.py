@@ -25,8 +25,10 @@ from src.schemas import PipelineResult
 from src.db.save_run_results import finish_run
 from src.service.run_service import (begin_run, get_run_execution, get_run_record, maintain_run_lease,
                                      load_run, mark_terminated, raise_if_lease_lost, require_run, submit_run)
-from src.service.source_service import authorized_crawl, snapshot_crawl
+from src.service.source_service import authorized_crawl
 from src.service.account_service import resolve_preferences
+from src.service.personal_source_service import directory, merge_directory
+from src.service.device_service import local_execution
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +58,7 @@ class InvalidRunSettings(ValueError):
     """对外可显示的任务创建错误。"""
 
 
-def prepare_run(body, preferences=None, *, owner_id=None):
+def prepare_run(body, preferences=None, *, owner_id=None, personal=None):
     """个人字段按请求 > 用户表 > 中性初值合并；系统策略独立读取服务端配置。"""
     raw_preferences = preferences.model_dump(exclude_none=True) if hasattr(preferences, "model_dump") else (preferences or {})
     preferences = resolve_preferences(preferences).model_dump(exclude_none=True)
@@ -75,7 +77,9 @@ def prepare_run(body, preferences=None, *, owner_id=None):
         from config.agent_settings import load_agent_snapshot
         analysis = load_agent_snapshot(body.question)
         if analysis.get("collection") is not None:
-            analysis["collection"] = snapshot_crawl(analysis["collection"], owner_id).model_dump(
+            from config.snapshot_settings import restore_crawl_settings
+            frozen = restore_crawl_settings(analysis["collection"], CrawlSettings.model_construct())
+            analysis["collection"] = authorized_crawl(merge_directory(frozen, personal), owner_id).model_dump(
                 mode="json", exclude={"newsnow": {"headers"}})
         return {"execution": selection, "analysis": analysis}
     effective = {**body.model_dump(), **{
@@ -84,7 +88,7 @@ def prepare_run(body, preferences=None, *, owner_id=None):
     if owner_id is not None and not effective["source_ids"]:
         raise InvalidRunSettings("请先在个人设置或本次请求中选择至少一个可用的 Workflow 来源。")
     body = type(body).model_validate(effective)
-    crawl = authorized_crawl(CrawlSettings.load(), owner_id)
+    crawl = authorized_crawl(merge_directory(CrawlSettings.load(), personal), owner_id)
     if body.source_ids is not None:
         selected = set(body.source_ids)
         allowed = {s.id for s in crawl.iter_sources() if s.enabled}
@@ -102,6 +106,9 @@ def prepare_run(body, preferences=None, *, owner_id=None):
     if "keyword" in updates:
         updates["keyword"] = updates["keyword"].model_dump()
     settings = load_filter_settings(overrides=updates)
+    if owner_id is not None and not settings.keyword.include and any(
+            s.enabled and s.adapter == "platforms" and s.needs_query for s in crawl.iter_sources()):
+        raise InvalidRunSettings("已选择 OpenCLI 搜索，请先在个人设置填写包含关键词。")
     if not any(source.enabled for source in crawl.iter_sources()):
         message = ("请先在个人设置或本次请求中选择至少一个可用的 Workflow 来源。"
                    if owner_id is not None else "系统任务没有可用的 Workflow 来源，请检查服务端来源配置。")
@@ -122,7 +129,8 @@ async def schedule_extraction(sessions, body, *, owner_id=None, limits=None):
         else:
             from src.service.account_service import get_preferences
             preferences = await get_preferences(sessions, owner_id)
-            snapshot = await asyncio.to_thread(prepare_run, body, preferences, owner_id=owner_id)
+            snapshot = await asyncio.to_thread(prepare_run, body, preferences, owner_id=owner_id,
+                                               personal=await directory(sessions, owner_id))
         if snapshot.get("analysis") is not None:
             from src.service.llm_service import configure_analysis
             snapshot["analysis"] = await configure_analysis(sessions, owner_id, snapshot["analysis"],
@@ -175,8 +183,14 @@ async def run_pipeline(crawl_settings=None, filter_settings=None, *, run_id=None
         crawl, settings = restore_settings(snapshot, crawl, settings)
         execution = await get_run_execution(session_factory, run_id)
         owner_id = execution["owner_id"]
+        if owner_id is not None:
+            from src.service.source_service import executable_crawl
+            current = merge_directory(CrawlSettings.load(), await directory(session_factory, owner_id))
+            crawl = executable_crawl(snapshot["crawl"], current, owner_id)
+            if not any(s.enabled for s in crawl.iter_sources()):
+                raise InvalidRunSettings("已选来源均不可用，请重新选择")
         stage = "filter"
-        with span("workflow.collect_filter"):
+        with span("workflow.collect_filter"), local_execution(session_factory, run_id, version, "workflow"):
             collected, outcomes, timing = await select_news(
                 crawl, settings, transport=transport, on_error=failures.report,
                 check_active=check_active,

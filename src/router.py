@@ -3,7 +3,7 @@ import secrets
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.responses import HTMLResponse
 
@@ -31,7 +31,10 @@ from src.schemas import (
     ErrorRead, FilterStatus, NewsRead, ObservationRead, Page, PipelineResult, RunAccepted,
     RunCreate, RunRead, RunStatus, AccountCredentials, SessionRead, UserPreferencesBody, UserRead, UserSettingsRead,
 )
-from src.service import account_service, limit_service
+from src.schemas import NamedSource, FeedBody, DeviceGrants, DeviceExchange
+from src.service import device_service, personal_source_service
+from src.service import account_service, limit_service, admin_service, recovery_service
+from src.schemas import BindEmail, VerifyCode, RecoveryRequest, RecoverPassword, RegistrationSwitch, UserLimits
 from src.schemas import PasswordChange
 from src.service.evaluation_service import ReportPolicyUnavailable
 
@@ -48,6 +51,11 @@ def cookie_name(request):
 
 
 def web_token(request):
+    # 浏览器内嵌同源只读报告时不能设置自定义请求头，仍只接受本人会话。
+    if (request.scope["endpoint"] is preview_report and "authorization" not in request.headers
+            and request.headers.get("sec-fetch-site") == "same-origin"
+            and request.headers.get("sec-fetch-dest") == "iframe"):
+        return request.cookies.get(cookie_name(request), "")
     # 仅同源前端主动携带自定义头时接受 Cookie。显式授权头优先，禁止降级。
     if "authorization" not in request.headers and request.headers.get("x-interestread") == "web":
         return request.cookies.get(cookie_name(request), "")
@@ -64,7 +72,7 @@ async def user_session(request, token):
 
 @account_router.get("/auth/options")
 async def auth_options(request: Request):
-    return {"registration_enabled": request.app.state.api_settings.registration_enabled}
+    return {"registration_enabled": admin_service.registration_enabled(request.app.state.api_settings)}
 
 
 async def current_session(request: Request, response: Response,
@@ -83,7 +91,7 @@ CurrentSession = Annotated[account_service.SessionIdentity, Depends(current_sess
 @account_router.post("/auth/register", response_model=UserRead, status_code=201)
 async def register_account(request: Request, response: Response, body: AccountCredentials):
     response.headers["Cache-Control"] = "no-store"
-    if not request.app.state.api_settings.registration_enabled:
+    if not admin_service.registration_enabled(request.app.state.api_settings):
         raise HTTPException(403, "当前未开放用户注册")
     await limit_service.check_rate("register", request.client.host if request.client else "unknown",
                                    request.app.state.api_settings.registrations_per_hour, 3600)
@@ -91,6 +99,99 @@ async def register_account(request: Request, response: Response, body: AccountCr
         return await account_service.register_user(request.app.state.sessions, body)
     except account_service.UsernameTaken:
         raise HTTPException(409, "用户名已被使用") from None
+
+
+@account_router.post("/auth/forgot-password", status_code=202)
+async def forgot_password(request: Request, body: RecoveryRequest, background: BackgroundTasks):
+    await limit_service.check_rate("recovery-ip", request.client.host if request.client else "unknown", 10, 3600)
+    await limit_service.check_rate("recovery-user", body.username.lower(), 4, 3600)
+    background.add_task(recovery_service.issue, request.app.state.sessions, body.username)
+    return {"detail": "若账户已绑定恢复邮箱，将收到一封验证码邮件。"}
+
+
+@account_router.post("/auth/reset-password", status_code=204)
+async def recover_account(request: Request, body: RecoverPassword):
+    await limit_service.check_rate("reset-ip", request.client.host if request.client else "unknown", 10)
+    await limit_service.check_rate("reset-user", body.username.lower(), 10, 600)
+    try:
+        await recovery_service.redeem(request.app.state.sessions, body)
+    except account_service.InvalidSession:
+        raise HTTPException(400, "验证码无效或已过期") from None
+    return Response(status_code=204, headers={"Cache-Control": "no-store"})
+
+
+@account_router.post("/me/recovery-email", status_code=202)
+async def bind_recovery_email(request: Request, body: BindEmail, identity: CurrentSession):
+    await limit_service.check_rate("bind-user", identity.user.id, 5, 3600)
+    await limit_service.check_rate("bind-email", body.email.lower(), 5, 3600)
+    try:
+        await recovery_service.issue(request.app.state.sessions, identity.user.username, binding=body, identity=identity)
+    except account_service.InvalidSession:
+        raise HTTPException(403, "当前密码不正确或会话已失效") from None
+    except recovery_service.MailUnavailable:
+        raise HTTPException(503, "邮件发送失败，请联系管理员检查邮件配置") from None
+    return {"detail": "请查收邮箱验证码"}
+
+
+@account_router.post("/me/recovery-email/verify", status_code=204)
+async def verify_recovery_email(request: Request, body: VerifyCode, identity: CurrentSession):
+    await limit_service.check_rate("bind-verify", identity.user.id, 10, 600)
+    try:
+        await recovery_service.redeem(request.app.state.sessions, body, identity=identity)
+    except account_service.InvalidSession:
+        raise HTTPException(400, "验证码无效或已过期") from None
+    return Response(status_code=204)
+
+
+@account_router.get("/me/security")
+async def security(identity: CurrentSession):
+    return {"is_admin": identity.is_admin, "recovery_email": identity.recovery_email}
+
+
+async def administrator(identity: CurrentSession):
+    if not identity.is_admin:
+        raise HTTPException(403, "需要管理员权限")
+    return identity.user.username
+
+
+Administrator = Annotated[str, Depends(administrator)]
+
+
+@account_router.get("/admin/overview")
+async def admin_overview(request: Request, actor: Administrator, limit: int = Query(20, ge=1, le=100),
+                         offset: int = Query(0, ge=0), q: str = Query("", max_length=64)):
+    return await admin_service.overview(request.app.state.sessions, request.app.state.api_settings,
+                                        limit, offset, q.strip())
+
+
+@account_router.put("/admin/registration")
+async def registration_policy(request: Request, body: RegistrationSwitch, actor: Administrator):
+    try:
+        await admin_service.set_registration(request.app.state.sessions, actor,
+                                             request.app.state.api_settings, body.enabled)
+    except ValueError:
+        raise HTTPException(403, "服务器未允许开放注册") from None
+    except OSError:
+        raise HTTPException(503, "无法更新服务器注册设置") from None
+    return {"registration_enabled": body.enabled}
+
+
+@account_router.post("/admin/users/{user_id}/{action}", status_code=204)
+async def control_user(request: Request, user_id: UUID, action: Literal["disable","enable","logout","quota","recovery"],
+                       actor: Administrator, background: BackgroundTasks, body: UserLimits | None = None):
+    if (action == "quota") != (body is not None):
+        raise HTTPException(422, "仅额度更新需要提交额度参数")
+    try:
+        username = await admin_service.manage_user(request.app.state.sessions, actor, user_id, action, body)
+        if action == "recovery":
+            background.add_task(recovery_service.issue, request.app.state.sessions, username)
+    except admin_service.UnverifiedAccount:
+        raise HTTPException(409, "账户已停用或没有验证过恢复邮箱") from None
+    except LookupError:
+        raise HTTPException(404, "账户不存在") from None
+    except admin_service.ProtectedAccount:
+        raise HTTPException(403, "管理账户请通过服务器终端维护") from None
+    return Response(status_code=204)
 
 
 @account_router.post("/auth/login", response_model=SessionRead)
@@ -150,6 +251,55 @@ async def usage(request: Request, identity: CurrentSession):
 async def get_current_account(identity: CurrentSession, response: Response):
     response.headers["X-Session-Expires-At"] = identity.expires_at.isoformat()
     return identity.user
+
+
+@account_router.post("/me/feeds", status_code=201)
+async def add_feed(request: Request, body: FeedBody, identity: CurrentSession):
+    await limit_service.check_rate("feed-validate", identity.user.id, 20)
+    try:
+        return await personal_source_service.add_feed(request.app.state.sessions, identity.user.id, body)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@account_router.delete("/me/feeds/{uid}", status_code=204)
+async def remove_feed(request: Request, uid: UUID, identity: CurrentSession):
+    if not await personal_source_service.remove(request.app.state.sessions, identity.user.id, uid):
+        raise HTTPException(404, "Feed 不存在")
+
+
+@account_router.post("/me/devices", status_code=201)
+async def bind_device(request: Request, response: Response, body: NamedSource, identity: CurrentSession):
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return await device_service.bind(request.app.state.sessions, identity.user.id, body.name)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@account_router.put("/me/devices/{uid}", status_code=204)
+async def grant_device(request: Request, uid: UUID, body: DeviceGrants, identity: CurrentSession):
+    try:
+        await device_service.authorize(request.app.state.sessions, identity.user.id, uid, body.authorized)
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+
+@account_router.delete("/me/devices/{uid}", status_code=204)
+async def remove_device(request: Request, uid: UUID, identity: CurrentSession):
+    if not await personal_source_service.remove(request.app.state.sessions, identity.user.id, uid, device=True):
+        raise HTTPException(404, "设备不存在")
+
+
+@account_router.post("/device/exchange")
+async def exchange(request: Request, body: DeviceExchange,
+                   auth: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]):
+    if auth:
+        try:
+            return await device_service.exchange(request.app.state.sessions, auth.credentials, body)
+        except PermissionError:
+            pass
+    raise HTTPException(401, "设备凭证无效")
 
 
 @account_router.get("/me/preferences", response_model=UserPreferencesBody)
@@ -278,9 +428,18 @@ async def run_result(request: Request, run_id: UUID):
 
 @router.get("/runs/{run_id}/report", response_class=HTMLResponse, tags=["分析"])
 async def run_report(request: Request, run_id: UUID, download: bool = False):
+    return await report_response(request, run_id, request.state.owner_id, download=download)
+
+
+@account_router.get("/runs/{run_id}/report/preview", response_class=HTMLResponse)
+async def preview_report(request: Request, run_id: UUID, identity: CurrentSession):
+    return await report_response(request, run_id, identity.user.id, preview=True)
+
+
+async def report_response(request, run_id, owner_id, *, download=False, preview=False):
     from src.service.report_service import get_analysis_report, report_csp
     try:
-        content = await get_analysis_report(request.app.state.sessions, run_id, owner_id=request.state.owner_id)
+        content = await get_analysis_report(request.app.state.sessions, run_id, owner_id=owner_id)
     except ReportPolicyUnavailable as error:
         raise HTTPException(503, str(error)) from None
     except RunNotFound:
@@ -288,7 +447,7 @@ async def run_report(request: Request, run_id: UUID, download: bool = False):
     except RunResultUnavailable as error:
         raise HTTPException(409, str(error)) from None
     headers = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
-               "Content-Security-Policy": report_csp()}
+               "Referrer-Policy": "no-referrer", "Content-Security-Policy": report_csp(preview=preview)}
     if download:
         headers["Content-Disposition"] = f'attachment; filename="interestread-{run_id}.html"'
     return HTMLResponse(content, headers=headers)
@@ -368,6 +527,16 @@ async def resume(request: Request, run_id: UUID):
         raise HTTPException(409, "原 Agent 任务的执行时限或检查点保留期已过，请创建新任务")
     row = await require_run(request.app.state.sessions, run_id, owner_id=request.state.owner_id)
     return accepted(run_id, "queued", task_type=row["task_type"], resolved_mode=row["resolved_mode"])
+
+@router.get("/runs/{run_id}/analysis/progress", tags=["分析"])
+async def investigation_progress(request: Request, run_id: UUID, limit: Limit = 10, offset: Offset = 0):
+    from src.service.analysis_service import analysis_progress
+    try:
+        return await analysis_progress(request.app.state.sessions, run_id, owner_id=request.state.owner_id,
+                                       limit=limit, offset=offset)
+    except RunNotFound:
+        raise HTTPException(404, "调查任务不存在") from None
+
 
 @router.get("/runs/{run_id}/analysis/trace", tags=["分析"])
 async def analysis_trace(request: Request, run_id: UUID,
