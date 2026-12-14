@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import sys
 import time
 
 import httpx
@@ -17,13 +18,13 @@ from src.schemas import DeviceExchange, LocalItem
 
 
 def find_cli():
+    """在当前执行环境查找 OpenCLI，未安装时允许启动器继续提供其他渠道。"""
     if not shutil.which("opencli"):
         for folder in sorted((Path.home() / ".nvm/versions/node").glob("*/bin"), reverse=True):
-            if (folder / "opencli").is_file():
+            if shutil.which("opencli", path=str(folder)):
                 os.environ["PATH"] = str(folder) + os.pathsep + os.environ.get("PATH", "")
                 break
-    if not shutil.which("opencli"):
-        raise SystemExit("未找到 OpenCLI，请在安装它的终端启动 Worker")
+    return shutil.which("opencli")
 
 
 async def discover(settings):
@@ -91,17 +92,22 @@ async def execute(settings, allowed, task):
     return items
 
 
-async def run(server, list_only=False):
-    find_cli()
+async def run(server, list_only=False, *, token_stdin=False):
+    if not find_cli():
+        raise SystemExit("未找到 OpenCLI，请在安装它的终端启动 Worker")
     settings = CrawlSettings.model_construct()
     allowed = await discover(settings)
     if list_only:
         print("\n".join(allowed))
         return
+    print(f"本机发现 {len(allowed)} 个 OpenCLI 只读候选能力。", flush=True)
     url = httpx.URL(server)
     if url.scheme != "https" and not (url.scheme == "http" and url.host in ("localhost", "127.0.0.1", "::1")):
         raise SystemExit("远程连接须使用 HTTPS")
-    token = getpass.getpass("设备令牌：").strip()
+    token = (sys.stdin.readline() if token_stdin else getpass.getpass("设备令牌：")).strip()
+    if not token:
+        print("未提供设备令牌，跳过设备同步与任务领取。")
+        return
     async with httpx.AsyncClient(base_url=server, headers={"Authorization": "Bearer " + token},
                                  trust_env=False, timeout=15) as client:
         async def exchange(**kwargs):
@@ -144,5 +150,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("server", nargs="?", default="http://127.0.0.1:8000")
     parser.add_argument("--list", action="store_true")
+    parser.add_argument("--token-stdin", action="store_true", help=argparse.SUPPRESS)
     options = parser.parse_args()
-    asyncio.run(run(options.server, options.list))
+    asyncio.run(run(options.server, options.list, token_stdin=options.token_stdin))

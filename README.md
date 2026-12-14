@@ -2,7 +2,29 @@
 
 现有流程已经接入 FastAPI：HTTP 接口提交任务，PostgreSQL 保存状态和配置快照，Redis/Celery 唤醒独立 worker 执行原有六步流程。
 
-## Vue 个人工作台
+## 本地一键启动
+
+在 WSL/Linux 项目根目录执行下面一条命令，即可启动工作台、API、Celery worker 和任务投递器。
+
+```bash
+./start
+```
+
+打开 [个人工作台](http://127.0.0.1:8000/)。按 **Ctrl+C** 一起停止本次启动的进程。无需再单独启动 Vite、Uvicorn、Celery 或投递器。
+
+| 需求 | 运行其中一条即可 |
+| --- | --- |
+| 本次不检测或使用 OpenCLI | `./start --no-opencli` |
+| 8000 端口已被其他应用占用 | `./start --port 8080` |
+| 强制重建前端 | `./start --build` |
+
+`./start` 默认检查当前 WSL/Linux 环境的 PATH 和 nvm 目录，发现 OpenCLI 后自动读取只读能力目录，未安装则跳过。无需另开终端。首次使用时在「信息源 → OpenCLI」绑定设备，将设备令牌输入启动终端。已绑定的设备使用之前保管的令牌即可。令牌不回显，不写入文件。直接回车或无交互终端时仅发现本机能力，不同步、不领取任务。授权后再保存 Workflow 选择。旧参数 `--opencli` 仍兼容。
+
+前提是已安装 uv，已准备服务端配置，PostgreSQL 和 Redis 可连接。前端首次构建或源码更新时需要 WSL 中的 Node.js 24 和 npm。启动器按需安装前端依赖并构建，等 API 完成数据库迁移并就绪后启动后台任务进程。它不会启停共享数据库、Redis 或可选的追踪容器。公网 HTTPS 部署仍使用独立进程管理。
+
+[个人配置与全局配置清单](docs/configuration.md) 记录每个设置的归属、存储位置、修改方式、覆盖顺序和设备授权边界。
+
+## Vue 个人工作台（分步部署）
 
 前端在 `frontend/`，使用 Vue 3、TypeScript 和 Vite。在 WSL 安装 Node.js 24 和 npm 后，首次部署或更新前端时从项目根目录执行以下命令。
 
@@ -12,7 +34,7 @@ npm --prefix frontend run build
 uv run uvicorn src.main:app --host 127.0.0.1 --port 8000
 ```
 
-访问 [个人工作台](http://127.0.0.1:8000/)。注册默认关闭，首次使用可按下文创建账户。执行任务还需启动投递器和 Celery worker。仅部署 API 时可跳过构建，此时根路径返回 503。独立构建时请将整个 `frontend/dist/` 随后端部署到同一相对路径。
+访问 [个人工作台](http://127.0.0.1:8000/)。注册默认关闭，首次使用可按下文创建账户。仅按本节分步启动 API 时，执行任务还需启动投递器和 Celery worker。仅部署 API 时可跳过构建，此时根路径返回 503。独立构建时请将整个 `frontend/dist/` 随后端部署到同一相对路径。
 
 开发时可另开终端运行 `npm --prefix frontend run dev`，Vite 将 `/api` 转发到本机 8000 端口。生产使用同源 HTTPS 和 `API_PUBLIC_MODE=true`。不要将个人密钥、数据库连接或服务端环境文件放进前端目录。
 
@@ -536,7 +558,7 @@ uv run python -m src.manage create-user --username alice --migrate
 
 - NewsNow 的公共目录取自 [上游 sources.json](https://github.com/newsnext/newsnow/blob/main/shared/sources.json)，示例包含 47 个非别名且未停用的来源。旧部署请对照 `config/crawl.example.yaml` 更新公共目录，保留管理员主动停用的项目。目录开关限制服务可用范围，个人选择只写入 `user_preferences.source_ids`。
 - Feed 支持 RSS、Atom、JSON Feed。在页面输入名称和公开 URL，验证成功即保存到本人目录。个人地址和每次重定向都要通过公网检查，仅用 HTTP/HTTPS 标准端口，禁止提交私有订阅或携带凭据的链接。删除个人源会同步清理本人选择。
-- OpenCLI 需要在安装 OpenCLI 的设备上运行本地 Worker。先在「信息源」绑定设备，保管仅展示一次的令牌。在该设备的项目目录执行以下命令，按终端提示输入令牌。远程部署将地址替换成实际 HTTPS 服务地址。
+- 同机部署使用 `./start` 即可。只有单独检查目录、设备与服务器分开部署或手动运行 Worker 时，才需要以下命令。请在安装 OpenCLI 的环境执行，远程部署使用实际 HTTPS 服务地址。
 
 ```bash
 uv run python -m src.local_worker --list

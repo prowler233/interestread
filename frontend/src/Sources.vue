@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref } from "vue";
-import { api, settings, loadSettings, notify } from "./api";
+import { api, settings, loadSettings, notify, type Settings } from "./api";
+import BulkSelect from "./BulkSelect.vue";
 
 const channels = [
   ["newsnow", "NewsNow", "拉取所选平台的榜单，新账户默认选择知乎热榜。"],
@@ -29,7 +30,12 @@ const busy = ref(false),
   url = ref(""),
   device = ref(""),
   token = ref(""),
-  filter = ref("");
+  filters = ref<Record<string, string>>({});
+type Device = Settings["devices"][number];
+function matches(d: Device) {
+  const term = filters.value[d.id]?.trim().toLowerCase() ?? "";
+  return d.capabilities.filter((key) => key.toLowerCase().includes(term));
+}
 const origin = location.origin;
 const dirty = computed(
   () =>
@@ -98,29 +104,45 @@ function remove(id: string, isDevice = false) {
     );
   });
 }
-function authorize(id: string, grants: string[], key: string) {
-  const revoke = grants.includes(key);
+function authorize(d: Device, authorized: string[]) {
   return act(async () => {
-    await api("/me/devices/" + id, "PUT", {
-      authorized: revoke ? grants.filter((g) => g !== key) : [...grants, key],
-    });
-    if (revoke)
-      ids.value = ids.value.filter(
-        (v) =>
-          v !==
-          "device-" + id.replaceAll("-", "") + "-" + key.replace(" ", "."),
-      );
+    await api("/me/devices/" + d.id, "PUT", { authorized });
+    const prefix = "device-" + d.id.replaceAll("-", "") + "-";
+    const removed = new Set(
+      d.authorized
+        .filter((key) => !authorized.includes(key))
+        .map((key) => prefix + key.replace(" ", ".")),
+    );
+    ids.value = ids.value.filter((id) => !removed.has(id));
   });
+}
+function toggleCapability(d: Device, key: string) {
+  return authorize(
+    d,
+    d.authorized.includes(key)
+      ? d.authorized.filter((k) => k !== key)
+      : [...d.authorized, key],
+  );
 }
 </script>
 <template>
   <h2 class="heading">信息源</h2>
   <div class="row bar">
     <strong>Workflow · 已选 {{ ids.length }} / 200</strong>
+    <BulkSelect
+      scope="Workflow 全部可用来源"
+      :items="available.map((s) => s.id)"
+      :selected="ids"
+      :busy="busy"
+      @change="ids = $event"
+    />
     <button :disabled="busy || !dirty || ids.length > 200" @click="save">
       {{ dirty ? "保存选择" : "已保存" }}
     </button>
   </div>
+  <p v-if="ids.length > 200" role="alert">
+    最多可保存 200 个来源，请取消 {{ ids.length - 200 }} 项后再保存。
+  </p>
   <p>
     勾选仅影响 Workflow。Agent 可使用已启用的公共来源、个人 Feed
     和已授权的设备能力。
@@ -130,13 +152,23 @@ function authorize(id: string, grants: string[], key: string) {
     :key="channel"
     class="card channel"
   >
-    <h3>
-      {{ title }}
-      <small
-        >{{ group(channel).filter((s) => ids.includes(s.id)).length }} /
-        {{ group(channel).length }}</small
-      >
-    </h3>
+    <div class="row">
+      <h3>
+        {{ title }}
+        <small
+          >{{ group(channel).filter((s) => ids.includes(s.id)).length }} /
+          {{ group(channel).length }}</small
+        >
+      </h3>
+      <BulkSelect
+        v-if="channel !== 'opencli'"
+        :scope="title"
+        :items="group(channel).map((s) => s.id)"
+        :selected="ids"
+        :busy="busy"
+        @change="ids = $event"
+      />
+    </div>
     <p>{{ help }}</p>
     <form v-if="channel === 'feed'" class="fields" @submit.prevent="add">
       <label
@@ -176,9 +208,13 @@ function authorize(id: string, grants: string[], key: string) {
         </button>
       </form>
       <p>
-        在安装了 OpenCLI 的设备上，从项目目录运行
+        同机运行 <code>./start</code> 会自动检测当前环境的 OpenCLI。
+        在启动终端输入设备令牌后刷新设备，授权所需能力。连接后每 10 分钟同步。
+      </p>
+      <p>
+        仅当设备与服务分开运行时，在安装了 OpenCLI 的设备上执行
         <code>uv run python -m src.local_worker {{ origin }}</code
-        >，按提示输入令牌。启动后自动发现，每 10 分钟同步。
+        >。
       </p>
       <div v-if="token" class="secret">
         设备令牌仅显示一次，请妥善保存。<code>{{ token }}</code>
@@ -196,9 +232,18 @@ function authorize(id: string, grants: string[], key: string) {
         </summary>
         <div class="row">
           <input
-            v-model="filter"
+            v-model="filters[d.id]"
             placeholder="搜索平台或命令"
             aria-label="筛选能力"
+          />
+          <BulkSelect
+            :scope="d.name"
+            :items="matches(d)"
+            :selected="d.authorized"
+            :busy="busy"
+            grant
+            :filtered="!!filters[d.id]?.trim()"
+            @change="authorize(d, $event)"
           />
           <button class="soft" :disabled="busy" @click="remove(d.id, true)">
             解绑设备
@@ -208,23 +253,30 @@ function authorize(id: string, grants: string[], key: string) {
           授权立即生效，允许 Agent 和 Workflow
           调用。平台登录、参数和结果格式仍需执行时验证。
         </p>
+        <p v-if="!matches(d).length">
+          {{ d.capabilities.length ? "没有匹配的能力" : "等待设备同步能力" }}
+        </p>
         <div class="choices caps">
-          <label
-            v-for="key in d.capabilities.filter((k) =>
-              k.includes(filter.trim()),
-            )"
-            :key="key"
-          >
+          <label v-for="key in matches(d)" :key="key">
             <input
               type="checkbox"
               :disabled="busy"
               :checked="d.authorized.includes(key)"
-              @click.prevent="authorize(d.id, d.authorized, key)"
+              @click.prevent="toggleCapability(d, key)"
             />{{ key }}
           </label>
         </div>
       </details>
-      <h4>Workflow 可选能力</h4>
+      <div class="row">
+        <h4>Workflow 可选能力</h4>
+        <BulkSelect
+          scope="OpenCLI Workflow"
+          :items="group(channel).map((s) => s.id)"
+          :selected="ids"
+          :busy="busy"
+          @change="ids = $event"
+        />
+      </div>
     </template>
     <div class="choices">
       <div v-for="s in group(channel)" :key="s.id">
