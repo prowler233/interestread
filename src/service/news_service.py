@@ -9,7 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.db.database import fetch_page, now
 from src.db.tables import collection_observations, news_items, processing_runs, events, event_news
 from src.news.filter import FilterOutcome
-from src.news.parse import NewsItem
+from src.news.parse import NewsItem, normalize_url
 
 
 class NewsNotFound(LookupError):
@@ -42,15 +42,17 @@ async def load_filter_outcomes(session: AsyncSession, run_id: UUID) -> list[Filt
 async def load_news_item(session: AsyncSession, news_item_id: UUID, *, owner_id=None) -> dict | None:
     """查看及后续分析的完整资讯入口，不需要连接采集记录表。"""
     row = (await session.execute(select(news_items).where(news_items.c.id == news_item_id,
-        news_items.c.owner_id == owner_id))).mappings().one_or_none()
+        news_items.c.owner_id == owner_id, news_items.c.filter_status != "pending"))).mappings().one_or_none()
     return dict(row) if row is not None else None
 
 
 async def find_news_url(sessions, url, *, owner_id=None):
-    """同一用户同一 URL 可能有多个标题，优先取有正文的最新资讯。"""
+    """同一用户按规范化 URL 查找；优先取有正文的最新资讯。"""
+    normalized = normalize_url(url)
     async with sessions() as session:
         row = (await session.execute(select(news_items).where(
-            news_items.c.owner_id == owner_id, news_items.c.url == url
+            news_items.c.owner_id == owner_id, news_items.c.normalized_url == normalized,
+            news_items.c.filter_status != "pending",
         ).order_by(news_items.c.content.op("~")(r"\S").desc(),
                    news_items.c.last_seen_at.desc(), news_items.c.id).limit(1))).mappings().one_or_none()
         return dict(row) if row is not None else None
@@ -99,7 +101,7 @@ async def cleanup_expired_news(sessions, policy=None, batch=500):
 
 async def list_news(sessions, *, status, source_id, q, limit, offset, search_field="title",
                     published_after=None, published_before=None, exclude_ids=None, owner_id=None, bucket="all", category=None):
-    conditions = [news_items.c.owner_id == owner_id]
+    conditions = [news_items.c.owner_id == owner_id, news_items.c.filter_status != "pending"]
     if category:
         conditions.append(news_items.c.tags.contains([category]))
     if bucket != "all":
@@ -134,7 +136,10 @@ async def list_news_sources(sessions, *, limit, offset, owner_id=None):
         func.count(func.distinct(collection_observations.c.news_item_id)).label("news_count"),
         func.min(collection_observations.c.observed_at).label("first_observed_at"),
         func.max(collection_observations.c.observed_at).label("last_observed_at")
-    ).join(processing_runs).where(processing_runs.c.owner_id == owner_id).group_by(
+    ).join(processing_runs).where(
+        processing_runs.c.owner_id == owner_id,
+        collection_observations.c.filter_status != "pending",
+    ).group_by(
         collection_observations.c.source_id).subquery()
     return await fetch_page(sessions, select(grouped).order_by(grouped.c.source_id),
         select(func.count()).select_from(grouped), limit=limit, offset=offset)
@@ -142,6 +147,7 @@ async def list_news_sources(sessions, *, limit, offset, owner_id=None):
 
 async def list_observations(sessions, news_item_id, *, source_id, limit, offset, owner_id=None):
     conditions = [collection_observations.c.news_item_id == news_item_id,
+        collection_observations.c.filter_status != "pending",
         collection_observations.c.run_id.in_(select(processing_runs.c.id).where(processing_runs.c.owner_id == owner_id))]
     if source_id is not None:
         conditions.append(collection_observations.c.source_id == source_id)
@@ -189,7 +195,7 @@ async def search_news_ranked(sessions, *, query, search_field="all", source_id=N
         row["relevance"] = relevance(row, terms, fields)
         if row["relevance"]:
             staged[key] = row
-    conditions = [news_items.c.owner_id == owner_id]
+    conditions = [news_items.c.owner_id == owner_id, news_items.c.filter_status != "pending"]
     # 仅排除实际匹配的候选，避免残缺候选遮蔽数据库中相同 ID 的完整正文。
     if staged:
         conditions.append(news_items.c.id.not_in([UUID(key) for key in staged]))

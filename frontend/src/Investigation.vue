@@ -79,6 +79,26 @@ const phases: Record<string, string> = {
   replanning: "调整计划",
   synthesis: "综合结论",
 };
+const stageLabels: Record<string, string> = {
+  search: "搜索条件生成",
+  fetch: "搜索请求 / 命令执行",
+  parse: "数据解析",
+  content: "正文获取",
+  filter: "关键词筛选",
+  semantic: "语义筛选",
+  enrich: "AI 补全",
+  statistics: "统计汇总",
+  store: "数据库写入",
+  run: "任务运行",
+  tool_retry: "工具重试",
+  model: "模型调用",
+  tool: "工具调用",
+  model_validation: "模型输出校验",
+  analysis_retry_exhausted: "模型重试耗尽",
+  analysis_hook: "执行钩子",
+  agent_loop: "Agent 循环",
+};
+const stageLabel = (stage: string) => stageLabels[stage] ?? stage;
 const tools: Record<string, string> = {
   search_news: "检索资讯",
   read_news: "读取正文",
@@ -278,7 +298,7 @@ onUnmounted(() => {
         <div v-if="errors.length" class="card">
           <h3>错误记录</h3>
           <div class="alert" v-for="e in errors" :key="e.occurred_at + e.stage">
-            {{ date(e.occurred_at) }} · {{ e.stage }} · {{ e.error_type
+            {{ date(e.occurred_at) }} · {{ stageLabel(e.stage) }} · {{ e.error_type
             }}<br />{{ e.reason }}
           </div>
         </div>

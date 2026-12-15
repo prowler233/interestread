@@ -626,11 +626,21 @@ code {
 }
 .bar {
   display: grid;
-  grid-template-columns: 1fr 2fr 28px;
+  grid-template-columns: minmax(0, 1fr) auto auto;
   align-items: center;
   gap: 12px;
   margin-bottom: 16px;
   font-size: 14px;
+}
+.bar > * {
+  min-width: 0;
+}
+.bar > button,
+.bar .bulk-select {
+  width: max-content;
+  max-width: 100%;
+  flex: none;
+  white-space: nowrap;
 }
 progress {
   width: 100%;

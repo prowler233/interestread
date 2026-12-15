@@ -1,7 +1,4 @@
 <script setup lang="ts">
-import WorkflowEditor from "./WorkflowEditor.vue";
-import { workflow } from "./api";
-const draft = ref(workflow());
 import { ref, computed, onMounted, onUnmounted } from "vue";
 import {
   Plus,
@@ -36,6 +33,8 @@ type Run = {
     filter?: { kept: number; excluded: number };
     analyzed?: number;
     reused?: number;
+    max_items?: number | null;
+    diagnostics?: Diagnostics;
   };
   run_id: string;
   event_id: string | null;
@@ -44,6 +43,58 @@ type Run = {
   status: string;
   trace_id: string;
   error_count: number;
+};
+type DiagnosticFailure = {
+  stage: string;
+  source_id?: string | null;
+  error_type: string;
+  reason: string;
+  attempts?: number;
+  http_status?: number | null;
+};
+type Diagnostics = {
+  funnel?: {
+    sources?: {
+      total: number;
+      success: number;
+      empty: number;
+      failed: number;
+      skipped: number;
+    };
+    search?: {
+      raw_count_known: number;
+      plan_failed: number;
+      request_failed: number;
+    };
+    parse?: { valid: number; skipped: number };
+    limit?: {
+      max_items: number | null;
+      global_dropped: number;
+      source_dropped: number;
+    };
+    keyword?: { kept: number; excluded: number; failed: number };
+    duplicate?: { search: number; semantic: number };
+    content?: { missing: number; failed: number };
+    semantic?: {
+      considered: number;
+      kept: number;
+      below_threshold: number;
+      duplicate: number;
+      excluded_by_keyword: number;
+      missing_body: number;
+    };
+    enrich?: { failed: number };
+    store?: { failed: number };
+    final?: {
+      kept: number;
+      excluded: number;
+      insufficient: number;
+      failed: number;
+    };
+  };
+  failures?: DiagnosticFailure[];
+  failure_count?: number;
+  not_kept_reasons?: Record<string, number>;
 };
 type Usage = {
   active: number;
@@ -64,7 +115,23 @@ const creating = ref(false),
   selected = ref<Run>();
 const mode = ref(settings.value!.effective.default_task_type),
   question = ref(""),
-  model = ref("");
+  model = ref(""),
+  maxItems = ref(200),
+  selectedTopics = ref<string[]>([]);
+const topics = computed(() => settings.value?.effective.keyword.topics ?? []);
+const selectedTopicObjects = computed(() =>
+  topics.value.filter((t) => selectedTopics.value.includes(t.id)),
+);
+const selectedTopicName = computed(() =>
+  Array.from(new Set(selectedTopicObjects.value.map((t) => t.title)))
+    .join("、")
+    .slice(0, 100),
+);
+const keywordCount = (sections: { keywords: string[] }[]) =>
+  sections.reduce(
+    (n, section) => n + section.keywords.filter(Boolean).length,
+    0,
+  );
 const models = settings.value!.server.llm.providers.flatMap((p) =>
   p.models.map((m) => ({ provider: p.provider, model: m })),
 );
@@ -111,14 +178,15 @@ const blocked = computed(
     limited.value ||
     (mode.value === "agent"
       ? !question.value.trim() || !hasAnalysis.value
-      : !chosen.value.length || !draft.value.topics.length),
+      : !chosen.value.length || !selectedTopicObjects.value.length),
 );
 async function newTask() {
   if (busy.value) return;
   busy.value = true;
   try {
     await loadSettings();
-    draft.value = workflow(settings.value!.effective.keyword);
+    selectedTopics.value = [];
+    maxItems.value = 200;
     creating.value = true;
   } finally {
     busy.value = false;
@@ -135,6 +203,19 @@ const states: Record<string, string> = {
   failed: "失败",
   cancelled: "已取消",
 };
+const stageLabels: Record<string, string> = {
+  search: "搜索条件生成",
+  fetch: "搜索请求 / 命令执行",
+  parse: "数据解析",
+  content: "正文获取",
+  filter: "关键词筛选",
+  semantic: "语义筛选",
+  enrich: "AI 补全",
+  statistics: "统计汇总",
+  store: "数据库写入",
+  run: "任务运行",
+};
+const stageLabel = (stage: string) => stageLabels[stage] ?? stage;
 const metrics = computed(() => {
   const u = usage.value;
   return u
@@ -207,10 +288,13 @@ async function create() {
             task_type: "workflow",
             source_ids: chosen.value.map((s) => s.id),
             keyword: {
-              ...draft.value,
+              name: selectedTopicName.value,
+              threshold: settings.value!.effective.keyword.threshold,
+              topics: JSON.parse(JSON.stringify(selectedTopicObjects.value)),
               include: [],
               exclude: settings.value!.effective.keyword.exclude,
             },
+            max_items: maxItems.value,
           }
         : {
             task_type: "agent",
@@ -473,11 +557,58 @@ onUnmounted(() => clearInterval(timer));
         <p v-if="unavailable > 0">
           {{ unavailable }} 项暂不可用，本次将跳过。可在信息源查看设备状态。
         </p>
-        <WorkflowEditor v-model="draft" />
-        <small
-          >本次修改只用于本次采集。可在<a href="#preferences">个人设置</a
-          >保存常用结构和排除词。</small
-        >
+        <div v-if="!topics.length" class="alert">
+          尚未配置 Workflow 主题。请先到
+          <a href="#preferences" @click="creating = false">个人设置</a>
+          创建主题、小标题和关键词，再回来选择本次要执行的主题。
+        </div>
+        <template v-else>
+          <div class="topic-head">
+            <strong>选择本次执行的主题 · 可多选</strong>
+            <a href="#preferences" @click="creating = false">管理主题 →</a>
+          </div>
+          <div class="topic-picker" role="group" aria-label="选择 Workflow 主题">
+            <label
+              v-for="t in topics"
+              :key="t.id"
+              class="topic-option"
+              :class="{ selected: selectedTopics.includes(t.id) }"
+            >
+              <input
+                type="checkbox"
+                :value="t.id"
+                v-model="selectedTopics"
+                :disabled="busy"
+              />
+              <span>
+                <b>{{ t.title }}</b>
+                <small
+                  >{{ t.sections.length }} 个小标题 ·
+                  {{ keywordCount(t.sections) }} 个关键词</small
+                >
+                <span class="topic-sections">{{
+                  t.sections.map((s) => s.title).join("、")
+                }}</span>
+              </span>
+            </label>
+          </div>
+          <p>
+            本次只提交所选主题及其小标题和关键词。排除关键词和相似度阈值沿用个人设置（当前阈值
+            {{ settings?.effective.keyword.threshold }}）。
+          </p>
+        </template>
+        <label
+          >最大采集数量
+          <select id="maxItems" v-model.number="maxItems">
+            <option v-for="n in [50, 100, 200, 500, 1000]" :key="n" :value="n">
+              {{ n }} 条
+            </option>
+          </select>
+          <small
+            >按规范化 URL 去重后的有效资讯计算。达到上限后不再发起新的来源或搜索请求，已发出请求正常结束；各来源自身
+            limit 仍然生效。</small
+          >
+        </label>
       </template>
       <p v-if="limited" class="alert">已达到并发或今日额度上限，请稍后再试。</p>
       <button :disabled="blocked">
@@ -491,6 +622,127 @@ onUnmounted(() => clearInterval(timer));
       <strong>保留 {{ selected.summary.filter.kept }} 条资讯</strong>
       <br />
       <a href="#news">查看资讯库 →</a>
+    </div>
+    <div v-if="selected.summary.diagnostics" class="card diagnostics">
+      <h4>采集诊断 · 分阶段结果</h4>
+      <dl v-if="selected.summary.diagnostics.funnel" class="diag-grid">
+        <template v-if="selected.summary.diagnostics.funnel.sources">
+          <dt>来源状态</dt>
+          <dd>
+            成功 {{ selected.summary.diagnostics.funnel.sources.success }} · 无数据
+            {{ selected.summary.diagnostics.funnel.sources.empty }} · 失败
+            {{ selected.summary.diagnostics.funnel.sources.failed }}
+            <template
+              v-if="selected.summary.diagnostics.funnel.sources.skipped"
+              >· 未执行
+              {{ selected.summary.diagnostics.funnel.sources.skipped }}</template
+            >
+          </dd>
+        </template>
+        <template v-if="selected.summary.diagnostics.funnel.parse">
+          <dt>解析结果</dt>
+          <dd>
+            有效 {{ selected.summary.diagnostics.funnel.parse.valid }} · 跳过
+            {{ selected.summary.diagnostics.funnel.parse.skipped }}
+          </dd>
+        </template>
+        <template v-if="selected.summary.diagnostics.funnel.limit">
+          <dt>采集上限</dt>
+          <dd>
+            任务上限 {{ selected.summary.diagnostics.funnel.limit.max_items ?? "不限" }}
+            · 全局截断
+            {{ selected.summary.diagnostics.funnel.limit.global_dropped }} · 来源截断
+            {{ selected.summary.diagnostics.funnel.limit.source_dropped }}
+          </dd>
+        </template>
+        <template v-if="selected.summary.diagnostics.funnel.keyword">
+          <dt>关键词筛选</dt>
+          <dd>
+            保留 {{ selected.summary.diagnostics.funnel.keyword.kept }} · 排除
+            {{ selected.summary.diagnostics.funnel.keyword.excluded }} · 失败
+            {{ selected.summary.diagnostics.funnel.keyword.failed }}
+          </dd>
+        </template>
+        <template v-if="selected.summary.diagnostics.funnel.duplicate">
+          <dt>URL / 内容去重</dt>
+          <dd>
+            搜索重复
+            {{ selected.summary.diagnostics.funnel.duplicate.search }} · 语义重复
+            {{ selected.summary.diagnostics.funnel.duplicate.semantic }}
+          </dd>
+        </template>
+        <template v-if="selected.summary.diagnostics.funnel.content">
+          <dt>正文获取</dt>
+          <dd>
+            未取得正文
+            {{ selected.summary.diagnostics.funnel.content.missing }} · 获取失败
+            {{ selected.summary.diagnostics.funnel.content.failed }}
+          </dd>
+        </template>
+        <template
+          v-if="
+            selected.summary.diagnostics.funnel.semantic?.considered
+          "
+        >
+          <dt>语义筛选</dt>
+          <dd>
+            保留 {{ selected.summary.diagnostics.funnel.semantic.kept }} · 未达阈值
+            {{ selected.summary.diagnostics.funnel.semantic.below_threshold }} ·
+            排除词
+            {{ selected.summary.diagnostics.funnel.semantic.excluded_by_keyword }}
+            · 无正文
+            {{ selected.summary.diagnostics.funnel.semantic.missing_body }} · 重复
+            {{ selected.summary.diagnostics.funnel.semantic.duplicate }}
+          </dd>
+        </template>
+        <template v-if="selected.summary.diagnostics.funnel.enrich">
+          <dt>AI 补全</dt>
+          <dd>
+            失败 {{ selected.summary.diagnostics.funnel.enrich.failed }} 条
+          </dd>
+        </template>
+        <template v-if="selected.summary.diagnostics.funnel.store">
+          <dt>数据库写入</dt>
+          <dd>
+            失败 {{ selected.summary.diagnostics.funnel.store.failed }} 次
+          </dd>
+        </template>
+      </dl>
+      <details
+        v-if="selected.summary.diagnostics.failures?.length"
+        class="diag-failures"
+      >
+        <summary>
+          具体失败分类 · {{ selected.summary.diagnostics.failures.length }} 项
+        </summary>
+        <div
+          v-for="(f, i) in selected.summary.diagnostics.failures"
+          :key="i"
+          class="diag-failure"
+        >
+          <b>
+            {{ stageLabel(f.stage) }}
+            <template v-if="f.source_id"> · {{ f.source_id }}</template>
+          </b>
+          <span>{{ f.error_type }}</span>
+          <p>{{ f.reason }}</p>
+        </div>
+      </details>
+      <details
+        v-if="
+          selected.summary.diagnostics.not_kept_reasons &&
+          Object.keys(selected.summary.diagnostics.not_kept_reasons).length
+        "
+      >
+        <summary>未保留原因汇总</summary>
+        <div
+          v-for="(n, reason) in selected.summary.diagnostics.not_kept_reasons"
+          :key="reason"
+          class="diag-reason"
+        >
+          <span>{{ reason }}</span><b>{{ n }}</b>
+        </div>
+      </details>
     </div>
     <a v-if="selected.event_id" :href="'#events/' + selected.event_id"
       >查看追踪进展 →</a
@@ -507,9 +759,8 @@ onUnmounted(() => clearInterval(timer));
     <small>任务 ID</small><code>{{ selected.run_id }}</code>
     <small>Trace ID</small><code>{{ selected.trace_id }}</code>
     <div v-for="e in errors" :key="e.occurred_at" class="alert">
-      {{ date(e.occurred_at) }} · {{ e.stage }} · {{ e.error_type }}<br />{{
-        e.reason
-      }}
+      {{ date(e.occurred_at) }} · {{ stageLabel(e.stage) }} ·
+      {{ e.error_type }}<br />{{ e.reason }}
     </div>
     <button
       v-if="['queued', 'running'].includes(selected.status)"
@@ -559,6 +810,101 @@ onUnmounted(() => clearInterval(timer));
   text-overflow: ellipsis;
   white-space: nowrap;
   display: block;
+}
+.topic-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  margin: 16px 0 8px;
+}
+.topic-picker {
+  display: grid;
+  gap: 8px;
+  max-height: 280px;
+  overflow: auto;
+  padding: 2px;
+}
+.topic-option {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  border: 1px solid #dce3f0;
+  border-radius: 10px;
+  padding: 11px 12px;
+  background: #fafbff;
+  cursor: pointer;
+  margin: 0;
+}
+.topic-option.selected {
+  border-color: var(--accent);
+  background: #f0efff;
+}
+.topic-option input {
+  width: 17px;
+  height: 17px;
+  flex: none;
+  margin: 3px 0 0;
+  accent-color: var(--accent);
+}
+.topic-option > span {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+.topic-option small {
+  margin: 0;
+}
+.topic-sections {
+  color: #525a70;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.diagnostics {
+  margin: 14px 0;
+}
+.diagnostics h4 {
+  margin: 0 0 8px;
+  font-size: 15px;
+}
+.diag-grid {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 5px 12px;
+  margin: 0;
+  font-size: 13px;
+}
+.diag-grid dt {
+  color: var(--muted);
+}
+.diag-grid dd {
+  margin: 0;
+}
+.diag-failures {
+  margin-top: 10px;
+}
+.diag-failure {
+  border-top: 1px solid var(--line);
+  padding: 8px 0;
+  font-size: 13px;
+}
+.diag-failure b {
+  margin-right: 8px;
+}
+.diag-failure span {
+  color: var(--muted);
+}
+.diag-failure p {
+  margin: 3px 0 0;
+  font-size: 13px;
+}
+.diag-reason {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 13px;
+  padding: 5px 0;
+  border-top: 1px solid var(--line);
 }
 summary {
   cursor: pointer;

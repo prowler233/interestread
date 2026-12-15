@@ -18,7 +18,8 @@ logger = logging.getLogger(__name__)
 
 
 class ProcessingError(BaseModel):
-    stage: Literal["fetch", "parse", "search", "filter", "enrich", "statistics", "store", "run"]
+    stage: Literal["fetch", "parse", "search", "filter", "content", "semantic",
+                   "enrich", "statistics", "store", "run"]
     source_id: str | None = None
     item_positions: list[int] = Field(default_factory=list)
     error_type: str
@@ -78,9 +79,13 @@ def failure_context(run_id, error):
         current = trace.get_current_span()
         current.set_attribute("error.type", error.error_type)
         current.set_status(trace.StatusCode.ERROR)
+    reason = error.reason
+    if error.source_id and not reason.startswith(f"来源 {error.source_id}"):
+        # processing_errors 保持精简五字段，同时把来源写入可读原因，避免丢失来源。
+        reason = f"来源 {error.source_id}：{reason}"
     log_event(logger, logging.WARNING, "pipeline.failure", run_id=run_id, stage=stage,
               error_type=error.error_type, attempts=error.attempts, http_status=error.http_status)
-    return ErrorRead(run_id=run_id, stage=stage, error_type=error.error_type, reason=error.reason,
+    return ErrorRead(run_id=run_id, stage=stage, error_type=error.error_type, reason=reason,
                      occurred_at=stamp)
 
 
@@ -89,6 +94,7 @@ class RunFailureRecorder:
         self.sessions = sessions
         self.run_id = run_id
         self.version = version
+        self.started_at = now()
         self.errors = []
         self.pending = []
 
@@ -120,5 +126,7 @@ class RunFailureRecorder:
         except Exception:
             persisted = []
             error_store_failed = True
+        # 旧执行尝试遗留的错误仍保留在错误表供追踪，但不能让恢复成功的新一轮被标为 partial。
+        persisted = [error for error in persisted if error.occurred_at >= self.started_at]
         unique = {(e.occurred_at, e.stage, e.error_type): e for e in [*persisted, *self.errors]}
         return list(unique.values()), error_store_failed

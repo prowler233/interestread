@@ -32,7 +32,7 @@ function toggle() {
 <template>
   <button
     v-if="items.length"
-    class="soft"
+    class="soft bulk-select"
     type="button"
     :disabled="busy"
     :aria-label="scope + ' · ' + label"

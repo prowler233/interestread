@@ -183,7 +183,7 @@ class AccountPostgresTests(AccountDatabaseFixture):
 
     async def test_registration_switch_duplicate_and_concurrent_normalized_username(self):
         self.settings.registration_enabled = False
-        self.assertEqual((await self.client.post("/api/auth/register", json=dict(self.credentials(),email="test@example.org",code="0"*16))).status_code, 403)
+        self.assertEqual((await self.client.post("/api/auth/register", json=dict(self.credentials(),email="test@example.org",code="0"*5))).status_code, 403)
         self.settings.registration_enabled = True
         bodies = [await self.signup(name) for name in ("Alice","ALICE")]
         replies = await asyncio.gather(*(self.client.post("/api/auth/register",json=b) for b in bodies))

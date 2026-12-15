@@ -1,15 +1,15 @@
 """补字段。校验入选资讯，生成身份 ID，并检查来源和渠道是否仍与原数据一致。
 
 单条补字段失败时上报错误，其余资讯继续处理。"""
-import json
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from src.db.failures import ProcessingError
-from src.news.parse import NewsItem
+from src.news.parse import NewsItem, normalize_url
 
 
 def item_identity(item: NewsItem, owner_id: UUID | None = None) -> UUID:
-    key = json.dumps([str(item.url), item.title], separators=(",", ":"))
+    url = getattr(item, "url", item)
+    key = normalize_url(url)
     return uuid5(NAMESPACE_URL if owner_id is None else UUID(str(owner_id)), key)
 
 

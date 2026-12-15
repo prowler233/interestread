@@ -4,6 +4,7 @@
 import asyncio
 from src.tracing import log_event, span
 import logging
+import re
 from collections import Counter
 from contextlib import AsyncExitStack
 from time import perf_counter
@@ -14,9 +15,10 @@ from yaml import YAMLError
 
 from config.connect_settings import DatabaseSettings
 from config.crawl_settings import CrawlSettings
-from config.filter_settings import FilterSettings
+from config.filter_settings import FilterSettings, topics_task_name
 from src.news.collect import collect_result
 from src.db.database import ExecutionLost
+from src.db.batch_writer import NewsBatchWriter, PendingWriteError
 from src.news.enrich import enrich_news
 from src.db.failures import ProcessingError, RunFailureRecorder
 from src.news.filter import build_search_queries, filter_items, load_filter_settings
@@ -35,6 +37,83 @@ logger = logging.getLogger(__name__)
 
 class RunStorageError(RuntimeError):
     pass
+
+
+class _PendingSequencer:
+    """按配置来源顺序分配稳定的全局观察位置，再交给独立写库队列。"""
+
+    def __init__(self, writer: NewsBatchWriter, source_count: int):
+        from collections import deque
+        self.writer = writer
+        self.source_count = source_count
+        self.arrivals = {}
+        self.deque = deque
+        self.done = set()
+        self.next_source = 0
+        self.next_position = 1
+        self.buffered = 0
+        self.max_buffered = writer.queue.maxsize + 200
+        self.error = None
+        self.cond = asyncio.Condition()
+        self.task = asyncio.create_task(self._run())
+
+    async def push(self, index, items):
+        if not items:
+            return
+        async with self.cond:
+            self.arrivals.setdefault(index, self.deque()).extend(items)
+            self.buffered += len(items)
+            self.cond.notify_all()
+            while self.buffered > self.max_buffered and self.error is None:
+                await self.cond.wait()
+        if self.error is not None:
+            raise self.error
+
+    async def source_done(self, index):
+        async with self.cond:
+            self.done.add(index)
+            self.cond.notify_all()
+
+    async def _run(self):
+        try:
+            while True:
+                async with self.cond:
+                    while True:
+                        if self.next_source >= self.source_count:
+                            return
+                        arrivals = self.arrivals.get(self.next_source)
+                        if self.next_source in self.done and not arrivals:
+                            self.next_source += 1
+                            continue
+                        if arrivals:
+                            item = arrivals.popleft()
+                            self.buffered -= 1
+                            position = self.next_position
+                            self.next_position += 1
+                            self.cond.notify_all()
+                            break
+                        await self.cond.wait()
+                await self.writer.submit(position, item)
+        except BaseException as exc:
+            self.error = exc
+            async with self.cond:
+                self.cond.notify_all()
+            raise
+
+    async def finish(self):
+        try:
+            await self.task
+        except BaseException as exc:
+            self.error = exc
+            raise
+
+    async def abort(self):
+        if not self.task.done():
+            self.task.cancel()
+        try:
+            await self.task
+        except (asyncio.CancelledError, Exception):
+            pass
 
 
 def select_news_mode(task_type, *, from_default=False):
@@ -60,6 +139,7 @@ class InvalidRunSettings(ValueError):
 
 def prepare_run(body, preferences=None, *, owner_id=None, personal=None):
     """个人字段按请求 > 用户表 > 中性初值合并；系统策略独立读取服务端配置。"""
+    keyword_fields = set(body.keyword.model_fields_set) if body.keyword is not None else set()
     raw_preferences = preferences.model_dump(exclude_none=True) if hasattr(preferences, "model_dump") else (preferences or {})
     preferences = resolve_preferences(preferences).model_dump(exclude_none=True)
     from_default = body.task_type is None
@@ -90,6 +170,15 @@ def prepare_run(body, preferences=None, *, owner_id=None, personal=None):
             analysis["collection"] = authorized_crawl(merge_directory(frozen, personal), owner_id).model_dump(
                 mode="json", exclude={"newsnow": {"headers"}})
         return {"execution": selection, "analysis": analysis}
+    if body.keyword is not None and body.keyword.topics and task_type == "workflow":
+        personal_keyword = preferences.get("keyword") or {}
+        updates = {}
+        if "threshold" not in keyword_fields and "threshold" in personal_keyword:
+            updates["threshold"] = personal_keyword["threshold"]
+        if "exclude" not in keyword_fields and "exclude" in personal_keyword:
+            updates["exclude"] = personal_keyword["exclude"]
+        if updates:
+            body = body.model_copy(update={"keyword": body.keyword.model_copy(update=updates)})
     effective = {**body.model_dump(), **{
         field: preferences[field] for field in ("source_ids", "keyword")
         if getattr(body, field) is None and (owner_id is not None or field == "keyword")}}
@@ -114,6 +203,10 @@ def prepare_run(body, preferences=None, *, owner_id=None, personal=None):
     if "keyword" in updates:
         updates["keyword"] = updates["keyword"].model_dump()
     settings = load_filter_settings(overrides=updates)
+    if settings.keyword.topics and settings.keyword.name == "Workflow":
+        settings = settings.model_copy(update={
+            "keyword": settings.keyword.model_copy(update={"name": topics_task_name(settings.keyword)})
+        })
     if owner_id is not None and not settings.keyword.groups() and any(
             s.enabled and s.adapter == "platforms" and s.needs_query for s in crawl.iter_sources()):
         raise InvalidRunSettings("已选择 OpenCLI 搜索，请先在个人设置填写包含关键词。")
@@ -123,6 +216,7 @@ def prepare_run(body, preferences=None, *, owner_id=None, personal=None):
         raise InvalidRunSettings(message)
     snapshot = snapshot_settings(crawl, settings)
     snapshot["execution"] = selection
+    snapshot["max_items"] = body.max_items
     return snapshot
 
 
@@ -202,28 +296,80 @@ async def run_pipeline(crawl_settings=None, filter_settings=None, *, run_id=None
             crawl = executable_crawl(snapshot["crawl"], current, owner_id)
             if not any(s.enabled for s in crawl.iter_sources()):
                 raise InvalidRunSettings("已选来源均不可用，请重新选择")
+        max_items = snapshot.get("max_items")
+        if max_items is not None and (type(max_items) is not int or not 1 <= max_items <= 5000):
+            raise InvalidRunSettings("任务快照的最大采集数量无效")
         stage = "filter"
-        with span("workflow.collect_filter"), local_execution(session_factory, run_id, version, "workflow"):
-            collected, outcomes, timing = await select_news(
-                crawl, settings, transport=transport, on_error=failures.report,
-                check_active=check_active,
-            )
+        pending_writer = await NewsBatchWriter(session_factory, run_id, version).start()
+        try:
+            with span("workflow.collect_filter"), local_execution(session_factory, run_id, version, "workflow"):
+                collected, outcomes, timing = await select_news(
+                    crawl, settings, transport=transport, on_error=failures.report,
+                    check_active=check_active, pending_writer=pending_writer,
+                    max_items=max_items,
+                )
+            stage = "store"
+            await pending_writer.close()
+            pending_writer = None
+        except PendingWriteError:
+            stage = "store"
+            raise
+        finally:
+            if pending_writer is not None:
+                await pending_writer.abort()
+        keyword_stats = dict(Counter(o.status for o in outcomes))
+        ranked = []
+        semantic_details = []
+        semantic_stats = None
+        body_missing = None
         if settings.keyword.topics and collected.items:
             from src.news.semantic import workflow_bodies, rank
+            stage = "semantic"
             with local_execution(session_factory,run_id,version,"workflow"):
-                items = await workflow_bodies(collected.items,session_factory,owner_id,crawl,check_active)
+                items = await workflow_bodies(
+                    collected.items, session_factory, owner_id, crawl, check_active,
+                    on_error=failures.report,
+                )
+            body_missing = sum(1 for item in items if not item.content.strip())
             groups = {str(s.id):s.keywords for t in settings.keyword.topics for s in t.sections}
             labels = {str(s.id):f"{t.title} / {s.title}" for t in settings.keyword.topics for s in t.sections}
-            ranked = await asyncio.to_thread(rank,items,owner_id,run_id,groups,
-                                             settings.keyword.threshold,settings.keyword.exclude,require_body=True)
-            for outcome,(item,tags,block,score) in zip(outcomes,ranked,strict=True):
+            ranked, semantic_details = await asyncio.to_thread(
+                rank, items, owner_id, run_id, groups,
+                settings.keyword.threshold, settings.keyword.exclude,
+                require_body=True, details=True,
+            )
+            semantic_counts = Counter()
+            for outcome, (item, tags, block, score), detail in zip(outcomes, ranked, semantic_details, strict=True):
                 collected.items[outcome.index] = item
-                outcome.status = "kept" if tags else "excluded"
-                outcome.tags = [labels[k] for k in tags]
-                outcome.reason = f"相似度 {score:.3f}" if tags else ("未达阈值、排除词或重复" if item.content else "未获取正文")
-                outcome.summary = block if tags else None
+                if tags:
+                    outcome.status = "kept"
+                    outcome.tags = [labels[k] for k in tags]
+                    outcome.reason = f"相似度 {score:.3f}"
+                    outcome.summary = block
+                    semantic_counts["kept"] += 1
+                else:
+                    outcome.status = "excluded"
+                    outcome.tags = []
+                    outcome.summary = None
+                    if detail["duplicate"]:
+                        outcome.reason = "URL 或正文重复已去重"
+                        semantic_counts["duplicate"] += 1
+                    elif detail["missing_body"]:
+                        outcome.reason = "未获取正文"
+                        semantic_counts["missing_body"] += 1
+                    elif detail["exclude_hit"]:
+                        outcome.reason = "命中排除关键词"
+                        semantic_counts["excluded_by_keyword"] += 1
+                    else:
+                        outcome.reason = f"语义未达阈值（最高相似度 {score:.3f}，阈值 {settings.keyword.threshold}）"
+                        semantic_counts["below_threshold"] += 1
+            semantic_stats = {"considered": len(semantic_details), **{
+                key: semantic_counts[key] for key in (
+                    "kept", "below_threshold", "duplicate", "excluded_by_keyword", "missing_body")
+            }}
         stage = "statistics"
         summary = statistics(collected, outcomes)
+        summary["max_items"] = snapshot.get("max_items")
         if settings.keyword.topics and collected.items:
             summary["sections"] = [r[1] for r in ranked]
         summary["execution"] = timing
@@ -240,6 +386,10 @@ async def run_pipeline(crawl_settings=None, filter_settings=None, *, run_id=None
                 any(str(s.id) in summary["sections"][o.index] for s in t.sections)})}
                 for t in settings.keyword.topics}
         errors, error_store_failed = await failures.summarize()
+        summary["diagnostics"] = build_diagnostics(
+            collected, outcomes, summary, errors, enrichment_summary,
+            keyword_stats, semantic_stats, body_missing, max_items,
+        )
         result = build_run_result(
             run_id, collected, outcomes, accepted, summary, enrichment_summary, errors, error_store_failed,
         )
@@ -261,9 +411,17 @@ async def run_pipeline(crawl_settings=None, filter_settings=None, *, run_id=None
         # TaskGroup 会包装执行权异常；取消/失权是控制信号，不能误报业务失败。
         if isinstance(exc, ExceptionGroup) and exc.subgroup(ExecutionLost) is not None:
             raise ExecutionLost("批次已取消或执行权已失效") from None
+        if isinstance(exc, ExceptionGroup) and exc.subgroup(PendingWriteError) is not None:
+            stage = "store"
+        elif isinstance(exc, PendingWriteError):
+            stage = "store"
         if version is not None:
             try:
                 cause = exc.__cause__ if isinstance(exc, RunStorageError) and exc.__cause__ else exc
+                while isinstance(cause, ExceptionGroup) and cause.exceptions:
+                    cause = cause.exceptions[0]
+                if isinstance(cause, PendingWriteError) and cause.__cause__ is not None:
+                    cause = cause.__cause__
                 sqlstate = getattr(getattr(cause, "orig", None), "sqlstate", None)
                 reason = f"本轮在 {stage} 阶段未完成，错误类型 {type(cause).__name__}"
                 if sqlstate:
@@ -297,7 +455,8 @@ async def _report_filter_failure(report, error, source_id, indices):
 
 
 async def _collect_and_filter(crawl, settings, *, search_queries=None,
-                             transport=None, on_error=None, check_active=None):
+                             transport=None, on_error=None, check_active=None,
+                             pending_writer=None, max_items=None):
     # 关键词计算很轻，单消费者足够，同时保留与采集重叠执行的有界队列。
     workers = 1
     queue = asyncio.Queue(maxsize=workers * 2)
@@ -306,15 +465,26 @@ async def _collect_and_filter(crawl, settings, *, search_queries=None,
     started = perf_counter()
     metrics = {"filter_concurrency": workers, "filter_batch_size": batch_size, "filter_batches": 0}
     active = peak = 0
+    sequencer = None
+    if pending_writer is not None:
+        source_count = sum(1 for source in crawl.iter_sources() if source.enabled)
+        sequencer = _PendingSequencer(pending_writer, source_count)
 
     async def source_ready(source_index, source, items):
+        if sequencer is not None:
+            await sequencer.source_done(source_index)
         for start in range(0, len(items), batch_size):
             indices = list(range(start, min(start + batch_size, len(items))))
             await queue.put((source_index, source.id, items, indices))
 
+    async def items_ready(source_index, source, items):
+        if sequencer is not None:
+            await sequencer.push(source_index, items)
+
     async def produce():
         result = await collect_result(crawl, transport=transport, on_error=on_error,
-                                      search_queries=search_queries, on_source=source_ready)
+                                      search_queries=search_queries, on_source=source_ready,
+                                      on_items=items_ready, max_items=max_items)
         metrics["collection_completed_after_seconds"] = round(perf_counter() - started, 6)
         for _ in range(workers):
             await queue.put(None)
@@ -348,11 +518,19 @@ async def _collect_and_filter(crawl, settings, *, search_queries=None,
             finally:
                 queue.task_done()
 
-    async with asyncio.TaskGroup() as group:
-        producer = group.create_task(produce())
-        for _ in range(workers):
-            group.create_task(consume())
-        collected = await producer
+    try:
+        async with asyncio.TaskGroup() as group:
+            producer = group.create_task(produce())
+            for _ in range(workers):
+                group.create_task(consume())
+            collected = await producer
+            if sequencer is not None:
+                await sequencer.finish()
+                await pending_writer.flush()
+    except BaseException:
+        if sequencer is not None:
+            await sequencer.abort()
+        raise
 
     # 完成顺序可以不同；数据库编号仍按配置来源顺序及来源内顺序稳定排列。
     outcomes = []
@@ -368,11 +546,13 @@ async def _collect_and_filter(crawl, settings, *, search_queries=None,
     return collected, outcomes, metrics
 
 
-async def select_news(crawl, settings, *, transport, on_error, check_active):
+async def select_news(crawl, settings, *, transport, on_error, check_active,
+                      pending_writer=None, max_items=None):
     queries = await build_search_queries(crawl, settings, on_error=on_error)
     return await _collect_and_filter(
         crawl, settings, search_queries=queries, transport=transport,
-        on_error=on_error, check_active=check_active)
+        on_error=on_error, check_active=check_active, pending_writer=pending_writer,
+        max_items=max_items)
 
 
 
@@ -394,6 +574,88 @@ def statistics(collection, outcomes):
         "excluded_by_reason": dict(Counter(
             " ".join(outcome.reason.split()) for outcome in outcomes if outcome.status == "excluded"
         )),
+        "max_items_limited_count": collection.max_items_limited_count,
+        "unique_valid_count": collection.unique_url_count,
+    }
+
+
+def build_diagnostics(collection, outcomes, summary, errors, enrichment_summary,
+                      keyword_stats, semantic_stats, body_missing, max_items):
+    """分阶段统计正常排除、请求失败和后续处理失败，供任务详情展示。"""
+    source_status = Counter(source.status for source in collection.source_results)
+    error_stages = Counter(error.stage for error in errors)
+    outcome_counts = Counter(outcome.status for outcome in outcomes)
+    semantic = semantic_stats or {
+        "considered": 0, "kept": 0, "below_threshold": 0,
+        "duplicate": 0, "excluded_by_keyword": 0, "missing_body": 0,
+    }
+    failures = []
+    for failure in collection.failures:
+        failures.append({
+            "stage": failure.stage, "source_id": failure.source_id,
+            "error_type": failure.error_type, "reason": failure.reason,
+            "attempts": failure.attempts, "http_status": failure.http_status,
+        })
+    for error in errors:
+        # 来源级取数/解析/搜索失败已由 collection.failures 提供更结构化来源信息。
+        if error.stage in ("fetch", "parse", "search"):
+            continue
+        source_id = None
+        matched = re.match(r"^来源 ([^：]+)：", error.reason)
+        if matched:
+            source_id = matched.group(1)
+        failures.append({
+            "stage": error.stage, "source_id": source_id,
+            "error_type": error.error_type, "reason": error.reason,
+            "attempts": 1, "http_status": None,
+        })
+    funnel = {
+        "sources": {
+            "total": len(collection.source_results),
+            "success": source_status.get("success", 0),
+            "empty": source_status.get("empty", 0),
+            "failed": source_status.get("failed", 0),
+            "skipped": source_status.get("skipped", 0),
+        },
+        "search": {
+            "raw_count_known": summary.get("raw_count_known", 0),
+            "plan_failed": error_stages.get("search", 0),
+            "request_failed": sum(1 for failure in collection.failures if failure.stage == "fetch"),
+        },
+        "parse": {
+            "valid": len(collection.items),
+            "unique_valid": collection.unique_url_count,
+            "skipped": summary.get("parse_skipped_count", 0),
+        },
+        "limit": {
+            "max_items": max_items,
+            "global_dropped": collection.max_items_limited_count,
+            "source_dropped": summary.get("search_limited_count", 0),
+        },
+        "keyword": {status: keyword_stats.get(status, 0)
+                    for status in ("kept", "excluded", "failed")},
+        "duplicate": {
+            "search": summary.get("search_duplicate_count", 0),
+            "semantic": semantic.get("duplicate", 0),
+        },
+        "content": {
+            "missing": (body_missing if body_missing is not None else
+                        sum(1 for item in collection.items if not item.content.strip())),
+            "failed": error_stages.get("content", 0),
+        },
+        "semantic": semantic,
+        "enrich": {"failed": enrichment_summary.get("enrich_failed_count", 0)},
+        "store": {"failed": error_stages.get("store", 0)},
+        "final": {status: outcome_counts.get(status, 0)
+                  for status in ("kept", "excluded", "insufficient", "failed")},
+    }
+    return {
+        "funnel": funnel,
+        "stages": dict(error_stages),
+        "failure_count": len(failures),
+        "failures": failures,
+        "not_kept_reasons": dict(Counter(outcome.reason for outcome in outcomes
+                                          if outcome.status != "kept")),
     }
 
 

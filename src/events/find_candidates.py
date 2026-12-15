@@ -18,6 +18,7 @@ def fingerprint(evidence):
 async def find_candidates(session, identity, seed, after=None, limit=100):
     start = seed["published_at"] or seed["first_seen_at"]
     conditions = [news_items.c.owner_id == seed["owner_id"],
+                  news_items.c.filter_status != "pending",
                   or_(news_items.c.published_at >= start - timedelta(days=7),
                       news_items.c.published_at.is_(None)),
                   or_(*[or_(news_items.c.title.icontains(a, autoescape=True),

@@ -10,8 +10,17 @@ const username = ref(""),
   code = ref("");
 const sent = ref(false),
   busy = ref(false);
+function onlyDigits(event: Event) {
+  code.value = (event.target as HTMLInputElement).value
+    .replace(/\D/g, "")
+    .slice(0, 5);
+}
 async function send() {
   if (busy.value) return;
+  if (sent.value && !/^\d{5}$/.test(code.value)) {
+    notify("请输入 5 位数字验证码", true);
+    return;
+  }
   busy.value = true;
   try {
     if (!sent.value) {
@@ -111,13 +120,16 @@ async function send() {
       </p>
       <label
         >邮件验证码<input
-          v-model.trim="code"
+          v-model="code"
+          @input="onlyDigits"
           required
-          minlength="16"
-          maxlength="16"
+          inputmode="numeric"
+          pattern="[0-9]{5}"
+          minlength="5"
+          maxlength="5"
           autocomplete="one-time-code"
-          placeholder="16 位验证码"
-      /></label>
+          placeholder="5 位数字验证码"
+      /><small>请输入 5 位数字验证码，10 分钟内有效。</small></label>
       <template v-if="!binding">
         <label
           >新密码<input

@@ -142,7 +142,7 @@ async def create_event(sessions, body, ai_settings=None, *, owner_id=None, limit
             settings["ai"] = configured["ai"]
     async with sessions.begin() as session:
         seed = (await session.execute(select(news_items).where(news_items.c.id == body.news_item_id,
-            news_items.c.owner_id == owner_id))).mappings().one_or_none()
+            news_items.c.owner_id == owner_id, news_items.c.filter_status != "pending"))).mappings().one_or_none()
         if not seed:
             raise NewsNotFound(body.news_item_id)
         event_id = uuid5(NAMESPACE_URL, "interestread:event:" + str(body.news_item_id))
@@ -302,7 +302,8 @@ async def _update_claimed_event(sessions, run_id, snapshot, version, check, clie
                 event = (await session.execute(select(events).where(events.c.id == event_id,
                     events.c.owner_id == run["owner_id"]))).mappings().one()
                 seed = (await session.execute(select(news_items).where(
-                    news_items.c.id == event["seed_news_id"], news_items.c.owner_id == run["owner_id"]))).mappings().one()
+                    news_items.c.id == event["seed_news_id"], news_items.c.owner_id == run["owner_id"],
+                    news_items.c.filter_status != "pending"))).mappings().one()
             identity = Identity.model_validate(event["identity"]) if event["identity"] else await extract_event(
                 evidence_input(seed), client)
             async with sessions.begin() as session:

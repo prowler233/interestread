@@ -1,5 +1,6 @@
 """API 请求和响应模型。集中定义 body 和 response_model 的字段与校验规则。"""
 from datetime import datetime
+import re
 from typing import Annotated, Literal
 from pydantic import HttpUrl, StringConstraints
 from uuid import UUID
@@ -16,7 +17,7 @@ from src.news.filter import FilterOutcome
 RunStatus = Literal["queued", "running", "success", "partial", "failed", "cancelled"]
 ExecutionMode = Literal["workflow", "agent"]
 ResolvedMode = Literal["workflow", "agent"]
-FilterStatus = Literal["kept", "excluded", "insufficient", "failed"]
+FilterStatus = Literal["kept", "excluded", "insufficient", "failed", "pending"]
 
 
 class ReportReviewBody(BaseModel):
@@ -56,7 +57,14 @@ class RecoveryRequest(BaseModel):
 
 class VerifyCode(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
-    code: SecretStr = Field(min_length=12, max_length=32)
+    code: SecretStr = Field(min_length=5, max_length=5)
+
+    @field_validator("code")
+    @classmethod
+    def strict_code(cls, value):
+        if not re.fullmatch(r"[0-9]{5}", value.get_secret_value()):
+            raise ValueError("验证码必须为 5 位数字")
+        return value
 
 
 class RecoverPassword(RecoveryRequest, VerifyCode):
@@ -236,6 +244,8 @@ class RunCreate(BaseModel):
     source_ids: list[str] | None = Field(default=None, min_length=1, max_length=200,
                                         description="从已启用且授权来源中选择；个人任务省略时使用个人来源选择，未选择时不能运行 Workflow")
     keyword: KeywordSettings | None = None
+    max_items: int = Field(default=200, ge=1, le=5000,
+                           description="Workflow 任务总采集上限；按规范化 URL 去重后的有效资讯计数，与单来源 limit 独立。")
 
     @model_validator(mode="after")
     def validate_execution(self):

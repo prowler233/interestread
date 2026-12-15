@@ -108,6 +108,7 @@ class NewsItem(Base):
     owner_id: Mapped[UUID | None] = mapped_column(Uuid, ForeignKey('users.id'), nullable=True, index=True)
     title: Mapped[str] = mapped_column(Text, nullable=False)
     url: Mapped[str] = mapped_column(Text, nullable=False)
+    normalized_url: Mapped[str] = mapped_column(Text, nullable=False)
     channel: Mapped[str] = mapped_column(Text, nullable=False)
     source_id: Mapped[str] = mapped_column(Text, nullable=False)
     source_item_id: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -130,9 +131,13 @@ class NewsItem(Base):
     purged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     __table_args__ = (
-        CheckConstraint("filter_status IN ('kept','excluded','insufficient','failed')", name='ck_news_filter_status'),
+        CheckConstraint("filter_status IN ('kept','excluded','insufficient','failed','pending')", name='ck_news_filter_status'),
         Index('ix_news_items_last_seen_at', 'last_seen_at'),
         Index('ix_news_items_filter_published', 'filter_status', 'published_at'),
+        Index('uq_news_items_owner_normalized_url', 'owner_id', 'normalized_url', unique=True,
+              postgresql_where=text('owner_id IS NOT NULL')),
+        Index('uq_news_items_system_normalized_url', 'normalized_url', unique=True,
+              postgresql_where=text('owner_id IS NULL')),
     )
 
 
@@ -159,7 +164,7 @@ class CollectionObservation(Base):
     ai_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     __table_args__ = (
-        CheckConstraint("filter_status IN ('kept','excluded','insufficient','failed')", name='ck_observation_filter_status'),
+        CheckConstraint("filter_status IN ('kept','excluded','insufficient','failed','pending')", name='ck_observation_filter_status'),
         Index('ix_collection_observations_news_item_id', 'news_item_id'),
         Index('ix_collection_observations_source_id', 'source_id'),
         Index('ix_observations_item_source_time', 'news_item_id', 'source_id', 'observed_at'),
@@ -170,9 +175,10 @@ collection_observations = CollectionObservation.__table__
 
 
 # 字段说明同时写入 PostgreSQL，数据库查看工具可直接显示。
-FIELD_COMMENTS = {'news_items': {'id': '用户范围内按 URL 与标题生成 UUID5；系统范围保留既有身份。',
+FIELD_COMMENTS = {'news_items': {'id': '用户范围内按规范化 URL 生成 UUID5；系统范围使用系统命名空间。',
                 'title': '来源提供的标题。',
-                'url': '资讯链接；与标题共同确定身份。',
+                'url': '来源提供的原始资讯链接，保留追踪参数和原始大小写。',
+                'normalized_url': '统一规范化后的 URL：去 fragment 和追踪参数，保留路径大小写与业务参数；与归属共同确定身份。',
                 'channel': '最近一次观察的采集渠道：newsnow、feed 或 opencli。',
                 'source_id': '最近一次观察的配置来源 ID；不是资讯唯一身份。',
                 'source_item_id': '最近一次观察时来源提供的原始 ID，没有则为空。',
@@ -185,7 +191,7 @@ FIELD_COMMENTS = {'news_items': {'id': '用户范围内按 URL 与标题生成 U
                 'source_position': '最近一次观察在来源原始列表中的位置，从 1 开始；不是热度排名。',
                 'source_updated_at': '来源声明的最新非空更新时间；未知为空，不等于本站采集时间。',
                 'version_summary': '来源提供的最新非空版本或更新说明，非本站推断。',
-                'filter_status': '最近一次观察的筛选结果：kept 保留、excluded 排除、insufficient 信息不足、failed 筛选失败。',
+                'filter_status': '最近一次观察的筛选结果：kept 保留、excluded 排除、insufficient 信息不足、failed 筛选失败、pending 采集中待处理。',
                 'filter_reason': '最近一次筛选判断的原因；执行错误的完整原因见 processing_errors。',
                 'tags': '最近一次筛选返回的标签；关键词筛选通常为空。',
                 'ai_summary': '最近一次筛选返回的 AI 摘要；未使用 AI 或未保留时可为空。',
@@ -202,7 +208,7 @@ FIELD_COMMENTS = {'news_items': {'id': '用户范围内按 URL 与标题生成 U
                              'source_item_id': '本次来源提供的原始条目 ID，没有则为空。',
                              'rank': '本次来源内部排名，未知为空；跨来源排名不直接比较。',
                              'source_position': '本次在来源原始列表中的位置，从 1 开始；不是排名。',
-                             'filter_status': '本次筛选结果，和主表的当前结果可以不同。',
+                             'filter_status': '本次筛选结果，和主表的当前结果可以不同；pending 表示已入库待处理，不是正式结果。',
                              'filter_reason': '本次筛选判断的原因。',
                              'tags': '本次筛选返回的标签。',
                              'ai_summary': '本次筛选返回的 AI 摘要，不是历史正文。'}}

@@ -49,7 +49,7 @@ class AdminTests(AccountDatabaseFixture):
         self.assertEqual((await self.client.get("/api/me",headers=self.headers_user)).status_code,401)
         for enabled in (False,True):
             self.assertEqual((await self.client.put("/api/admin/registration",headers=admin,json={"enabled":enabled})).status_code,200)
-            self.assertEqual((await self.client.post("/api/auth/register",json=await self.signup("extra") if enabled else dict(self.credentials("extra"),email="a@example.org",code="0"*16))).status_code,201 if enabled else 403)
+            self.assertEqual((await self.client.post("/api/auth/register",json=await self.signup("extra") if enabled else dict(self.credentials("extra"),email="a@example.org",code="0"*5))).status_code,201 if enabled else 403)
         result = await self.client.get(overview,headers=admin)
         self.assertEqual(result.json()["accounts"],3)
         self.assertEqual(result.json()["audit"][0]["action"],"open")

@@ -155,6 +155,12 @@ class CrawlSettings(BaseSettings):
     interval: float = Field(default=1, ge=0)
     max_response_bytes: int = Field(default=5_000_000, ge=1024, le=20_000_000)
     user_agent: str = "InteretRead/0.1"
+    public_content_cache_ttl: int = Field(default=3600, ge=0, le=604800,
+                                          description="公开网页正文 Redis 缓存秒数，0 表示关闭缓存。")
+    public_content_lock_seconds: float = Field(default=15.0, gt=0, le=120,
+                                               description="公开网页跨用户抓取锁等待上限。")
+    public_content_domain_concurrency: int = Field(default=2, ge=1, le=16,
+                                                   description="同一公开域名的并发抓取上限。")
 
     @classmethod
     def settings_customise_sources(

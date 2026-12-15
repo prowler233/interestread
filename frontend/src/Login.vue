@@ -35,8 +35,17 @@ async function sendCode() {
     busy.value = false;
   }
 }
+function onlyDigits(event: Event) {
+  code.value = (event.target as HTMLInputElement).value
+    .replace(/\D/g, "")
+    .slice(0, 5);
+}
 async function enter() {
   if (busy.value) return;
+  if (register.value && !/^\d{5}$/.test(code.value)) {
+    notify("请输入 5 位数字验证码", true);
+    return;
+  }
   busy.value = true;
   try {
     const body = { username: username.value.trim(), password: password.value };
@@ -164,10 +173,16 @@ async function enter() {
         </button>
         <label
           >邮箱验证码<input
-            v-model.trim="code"
+            v-model="code"
+            @input="onlyDigits"
             required
+            inputmode="numeric"
+            pattern="[0-9]{5}"
+            minlength="5"
+            maxlength="5"
+            placeholder="5 位数字验证码"
             autocomplete="one-time-code"
-        /></label>
+        /><small>请输入 5 位数字验证码，10 分钟内有效。</small></label>
       </template>
       <button id="enter" :disabled="busy">
         {{ busy ? "处理中…" : register ? "注册并登录" : "登录" }} <ArrowRight />

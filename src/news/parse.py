@@ -4,13 +4,14 @@
 import calendar
 import json
 import logging
+import re
 from src.tracing import log_event
 from collections import Counter
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from typing import Literal
-from urllib.parse import quote, urljoin
+from urllib.parse import quote, unquote_plus, urljoin, urlsplit, urlunsplit
 
 import feedparser
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, HttpUrl, ValidationError
@@ -22,8 +23,60 @@ class SourceError(ValueError):
     """适合直接显示的来源错误原因。"""
 
 
+class OpenCliError(SourceError):
+    """OpenCLI 命令执行失败。"""
+
+
+class OpenCliAuthError(OpenCliError):
+    """OpenCLI 未登录或登录态失效。"""
+
+
 logger = logging.getLogger(__name__)
 Channel = Literal["newsnow", "feed", "opencli", "web"]
+
+# 只移除明确用于点击归因的参数；文章 ID 等业务查询参数保留。
+TRACKING_PARAMS = frozenset({
+    "fbclid", "gclid", "dclid", "gbraid", "wbraid", "msclkid", "yclid",
+    "mc_cid", "mc_eid", "igshid", "mkt_tok", "spm", "scm", "scid",
+    "share_token", "_hsenc", "_hsmi", "vero_id", "oly_enc_id", "oly_anon_id",
+})
+
+
+def normalize_url(value) -> str:
+    """统一 URL 规范化：仅做保守清理，保留路径大小写和业务查询参数。"""
+    if hasattr(value, "geturl"):
+        value = value.geturl()
+    raw = str(value).strip()
+    try:
+        parts = urlsplit(raw)
+    except ValueError:
+        return raw.split("#", 1)[0]
+    scheme = parts.scheme.lower()
+    if not scheme or not parts.netloc:
+        return raw.split("#", 1)[0]
+    host = (parts.hostname or "").rstrip(".").lower()
+    if not host:
+        return raw.split("#", 1)[0]
+    host = f"[{host}]" if ":" in host else host
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if port is not None and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+        host = f"{host}:{port}"
+    if parts.username is not None:
+        userinfo = parts.username + (f":{parts.password}" if parts.password is not None else "")
+        host = userinfo + "@" + host
+    path = parts.path or "/"
+    kept = []
+    for segment in parts.query.split("&"):
+        if not segment:
+            continue
+        name = unquote_plus(segment.split("=", 1)[0]).casefold()
+        if name.startswith("utm_") or name in TRACKING_PARAMS:
+            continue
+        kept.append(segment)
+    return urlunsplit((scheme, host, path, "&".join(kept), ""))
 
 
 class ParseStats(BaseModel):
@@ -258,6 +311,14 @@ def _json_feed_fields(entry, _position):
 def parse_opencli(source: PlatformSource, payload, *, stats: ParseStats | None = None) -> list[NewsItem]:
     if (not isinstance(payload, dict) or payload.get("ok") is not True
             or not isinstance(payload.get("data"), list)):
+        detail = ""
+        if isinstance(payload, dict):
+            try:
+                detail = json.dumps(payload, ensure_ascii=False).casefold()
+            except (TypeError, ValueError):
+                detail = ""
+        if re.search(r"not logged|未登录|请先登录|login|unauthori[sz]ed|forbidden|401|403|登录.*(?:失效|过期)", detail):
+            raise OpenCliAuthError("OpenCLI 未登录或登录已失效")
         raise SourceError("OpenCLI 未返回成功状态和条目列表")
 
     def fields(entry, _position):

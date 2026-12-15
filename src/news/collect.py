@@ -4,6 +4,8 @@
 import asyncio
 import json
 import logging
+import re
+from collections import Counter
 from src.tracing import log_event
 from typing import Literal
 
@@ -12,7 +14,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from config.crawl_settings import CrawlSettings, NewsNowSource, RAJSource
 from src.db.failures import ProcessingError
-from src.news.parse import Channel, NewsItem, ParseStats, SourceError, parse_source
+from src.news.parse import (
+    Channel, NewsItem, OpenCliAuthError, OpenCliError, ParseStats, SourceError,
+    normalize_url, parse_source,
+)
 
 
 class FetchFailed(Exception):
@@ -56,26 +61,45 @@ async def _opencli(settings, source):
 async def _run_opencli(settings, *args):
     process = await asyncio.create_subprocess_exec(
         "opencli", *args,
-        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+        stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
+
+    async def read(stream, limit, *, raise_on_limit):
+        data = bytearray()
+        if stream is None:
+            return b""
+        while chunk := await stream.read(65536):
+            if len(data) + len(chunk) > limit:
+                if raise_on_limit:
+                    raise SourceError("OpenCLI 输出超过大小限制")
+                data.extend(chunk[:max(0, limit - len(data))])
+                continue
+            data.extend(chunk)
+        return bytes(data)
+
     try:
         async with asyncio.timeout(settings.platforms.timeout):
-            output = bytearray()
-            while chunk := await process.stdout.read(65536):
-                output.extend(chunk)
-                if len(output) > settings.max_response_bytes:
-                    raise SourceError("OpenCLI 输出超过大小限制")
+            output, error_output = await asyncio.gather(
+                read(process.stdout, settings.max_response_bytes, raise_on_limit=True),
+                read(process.stderr, 8192, raise_on_limit=False),
+            )
             exit_code = await process.wait()
             if exit_code != 0:
-                raise SourceError(f"OpenCLI 退出码 {exit_code}")
-            return bytes(output)
+                detail = error_output.decode("utf-8", "replace").strip()
+                if re.search(
+                    r"(?i)(not logged|未登录|请先登录|login required|sign in|unauthori[sz]ed|forbidden|"
+                    r"401|403|auth.*(?:fail|expire)|登录.*(?:失效|过期))", detail,
+                ):
+                    raise OpenCliAuthError("OpenCLI 未登录或登录已失效")
+                raise OpenCliError(f"OpenCLI 命令执行失败（退出码 {exit_code}）")
+            return output
     finally:
         if process.returncode is None:
             try:
                 process.kill()
             except ProcessLookupError:
                 pass
-            await process.communicate()
+            await process.wait()
 
 
 async def read_opencli_web(settings, url):
@@ -141,7 +165,7 @@ logger = logging.getLogger(__name__)
 class CollectionFailure(BaseModel):
     source_id: str
     channel: Channel
-    stage: Literal["fetch", "parse"]
+    stage: Literal["fetch", "parse", "search"]
     error_type: str
     reason: str
     attempts: int
@@ -151,7 +175,7 @@ class CollectionFailure(BaseModel):
 class CollectionSourceResult(BaseModel):
     source_id: str
     channel: Channel
-    status: Literal["success", "empty", "failed"]
+    status: Literal["success", "empty", "failed", "skipped"]
     raw_count: int | None
     valid_count: int
     skipped_count: int
@@ -162,6 +186,8 @@ class CollectionSourceResult(BaseModel):
     raw_count_known: int = 0
     raw_unknown_count: int = 0
     unexamined_count_known: int = 0
+    max_items_limited_count: int = 0
+    skipped_reason: str | None = None
 
 
 class CollectionResult(BaseModel):
@@ -169,6 +195,44 @@ class CollectionResult(BaseModel):
     failures: list[CollectionFailure] = Field(default_factory=list)
     empty_source_ids: list[str] = Field(default_factory=list)
     source_results: list[CollectionSourceResult] = Field(default_factory=list)
+    max_items_limited_count: int = 0
+    unique_url_count: int = 0
+
+
+class CollectionCoordinator:
+    """并发来源共享的全局采集上限与规范化 URL 去重计数。"""
+
+    def __init__(self, max_items: int | None = None):
+        self.max_items = max_items
+        self.seen: set[str] = set()
+        self.accepted_unique = 0
+        self.limited_count = 0
+        self._lock = asyncio.Lock()
+
+    def reached(self) -> bool:
+        return self.max_items is not None and self.accepted_unique >= self.max_items
+
+    async def admit(self, items):
+        accepted = []
+        dropped = 0
+        async with self._lock:
+            for item in items:
+                key = normalize_url(str(item.url))
+                if key in self.seen:
+                    # 不同来源/查询重复的同一 URL 保留为各自观察，但不重复占用全局名额。
+                    accepted.append(item)
+                elif self.max_items is None or self.accepted_unique < self.max_items:
+                    self.seen.add(key)
+                    self.accepted_unique += 1
+                    accepted.append(item)
+                else:
+                    dropped += 1
+                    self.limited_count += 1
+        return accepted, dropped
+
+
+def _channel_for(source):
+    return {"newsnow": "newsnow", "RAJ": "feed", "platforms": "opencli"}[source.adapter]
 
 
 class _CollectedSource(BaseModel):
@@ -180,28 +244,48 @@ class _CollectedSource(BaseModel):
 
 
 def _failure_reason(exc):
+    if isinstance(exc, (OpenCliAuthError, OpenCliError)):
+        return str(exc)
     if isinstance(exc, SourceError):
         return str(exc)
     if isinstance(exc, httpx.HTTPStatusError):
-        return f"HTTP {exc.response.status_code}"
+        status = exc.response.status_code
+        if status == 429:
+            return "HTTP 429 请求过于频繁"
+        if 500 <= status <= 599:
+            return f"HTTP {status} 服务端错误"
+        if status in (401, 403):
+            return f"HTTP {status} 需要登录或无权限"
+        return f"HTTP {status} 请求失败"
     if isinstance(exc, (httpx.TimeoutException, TimeoutError)):
         return "请求或命令超时"
     if isinstance(exc, httpx.ConnectError):
         return "无法与来源建立连接"
+    if isinstance(exc, httpx.TransportError):
+        return "网络传输失败"
     if isinstance(exc, (json.JSONDecodeError, UnicodeDecodeError)):
         return "返回内容无法解析为 JSON"
     if isinstance(exc, FileNotFoundError):
         return "找不到 OpenCLI 命令"
+    if isinstance(exc, PermissionError):
+        return "OpenCLI 命令权限不足"
+    if isinstance(exc, ValueError):
+        return str(exc)
     return type(exc).__name__
 
 
-async def _collect_source(client, settings, source, opencli_lock, on_error=None) -> _CollectedSource:
+failure_reason = _failure_reason
+
+
+async def _collect_source(client, settings, source, opencli_lock, on_error=None, *,
+                          coordinator=None, emit=None) -> _CollectedSource:
     attempts = 1
     stage = "fetch"
     channel = {"newsnow": "newsnow", "RAJ": "feed", "platforms": "opencli"}[source.adapter]
     stats = ParseStats()
     items = []
     failure = None
+    max_items_limited = 0
     try:
         body, base_url, attempts = await fetch_source(client, settings, source, opencli_lock)
         stage = "parse"
@@ -221,11 +305,20 @@ async def _collect_source(client, settings, source, opencli_lock, on_error=None)
             http_status=error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None,
         )
 
+    if failure is None and coordinator is not None:
+        items, max_items_limited = await coordinator.admit(items)
+        if emit is not None and items:
+            await emit(items)
+
     if failure is not None:
         status = "failed"
     elif not items:
-        status = "empty"
-        log_event(logger, logging.WARNING, "source_empty", source_id=source.id)
+        if max_items_limited:
+            status = "skipped"
+            log_event(logger, logging.INFO, "source_limited", source_id=source.id)
+        else:
+            status = "empty"
+            log_event(logger, logging.WARNING, "source_empty", source_id=source.id)
     else:
         status = "success"
 
@@ -236,6 +329,8 @@ async def _collect_source(client, settings, source, opencli_lock, on_error=None)
         raw_count_known=stats.raw_count or 0,
         raw_unknown_count=int(stats.raw_count is None),
         unexamined_count_known=max(0, (stats.raw_count or 0) - stats.examined_count),
+        max_items_limited_count=max_items_limited,
+        skipped_reason="max_items" if status == "skipped" else None,
     )
     if on_error:
         for position, reasons in stats.issues:
@@ -249,58 +344,82 @@ async def _collect_source(client, settings, source, opencli_lock, on_error=None)
     return _CollectedSource(items=items, summary=summary, failure=failure)
 
 
-async def _collect_search_source(client, settings, source, lock, queries, on_error):
+async def _collect_search_source(client, settings, source, lock, queries, on_error, *,
+                                 coordinator=None, emit=None):
     if not queries:
         summary = CollectionSourceResult(source_id=source.id, channel="opencli", status="failed",
             raw_count=None, valid_count=0, skipped_count=0, skip_reasons={}, raw_unknown_count=1)
-        return _CollectedSource(items=[], summary=summary, failure=CollectionFailure(
-            source_id=source.id, channel="opencli", stage="fetch",
-            error_type="SearchPlanFailed", reason="搜索条件生成失败", attempts=0))
+        failure = CollectionFailure(
+            source_id=source.id, channel="opencli", stage="search",
+            error_type="SearchPlanFailed", reason="搜索条件生成失败", attempts=0)
+        if on_error:
+            await on_error(ProcessingError(stage="search", source_id=source.id,
+                error_type="SearchPlanFailed", reason="搜索条件生成失败", key="search_plan"))
+        return _CollectedSource(items=[], summary=summary, failure=failure)
     results = []
     items = []
     seen = set()
     duplicates = limited = 0
+    capped = 0
     for number, query in enumerate(queries):
+        if coordinator is not None and coordinator.reached():
+            break
         async def report(error):
             if on_error:
                 await on_error(error.model_copy(update={"key": f"query:{number}:{error.key}"}))
         result = await _collect_source(client, settings,
             source.model_copy(update={"query": query}), lock, report)
         results.append(result)
+        candidates = []
         for item in result.items:
-            key = (str(item.url), item.title)
+            key = (normalize_url(str(item.url)), item.title)
             if key in seen:
                 duplicates += 1
             else:
                 seen.add(key)
-                if len(items) < source.limit:
-                    items.append(item)
+                if len(items) + len(candidates) < source.limit:
+                    candidates.append(item)
                 else:
                     limited += 1
-        if len(items) >= source.limit:
+        added = []
+        if candidates and coordinator is not None:
+            added, dropped = await coordinator.admit(candidates)
+            capped += dropped
+        elif candidates:
+            added = candidates
+        items.extend(added)
+        if added and emit is not None:
+            await emit(added)
+        if len(items) >= source.limit or (coordinator is not None and coordinator.reached()):
             break
-    from collections import Counter
     reasons = Counter()
     for result in results:
         reasons.update(result.summary.skip_reasons)
     failures = [r.failure for r in results if r.failure]
     raw = [r.summary.raw_count for r in results]
+    status = "success" if items else "failed" if failures else "skipped" if (
+        capped or (coordinator is not None and coordinator.reached())) else "empty"
     summary = CollectionSourceResult(source_id=source.id, channel="opencli",
-        status="success" if items else "failed" if failures else "empty",
+        status=status,
         raw_count=None if any(n is None for n in raw) else sum(raw),
         valid_count=len(items), skipped_count=sum(r.summary.skipped_count for r in results),
         examined_count=sum(r.summary.examined_count for r in results),
         duplicate_count=duplicates, limited_count=limited, skip_reasons=dict(reasons),
         raw_count_known=sum(r.summary.raw_count_known for r in results),
         raw_unknown_count=sum(r.summary.raw_unknown_count for r in results),
-        unexamined_count_known=sum(r.summary.unexamined_count_known for r in results))
+        unexamined_count_known=sum(r.summary.unexamined_count_known for r in results),
+        max_items_limited_count=capped,
+        skipped_reason="max_items" if status == "skipped" else None)
     return _CollectedSource(items=items, summary=summary, failure=failures[0] if failures else None)
 
 
-async def collect_result(settings: CrawlSettings | None = None, *, transport=None, on_error=None, search_queries=None, on_source=None) -> CollectionResult:
+async def collect_result(settings: CrawlSettings | None = None, *, transport=None, on_error=None,
+                         search_queries=None, on_source=None, on_items=None,
+                         max_items: int | None = None) -> CollectionResult:
     """返回本轮可用资讯、最终失败及无可用条目的来源。"""
     settings = settings or CrawlSettings.load()
     sources = [source for source in settings.iter_sources() if source.enabled]
+    coordinator = CollectionCoordinator(max_items)
     feeds = []
     other_sources = []
     for index, source in enumerate(sources):
@@ -315,14 +434,25 @@ async def collect_result(settings: CrawlSettings | None = None, *, transport=Non
         async def collect_sources(pending):
             # 每次领取一个来源。领取时没有 await，多个协程不会取到同一条。
             for position, (index, source) in enumerate(pending):
+                if coordinator.reached():
+                    return
                 if position > 0 and settings.interval:
                     await asyncio.sleep(settings.interval)
+                if coordinator.reached():
+                    return
                 queries = search_queries
+
+                async def emit(items, _index=index, _source=source):
+                    if on_items is not None and items:
+                        await on_items(_index, _source, items)
+
                 if queries is not None and source.id in queries:
                     results[index] = await _collect_search_source(
-                        client, settings, source, opencli_lock, queries[source.id], on_error)
+                        client, settings, source, opencli_lock, queries[source.id], on_error,
+                        coordinator=coordinator, emit=emit)
                 else:
-                    results[index] = await _collect_source(client, settings, source, opencli_lock, on_error)
+                    results[index] = await _collect_source(client, settings, source, opencli_lock, on_error,
+                                                          coordinator=coordinator, emit=emit)
                 if on_source is not None:
                     await on_source(index, source, results[index].items)
 
@@ -335,7 +465,21 @@ async def collect_result(settings: CrawlSettings | None = None, *, transport=Non
                 for _ in range(min(limit or len(group), len(group))):
                     tasks.create_task(collect_sources(pending))
 
-    batch = CollectionResult()
+    missing_due_to_limit = []
+    for index, source in enumerate(sources):
+        if index not in results:
+            summary = CollectionSourceResult(
+                source_id=source.id, channel=_channel_for(source), status="skipped",
+                raw_count=None, valid_count=0, skipped_count=0, skip_reasons={},
+                raw_unknown_count=1, skipped_reason="max_items")
+            results[index] = _CollectedSource(items=[], summary=summary, failure=None)
+            missing_due_to_limit.append((index, source))
+    for index, source in missing_due_to_limit:
+        if on_source is not None:
+            await on_source(index, source, [])
+
+    batch = CollectionResult(max_items_limited_count=coordinator.limited_count,
+                             unique_url_count=coordinator.accepted_unique)
     for index in range(len(sources)):
         result = results[index]
         batch.items.extend(result.items)

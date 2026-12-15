@@ -1,0 +1,236 @@
+"""独立的 pending 资讯批量写入队列（与关键词筛选队列分离）。
+
+队列只在内存中：数据库事务提交成功后才算完成；进程崩溃时尚未刷入数据库的
+数据会丢失，需依赖任务重投重新采集。已经提交的批次保留并在重试时 UPSERT。
+"""
+import asyncio
+import logging
+from dataclasses import dataclass, field
+
+from src.db.database import ExecutionLost, guard
+from src.db.save_run_results import save_pending_batch
+
+logger = logging.getLogger(__name__)
+
+BATCH_SIZE = 100
+FLUSH_INTERVAL_SECONDS = 3.0
+QUEUE_MAXSIZE = 1000
+WRITE_RETRIES = 3
+
+
+class PendingWriteError(RuntimeError):
+    """待处理资讯批量写入失败。"""
+
+
+@dataclass
+class _FlushRequest:
+    done: asyncio.Event = field(default_factory=asyncio.Event)
+
+
+_STOP = object()
+
+
+class NewsBatchWriter:
+    """按时间或数量阈值刷入 pending 记录；每批独立事务并校验执行权。"""
+
+    def __init__(self, sessions, run_id, version, *, batch_size: int = BATCH_SIZE,
+                 flush_interval: float = FLUSH_INTERVAL_SECONDS,
+                 queue_maxsize: int = QUEUE_MAXSIZE, retries: int = WRITE_RETRIES,
+                 retry_delay: float = 0.05):
+        if batch_size < 1:
+            raise ValueError("每批数量必须大于 0")
+        if flush_interval <= 0:
+            raise ValueError("刷新间隔必须大于 0")
+        if queue_maxsize < 1:
+            raise ValueError("队列上限必须大于 0")
+        self.sessions = sessions
+        self.run_id = run_id
+        self.version = version
+        self.batch_size = batch_size
+        self.flush_interval = flush_interval
+        self.retries = retries
+        self.retry_delay = retry_delay
+        self.queue = asyncio.Queue(maxsize=queue_maxsize)
+        self._task = None
+        self._closing = False
+        self.error = None
+        self.written_batches = 0
+        self.written_items = 0
+
+    async def start(self):
+        if self._task is None:
+            self._task = asyncio.create_task(self._worker())
+        return self
+
+    async def __aenter__(self):
+        return await self.start()
+
+    async def __aexit__(self, exc_type, exc, tb):
+        if exc_type is None:
+            await self.close()
+        else:
+            await self.abort()
+
+    async def submit(self, position: int, item) -> None:
+        if self.error is not None:
+            raise self.error
+        while True:
+            if self.error is not None:
+                raise self.error
+            if self._task is not None and self._task.done():
+                exception = self._task.exception()
+                self.error = exception or PendingWriteError("待处理资讯写入任务已停止")
+                raise self.error
+            try:
+                await asyncio.wait_for(self.queue.put((int(position), item)), timeout=0.05)
+                return
+            except asyncio.TimeoutError:
+                continue
+
+    async def put(self, position: int, item) -> None:
+        await self.submit(position, item)
+
+    push = submit
+
+    @property
+    def pending_size(self) -> int:
+        return self.queue.qsize()
+
+    async def flush(self) -> None:
+        """请求写入当前队列中已有条目；等待对应批次提交成功。"""
+        if self.error is not None:
+            raise self.error
+        if self._task is None:
+            await self.start()
+        request = _FlushRequest()
+        await self.queue.put(request)
+        await request.done.wait()
+        if self.error is not None:
+            raise self.error
+
+    async def close(self) -> None:
+        """采集结束时强制刷入剩余数据并等待所有批次提交。"""
+        if self._task is None:
+            return
+        task, self._task = self._task, None
+        self._closing = True
+        if not task.done():
+            putter = asyncio.create_task(self.queue.put(_STOP))
+            await asyncio.wait({putter, task}, return_when=asyncio.FIRST_COMPLETED)
+            if not putter.done():
+                putter.cancel()
+            try:
+                await putter
+            except (asyncio.CancelledError, RuntimeError):
+                pass
+        try:
+            await task
+        finally:
+            self._closing = False
+        if task.cancelled():
+            raise asyncio.CancelledError
+        exception = task.exception()
+        if exception is not None:
+            raise exception
+
+    async def abort(self) -> None:
+        """异常路径取消后台写入，不把未提交的数据当作成功。"""
+        task, self._task = self._task, None
+        if task is None:
+            return
+        if not task.done():
+            task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+
+    async def _flush_with_retry(self, batch) -> None:
+        last = None
+        for attempt in range(self.retries + 1):
+            try:
+                async with self.sessions.begin() as session:
+                    row = await guard(session, self.run_id, self.version)
+                    await save_pending_batch(session, self.run_id, batch, owner_id=row["owner_id"])
+                self.written_batches += 1
+                self.written_items += len(batch)
+                return
+            except ExecutionLost:
+                raise
+            except Exception as exc:
+                last = exc
+                if attempt >= self.retries:
+                    break
+                await asyncio.sleep(self.retry_delay * (2 ** attempt))
+                if self.error is not None:
+                    raise self.error
+        logger.warning("pending_batch_write_failed run_id=%s error_type=%s",
+                       self.run_id, type(last).__name__)
+        raise PendingWriteError("待处理资讯批量写入失败") from last
+
+    async def _worker(self) -> None:
+        loop = asyncio.get_running_loop()
+        buffer = []
+        first_buffered_at = None
+        try:
+            while True:
+                timeout = None
+                if buffer:
+                    timeout = max(0.0, self.flush_interval - (loop.time() - first_buffered_at))
+                try:
+                    if timeout is None:
+                        entry = await self.queue.get()
+                    else:
+                        entry = await asyncio.wait_for(self.queue.get(), timeout=timeout)
+                except asyncio.TimeoutError:
+                    if buffer:
+                        await self._flush_with_retry(buffer)
+                        buffer = []
+                        first_buffered_at = None
+                    continue
+                try:
+                    if entry is _STOP:
+                        if buffer:
+                            await self._flush_with_retry(buffer)
+                            buffer = []
+                        return
+                    if isinstance(entry, _FlushRequest):
+                        try:
+                            if buffer:
+                                await self._flush_with_retry(buffer)
+                                buffer = []
+                                first_buffered_at = None
+                        except BaseException as exc:
+                            self.error = exc
+                            entry.done.set()
+                            raise
+                        else:
+                            entry.done.set()
+                        continue
+                    if first_buffered_at is None:
+                        first_buffered_at = loop.time()
+                    buffer.append(entry)
+                    if len(buffer) >= self.batch_size:
+                        await self._flush_with_retry(buffer)
+                        buffer = []
+                        first_buffered_at = None
+                finally:
+                    self.queue.task_done()
+        except asyncio.CancelledError:
+            raise
+        except BaseException as exc:
+            self.error = exc
+            # 唤醒正在等待 flush 的调用方，避免它们永久挂起。
+            while True:
+                try:
+                    pending = self.queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
+                if isinstance(pending, _FlushRequest):
+                    pending.done.set()
+                self.queue.task_done()
+            raise
+
+
+# 兼容简写导入。
+BatchWriter = NewsBatchWriter

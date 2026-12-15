@@ -26,6 +26,15 @@ const words = (s = "") =>
     .split(/\r?\n/)
     .map((x) => x.trim())
     .filter(Boolean);
+const excludeWords = (s = "") =>
+  Array.from(
+    new Set(
+      s
+        .split(/[\r\n,，;；]+/)
+        .map((x) => x.trim())
+        .filter(Boolean),
+    ),
+  );
 const saving = ref(false);
 async function save() {
   saving.value = true;
@@ -36,7 +45,7 @@ async function save() {
       keyword: {
         ...draft.value,
         include: draft.value.topics.length ? [] : words(include.value),
-        exclude: words(exclude.value),
+        exclude: excludeWords(exclude.value),
       },
       notification_email: email.value.trim() || null,
     });
@@ -133,10 +142,13 @@ async function change() {
       </label>
       <label
         >排除关键词<textarea
+          id="excludeKeywords"
           v-model="exclude"
-          rows="3"
-          placeholder="每行一条"
-        />
+          rows="4"
+          placeholder="可输入多个关键词，用换行、中文逗号、英文逗号或分号分隔"
+        /><small
+          >支持换行、中文逗号、英文逗号、分号分隔；保存时自动去除空白、空项和重复项。</small
+        >
       </label>
     </div>
     <label

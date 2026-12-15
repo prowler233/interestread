@@ -6,7 +6,7 @@ from uuid import UUID
 from pathlib import Path
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, model_validator, StringConstraints, model_serializer
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator, StringConstraints, model_serializer
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -38,6 +38,15 @@ class KeywordSettings(BaseModel):
     name: Label = "Workflow"
     topics: list[Topic] = Field(default_factory=list, max_length=30)
     threshold: float = Field(default=0.5, ge=0, le=1)
+
+    @field_validator("exclude")
+    @classmethod
+    def normalize_exclude(cls, value):
+        # 兼容直接提交 API 的调用方：去首尾空白并去重，仍拒绝空关键词。
+        cleaned = [word.strip() for word in value]
+        if any(not word for word in cleaned):
+            raise ValueError("排除关键词不能是空字符串")
+        return list(dict.fromkeys(cleaned))
 
     @model_validator(mode="after")
     def unique_ids(self):
@@ -71,6 +80,12 @@ class KeywordSettings(BaseModel):
                 raise ValueError("关键词格式应为 关键词1&关键词2, 关键词3 -> 类别，词与类别不能为空")
             groups.setdefault(category, []).extend(clauses)
         return {category: list(dict.fromkeys(clauses)) for category, clauses in groups.items()}
+
+
+def topics_task_name(keyword):
+    """任务名称复用既有 keyword.name 字段，取所选主题名称。"""
+    titles = list(dict.fromkeys(topic.title for topic in keyword.topics if topic.title))
+    return "、".join(titles)[:100] if titles else keyword.name
 
 
 class FilterSystemSettings(BaseSettings):

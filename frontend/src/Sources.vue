@@ -159,7 +159,7 @@ function toggleCapability(d: Device, key: string) {
 </script>
 <template>
   <h2 class="heading">信息源</h2>
-  <div class="row bar">
+  <div class="row bar source-bar">
     <strong>Workflow · 已选 {{ ids.length }} / 200</strong>
     <BulkSelect
       scope="Workflow 全部可用来源"
@@ -391,6 +391,18 @@ function toggleCapability(d: Device, key: string) {
   padding: 12px 16px;
   z-index: 2;
   border-bottom: 1px solid #dce4e3;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  flex-wrap: nowrap;
+}
+.bar strong {
+  min-width: 0;
+}
+.bar > button,
+.bar :deep(.bulk-select) {
+  width: max-content;
+  max-width: 100%;
+  flex: none;
+  white-space: nowrap;
 }
 .channel {
   margin: 16px 0;
@@ -461,6 +473,19 @@ section > label input {
   .cap {
     grid-template-columns: minmax(0, 1fr) 66px 34px 58px;
     font-size: 12px;
+  }
+}
+@media (max-width: 680px) {
+  .source-bar.bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+  .source-bar.bar > strong {
+    flex: 1 1 100%;
+  }
+  .source-bar.bar > button {
+    flex: 0 0 auto;
   }
 }
 summary {
