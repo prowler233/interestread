@@ -24,7 +24,6 @@ import {
   notice,
   notify,
   signedOut,
-  enterLocalPanel,
   api,
 } from "./api";
 import Login from "./Login.vue";
@@ -59,18 +58,6 @@ window.addEventListener("hashchange", () => {
   window.scrollTo(0, 0);
 });
 async function start() {
-  if (
-    adminPage &&
-    (await api<{ local_admin_test?: boolean }>("/auth/options"))
-      .local_admin_test
-  ) {
-    try {
-      await api("/auth/local-admin", "POST");
-      enterLocalPanel();
-    } catch {
-      notify("本机测试登录不可用，请使用管理员账户登录", true);
-    }
-  }
   await session();
   ready.value = true;
 }

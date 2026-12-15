@@ -319,6 +319,8 @@ class UserCredentialTests(AccountDatabaseFixture):
             def migrate(sync):
                 config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
                 config.attributes["connection"] = sync
+                # 本迁移测试专门验证较早版本的数据保护，先在隔离夹具中清除后来新增的邮箱。
+                sync.exec_driver_sql("UPDATE users SET recovery_email=NULL")
                 command.stamp(config, "head")
                 command.downgrade(config, "20261202_15")
                 command.upgrade(config, "head")

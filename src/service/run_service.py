@@ -15,7 +15,7 @@ from src.db.database import ExecutionLost, fetch_page, guard, now
 from src.service.limit_service import check_admission
 from src.db.tables import (
     analysis_model_calls, analysis_sessions, analysis_tool_calls,
-    processing_errors, processing_runs, task_outbox,
+    processing_errors, processing_runs, task_outbox, events,
 )
 from src.db.failures import ProcessingError, errors_for, failure_context, insert_failure, list_failures
 from src.news.collect import CollectionFailure, CollectionResult, CollectionSourceResult
@@ -147,6 +147,19 @@ async def submit_run(sessions, snapshot, run_id=None, *, owner_id=None, limits=N
     run_id = run_id or uuid4()
     async with sessions.begin() as session:
         timestamp = now()
+        if tracking := snapshot.get("tracking"):
+            from src.service.event_service import EventConflict, EventNotFound
+            from uuid import UUID
+            event_id = UUID(tracking["id"])
+            event = await session.scalar(select(events.c.id).where(events.c.id==event_id,
+                events.c.owner_id==owner_id).with_for_update())
+            if not event:
+                raise EventNotFound(event_id)
+            r = processing_runs.c
+            if await session.scalar(select(r.id).where(r.owner_id==owner_id,r.id!=run_id,
+                    r.config_snapshot["tracking"]["id"].astext==str(event_id),r.status.in_(("queued","running")))):
+                raise EventConflict("已有调查在执行")
+            await session.execute(update(events).where(events.c.id==event_id).values(updated_at=timestamp))
         created = (await session.execute(pg_insert(processing_runs).values(
             id=run_id, owner_id=owner_id, status="queued", execution_version=0,
             started_at=timestamp, lease_expires_at=timestamp,
@@ -222,9 +235,9 @@ def _run_query():
         processing_errors.c.run_id == processing_runs.c.id).correlate(processing_runs).scalar_subquery()
     return select(
         processing_runs, count.label("error_count"),
-        func.left(processing_runs.c.config_snapshot["analysis"]["question"].astext, 96).label("task_title"),
+        func.left(func.coalesce(processing_runs.c.config_snapshot["tracking"]["question"].astext,processing_runs.c.config_snapshot["analysis"]["question"].astext,processing_runs.c.config_snapshot["filter"]["keyword"]["name"].astext), 96).label("task_title"),
         case((processing_runs.c.config_snapshot["kind"].astext == "event_refresh",
-              processing_runs.c.config_snapshot["event_id"].astext)).label("event_id"),
+              processing_runs.c.config_snapshot["event_id"].astext),else_=processing_runs.c.config_snapshot["tracking"]["id"].astext).label("event_id"),
         func.coalesce(processing_runs.c.config_snapshot["execution"]["task_type"].astext,
                       "workflow").label("task_type"),
         func.coalesce(processing_runs.c.config_snapshot["execution"]["resolved_mode"].astext,

@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import WorkflowEditor from "./WorkflowEditor.vue";
+import { workflow } from "./api";
+const draft = ref(workflow());
 import { ref, computed, onMounted, onUnmounted } from "vue";
 import {
   Plus,
@@ -82,7 +85,6 @@ const hasSearch = computed(
     settings.value?.server.llm.search.enabled &&
     configured(settings.value.server.llm.search.provider, "search"),
 );
-const keywords = ref("");
 const chosen = computed(
   () =>
     settings.value?.sources.filter(
@@ -92,9 +94,6 @@ const chosen = computed(
         !s.unavailable_reason &&
         settings.value?.effective.source_ids.includes(s.id),
     ) ?? [],
-);
-const needsQuery = computed(() =>
-  chosen.value.some((s) => s.channel === "opencli" && s.id.endsWith(".search")),
 );
 const unavailable = computed(
   () =>
@@ -112,14 +111,14 @@ const blocked = computed(
     limited.value ||
     (mode.value === "agent"
       ? !question.value.trim() || !hasAnalysis.value
-      : !chosen.value.length || (needsQuery.value && !keywords.value.trim())),
+      : !chosen.value.length || !draft.value.topics.length),
 );
 async function newTask() {
   if (busy.value) return;
   busy.value = true;
   try {
     await loadSettings();
-    keywords.value = settings.value!.effective.keyword.include.join("\n");
+    draft.value = workflow(settings.value!.effective.keyword);
     creating.value = true;
   } finally {
     busy.value = false;
@@ -192,6 +191,12 @@ async function toggleActive() {
   activeOnly.value = !activeOnly.value;
   await refresh(0);
 }
+async function track(id: string) {
+  const event = await api<{ event_id: string }>("/events", "POST", {
+    investigation_id: id,
+  });
+  location.hash = "events/" + event.event_id;
+}
 async function create() {
   if (blocked.value) return;
   busy.value = true;
@@ -202,10 +207,8 @@ async function create() {
             task_type: "workflow",
             source_ids: chosen.value.map((s) => s.id),
             keyword: {
-              include: keywords.value
-                .split(/\r?\n/)
-                .map((t) => t.trim())
-                .filter(Boolean),
+              ...draft.value,
+              include: [],
               exclude: settings.value!.effective.keyword.exclude,
             },
           }
@@ -348,11 +351,7 @@ onUnmounted(() => clearInterval(timer));
             }}<small class="task-name" :title="run.task_title || run.run_id">{{
               run.task_title ||
               (run.summary.filter
-                ? "保留 " +
-                  run.summary.filter.kept +
-                  " 条 · " +
-                  run.summary.sources +
-                  " 个来源"
+                ? "保留 " + run.summary.filter.kept + " 条资讯"
                 : run.event_id && run.summary.analyzed !== undefined
                   ? "新增分析 " + run.summary.analyzed + " 条"
                   : run.run_id.slice(0, 8))
@@ -366,19 +365,28 @@ onUnmounted(() => clearInterval(timer));
         <div class="actions">
           <a v-if="run.event_id" :href="'#events/' + run.event_id">查看事件</a
           ><button
-            v-else-if="['success', 'partial'].includes(run.status)"
+            v-if="['success', 'partial'].includes(run.status)"
             class="link"
-            @click="download(run.run_id, run.task_type === 'agent')"
+            @click="download(run.run_id, true)"
           >
-            <Download />{{
-              run.task_type === "agent" ? "报告" : "结果"
-            }}</button
+            <Download />{{ "报告" }}</button
           ><a
             v-if="run.task_type === 'agent'"
             :href="'#investigation/' + run.run_id"
             >调查详情</a
           >
           <button v-else class="link" @click="inspect(run)">详情</button>
+          <button
+            class="link"
+            v-if="
+              !run.event_id &&
+              run.task_type === 'agent' &&
+              ['success', 'partial'].includes(run.status)
+            "
+            @click="track(run.run_id)"
+          >
+            持续追踪
+          </button>
         </div>
       </div>
     </div>
@@ -465,19 +473,10 @@ onUnmounted(() => clearInterval(timer));
         <p v-if="unavailable > 0">
           {{ unavailable }} 项暂不可用，本次将跳过。可在信息源查看设备状态。
         </p>
-        <label
-          >本次包含关键词<textarea
-            rows="3"
-            v-model="keywords"
-            :required="needsQuery"
-            placeholder="每行一个，留空保留全部"
-          />
-        </label>
+        <WorkflowEditor v-model="draft" />
         <small
-          >{{
-            needsQuery ? "已选 OpenCLI 搜索，至少填写一个关键词。" : ""
-          }}本次修改不覆盖个人设置。排除词沿用<a href="#preferences">个人设置</a
-          >。</small
+          >本次修改只用于本次采集。可在<a href="#preferences">个人设置</a
+          >保存常用结构和排除词。</small
         >
       </template>
       <p v-if="limited" class="alert">已达到并发或今日额度上限，请稍后再试。</p>
@@ -490,15 +489,21 @@ onUnmounted(() => clearInterval(timer));
     <p>{{ states[selected.status] }} · {{ date(selected.started_at) }}</p>
     <div v-if="selected.summary.filter" class="card">
       <strong>保留 {{ selected.summary.filter.kept }} 条资讯</strong>
-      <p>
-        {{ selected.summary.sources }} 个来源 · 排除
-        {{ selected.summary.filter.excluded }} 条
-      </p>
+      <br />
       <a href="#news">查看资讯库 →</a>
     </div>
     <a v-if="selected.event_id" :href="'#events/' + selected.event_id"
       >查看追踪进展 →</a
     >
+    <iframe
+      v-if="
+        selected.task_type === 'workflow' &&
+        ['success', 'partial'].includes(selected.status)
+      "
+      title="Workflow 报告"
+      class="workflow-preview" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"
+      :src="'/api/runs/' + selected.run_id + '/report/preview'"
+    ></iframe>
     <small>任务 ID</small><code>{{ selected.run_id }}</code>
     <small>Trace ID</small><code>{{ selected.trace_id }}</code>
     <div v-for="e in errors" :key="e.occurred_at" class="alert">

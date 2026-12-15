@@ -265,7 +265,7 @@ class Event(Base):
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, nullable=False)
     owner_id: Mapped[UUID | None] = mapped_column(Uuid, ForeignKey('users.id'), nullable=True, index=True)
-    seed_news_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('news_items.id'), nullable=False, unique=True)
+    seed_news_id: Mapped[UUID | None] = mapped_column(Uuid, ForeignKey('news_items.id'), nullable=True, unique=True)
     title: Mapped[str] = mapped_column(Text, nullable=False)
     identity: Mapped[Any | None] = mapped_column(JSONB, nullable=True)
     settings: Mapped[Any] = mapped_column(JSONB, nullable=False)

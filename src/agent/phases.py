@@ -3,7 +3,7 @@ import json
 
 from pydantic import Field, create_model
 
-from src.agent.models import (AgentAction, Analysis, CompletionIssue, PlanProposal, Reflection,
+from src.agent.models import (AgentAction, Analysis, Heading, CompletionIssue, PlanProposal, Reflection,
                               StrictModel, TaskResult)
 
 
@@ -24,6 +24,11 @@ class Synthesis(StrictModel):
     finding_indices: list[int] = Field(max_length=30)
     limitations: list[str] = Field(max_length=20)
     visualizations: Analysis.model_fields["visualizations"].annotation = Field(max_length=8)
+
+
+class ReportSynthesis(Synthesis):
+    title: str = Field(min_length=1,max_length=120)
+    headings: list[Heading] = Field(max_length=30)
 
 
 def reviewed_findings(plan):
@@ -51,13 +56,13 @@ def closing_reserve(snapshot):
     return 3 * 5000 + snapshot["ai"]["max_tokens"]
 
 
-def phase_output(phase, registry, *, closing=False, screening=False):
+def phase_output(phase, registry, *, closing=False, screening=False, report=False):
     if phase == "reflecting":
         return ReviewAction
     if phase in ("planning", "replanning"):
         fields = {"proposal": (PlanProposal, ...)}
     elif phase == "synthesis":
-        fields = {"final": (Synthesis, ...)}
+        fields = {"final": (ReportSynthesis if report else Synthesis, ...)}
     elif closing:
         fields = {"task_result": (TaskResult, ...)}
     else:
@@ -84,6 +89,8 @@ def decode_action(raw, output, plan):
     if isinstance(getattr(value, "final", None), Synthesis):
         findings = reviewed_findings(plan)
         indices = value.final.finding_indices
+        if isinstance(value.final, ReportSynthesis) and len(value.final.headings) != len(indices):
+            raise CompletionIssue("每项已复核发现必须对应一个主题和小标题")
         if len(set(indices)) != len(indices) or any(i < 0 or i >= len(findings) for i in indices):
             raise CompletionIssue("最终发现索引须来自本轮已复核发现列表，且不能重复。")
         result = value.final.model_dump(mode="json", exclude={"finding_indices"})

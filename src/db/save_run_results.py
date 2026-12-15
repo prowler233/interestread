@@ -16,7 +16,7 @@ from src.news.enrich import item_identity
 
 
 async def save_collected_news(session: AsyncSession, run_id: UUID, collected_at: datetime,
-                              accepted, originals, outcomes) -> None:
+                              accepted, originals, outcomes, *, kept_only=False) -> None:
     """保存资讯和观察记录；事务由调用方管理。"""
     if sorted(o.index for o in outcomes) != list(range(len(originals))):
         raise ValueError("筛选结果没有完整对应候选资讯")
@@ -29,6 +29,8 @@ async def save_collected_news(session: AsyncSession, run_id: UUID, collected_at:
     observations = []
     kept = iter(accepted)
     for outcome in sorted(outcomes, key=lambda o: o.index):
+        if kept_only and outcome.status != "kept":
+            continue
         item = next(kept) if outcome.status == "kept" else originals[outcome.index]
         item_id = item_identity(item, owner_id)
         values = {
@@ -103,6 +105,6 @@ async def finish_run(sessions, run_id, version, result, originals):
             ).returning(processing_runs.c.id))
         if claimed.scalar_one_or_none() is None:
             raise ExecutionLost("该批次已提交，禁止覆盖原结果")
-        await save_collected_news(session, run_id, collected_at, collection.items, originals, result.outcomes)
+        await save_collected_news(session, run_id, collected_at, collection.items, originals, result.outcomes, kept_only="sections" in result.summary)
         await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
             status=result.status, finished_at=now(), summary=result.summary))

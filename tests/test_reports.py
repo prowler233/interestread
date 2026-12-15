@@ -127,7 +127,7 @@ class ReportAPITests(AccountDatabaseFixture):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.text.count('class="conclusion-row"'), 3)
         self.assertIn("<dt>待确认</dt>", response.text)
-        self.assertLess(response.text.index('<details class="report-details">'), response.text.index('id="brief"'))
+        self.assertLess(response.text.index('id="brief"'), response.text.index('<details class="report-details">'))
         trace = await self.client.get(f"/api/runs/{run}/diagnostics", headers=self.headers(token))
         self.assertEqual(trace.status_code, 200)
         self.assertEqual(trace.json()["trace_id"], trace_id(run))
@@ -251,6 +251,8 @@ class ReportAPITests(AccountDatabaseFixture):
         def check_downgrade(sync):
             config = Config("alembic.ini")
             config.attributes["connection"] = sync
+            # 本迁移测试专门验证较早版本的数据保护，先在隔离夹具中清除后来新增的邮箱。
+            sync.exec_driver_sql("UPDATE users SET recovery_email=NULL")
             command.stamp(config, "head")
             with self.assertRaisesRegex(RuntimeError, "存在报告复核记录"):
                 # 预期中的降级失败也要回滚先前已执行的迁移，后续接口继续使用最新结构。

@@ -161,7 +161,7 @@ class VisualizationTests(AccountDatabaseFixture):
         self.assertIn('id="visualization-data"', response.text)
         self.assertLess(response.text.index('id="visualizations"'), response.text.index('id="overview"'))
         self.assertLess(response.text.index('id="visualizations"'), response.text.index('id="brief"'))
-        self.assertIn("引用资料（篇）</dt><dd>2", response.text)
+        self.assertIn("收录资讯数</dt><dd>2", response.text)
         self.assertIn('<details class="report-details">', response.text)
         script = re.findall(r'<script>([\s\S]*?)</script>', response.text)[0]
         digest = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()

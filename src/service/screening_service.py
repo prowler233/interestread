@@ -114,6 +114,9 @@ class ScreeningService:
             stamp = now().isoformat()
             for decision in args.decisions:
                 key = str(decision.news_item_id)
+                if (store.snapshot.get("semantic_v1") and decision.status=="keep" and
+                        not evidence[key].get("screening_input",{}).get("content","")):
+                    raise ValueError("只有标题或摘要的线索请先标为 defer 并补取正文，无法取得可标为 skip")
                 previous = evidence[key]["screening"]
                 # 中断重放同一调用，不覆盖后续筛选状态，也不重复写业务事件。
                 if str(context.tool_call_id) in previous.get("applied_requests", []):

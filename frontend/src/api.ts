@@ -10,7 +10,7 @@ export type Key = {
 export type Settings = {
   effective: {
     default_task_type: "agent" | "workflow";
-    keyword: { include: string[]; exclude: string[] };
+    keyword: Workflow;
     source_ids: string[];
     notification_email: string | null;
   };
@@ -67,24 +67,20 @@ export function notify(text: string, error = false) {
   notice.value = { text, error };
   hide = window.setTimeout(() => (notice.value.text = ""), 5500);
 }
-let localPanel = false;
-export function enterLocalPanel() {
-  localPanel = true;
-}
 const channel =
   "BroadcastChannel" in window
     ? new BroadcastChannel("interestread-session")
     : null;
 if (channel)
   channel.onmessage = (e) => {
-    if ((e.data === "local-admin") === localPanel) location.replace("/");
+    if (e.data === "changed") location.replace("/");
   };
 window.addEventListener("pageshow", (e) => {
   if (e.persisted) location.reload();
 });
 export function signedOut() {
-  channel?.postMessage(localPanel ? "local-admin" : "changed");
-  location.replace(adminPage && !localPanel ? "/admin/login" : "/");
+  channel?.postMessage("changed");
+  location.replace(adminPage ? "/admin/login" : "/");
 }
 export class HttpError extends Error {
   constructor(
@@ -96,7 +92,6 @@ export class HttpError extends Error {
 }
 async function request(path: string, method: string, data?: unknown) {
   const headers: Record<string, string> = { "X-InterestRead": "web" };
-  if (adminPage) headers["X-InterestRead-Admin"] = "test";
   if (data) headers["Content-Type"] = "application/json";
   const response = await fetch("/api" + path, {
     method,
@@ -198,3 +193,19 @@ export const date = (iso: string) =>
     hour: "2-digit",
     minute: "2-digit",
   });
+
+export type Section = { id: string; title: string; keywords: string[] };
+export type Topic = { id: string; title: string; sections: Section[] };
+export type Workflow = {
+  name: string;
+  threshold: number;
+  topics: Topic[];
+  include: string[];
+  exclude: string[];
+};
+export function workflow(value?: Workflow): Workflow {
+  return Object.assign(
+    { name: "Workflow", threshold: 0.5, topics: [], include: [], exclude: [] },
+    value ? JSON.parse(JSON.stringify(value)) : {},
+  );
+}

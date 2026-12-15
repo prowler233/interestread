@@ -1,6 +1,5 @@
 """HTTP 接口。通过 schemas 校验请求和响应，处理认证、任务操作和资讯查询。"""
 import secrets
-import os
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -35,7 +34,7 @@ from src.schemas import (
 from src.schemas import NamedSource, FeedBody, DeviceGrants, DeviceExchange
 from src.service import device_service, personal_source_service
 from src.service import account_service, limit_service, admin_service, recovery_service
-from src.schemas import BindEmail, VerifyCode, RecoveryRequest, RecoverPassword, RegistrationSwitch, UserLimits
+from src.schemas import Registration, RegistrationEmail, BindEmail, VerifyCode, RecoveryRequest, RecoverPassword, RegistrationSwitch, UserLimits
 from src.schemas import PasswordChange
 from src.service.evaluation_service import ReportPolicyUnavailable
 
@@ -51,27 +50,7 @@ def cookie_name(request):
     return "__Host-ir_session" if request.app.state.api_settings.public_mode else "ir_session"
 
 
-def local_test(request):
-    """仅接受一键启动器绑定的回环端口，公网、反向代理和非本机地址一律关闭。"""
-    settings = request.app.state.api_settings
-    port = os.getenv("IR_LOOPBACK_TEST_PORT", "")
-    host = request.headers.get("host", "")
-    return bool(settings.local_admin_test and not settings.public_mode and port.isdecimal()
-                and request.client and request.client.host in ("127.0.0.1", "::1")
-                and host in {f"127.0.0.1:{port}", f"localhost:{port}"}
-                and request.url.scheme == "http"
-                and not any(h.startswith(("forwarded", "x-forwarded-", "x-real-ip")) for h in request.headers))
-
-
-def local_panel(request):
-    return (local_test(request) and request.headers.get("x-interestread-admin") == "test"
-            and request.headers.get("x-interestread") == "web"
-            and "authorization" not in request.headers)
-
-
 def web_token(request):
-    if local_panel(request) and request.cookies.get("ir_local_admin"):
-        return request.cookies["ir_local_admin"]
     # 浏览器内嵌同源只读报告时不能设置自定义请求头，仍只接受本人会话。
     if (request.scope["endpoint"] is preview_report and "authorization" not in request.headers
             and request.headers.get("sec-fetch-site") == "same-origin"
@@ -84,9 +63,7 @@ def web_token(request):
 
 
 async def user_session(request, token):
-    if token and token.startswith("local-test.") and (
-            not local_panel(request) or not (request.url.path.startswith("/api/admin/") or
-                request.url.path in {"/api/me", "/api/me/security", "/api/auth/logout"})):
+    if token and token.startswith("local-test."):
         raise account_service.InvalidSession
     identity = await account_service.authenticate_session(request.app.state.sessions, token)
     # 用户即使耗尽额度或 Redis 离线，仍可撤销当前会话。
@@ -98,33 +75,19 @@ async def user_session(request, token):
 @account_router.get("/auth/options")
 async def auth_options(request: Request):
     options = {"registration_enabled": admin_service.registration_enabled(request.app.state.api_settings)}
-    if local_test(request):
-        options["local_admin_test"] = True
     return options
 
 
-@account_router.post("/auth/local-admin", status_code=204)
-async def local_admin(request: Request):
-    if (not local_panel(request) or request.headers.get("origin") != f"http://{request.headers['host']}"
-            or request.headers.get("sec-fetch-site", "same-origin") != "same-origin"):
-        raise HTTPException(404, "入口不可用")
-    await limit_service.check_rate("local-admin", request.client.host, 20)
-    token = request.cookies.get("ir_local_admin", "")
-    if token.startswith("local-test."):
-        try:
-            identity = await account_service.authenticate_session(request.app.state.sessions, token)
-        except account_service.InvalidSession:
-            pass
-        else:
-            if identity.is_admin:
-                return Response(status_code=204, headers={"Cache-Control": "no-store"})
+@account_router.post("/auth/register-code", status_code=202)
+async def register_code(request: Request, body: RegistrationEmail):
+    if not admin_service.registration_enabled(request.app.state.api_settings):
+        raise HTTPException(403, "当前未开放用户注册")
+    await limit_service.check_rate("signup-ip", request.client.host if request.client else "unknown", 10, 3600)
+    await limit_service.check_rate("signup-email", body.email.lower(), 4, 3600)
     try:
-        result = await account_service.local_admin_session(request.app.state.sessions)
-    except account_service.InvalidSession:
-        raise HTTPException(409, "需要唯一启用的管理员，请使用密码登录") from None
-    response = Response(status_code=204, headers={"Cache-Control": "no-store"})
-    response.set_cookie("ir_local_admin", result["access_token"], httponly=True, samesite="strict", max_age=1800)
-    return response
+        await recovery_service.registration(body.email)
+    except recovery_service.MailUnavailable:
+        raise HTTPException(503, "验证码暂时无法发送") from None
 
 
 async def current_session(request: Request, response: Response,
@@ -141,14 +104,19 @@ CurrentSession = Annotated[account_service.SessionIdentity, Depends(current_sess
 
 
 @account_router.post("/auth/register", response_model=UserRead, status_code=201)
-async def register_account(request: Request, response: Response, body: AccountCredentials):
+async def register_account(request: Request, response: Response, body: Registration):
     response.headers["Cache-Control"] = "no-store"
     if not admin_service.registration_enabled(request.app.state.api_settings):
         raise HTTPException(403, "当前未开放用户注册")
     await limit_service.check_rate("register", request.client.host if request.client else "unknown",
                                    request.app.state.api_settings.registrations_per_hour, 3600)
     try:
+        await recovery_service.registration(body.email, body.code.get_secret_value())
         return await account_service.register_user(request.app.state.sessions, body)
+    except account_service.InvalidSession:
+        raise HTTPException(400, "邮箱验证码无效或已过期") from None
+    except recovery_service.MailUnavailable:
+        raise HTTPException(503, "暂时无法验证邮箱") from None
     except account_service.UsernameTaken:
         raise HTTPException(409, "用户名已被使用") from None
 
@@ -273,9 +241,6 @@ async def web_login(request: Request, response: Response, body: AccountCredentia
 
 def signed_out(request):
     response = Response(status_code=204, headers={"Cache-Control": "no-store"})
-    if local_panel(request) and request.cookies.get("ir_local_admin"):
-        response.delete_cookie("ir_local_admin", httponly=True, samesite="strict")
-        return response
     response.delete_cookie(cookie_name(request), secure=request.app.state.api_settings.public_mode,
                            httponly=True, samesite="strict")
     return response
@@ -609,11 +574,11 @@ async def analysis_trace(request: Request, run_id: UUID,
         raise HTTPException(404, "任务不存在") from None
 
 @router.get("/news", response_model=Page[NewsRead], tags=["资讯"])
-async def list_news(request: Request, status: FilterStatus | None = "kept", source_id: str | None = None,
+async def list_news(request: Request, category: str | None = None, status: FilterStatus | None = "kept", source_id: str | None = None,
                     bucket: Literal["all", "active", "archived", "expired"] = "all",
                     q: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
                     limit: Limit = 20, offset: Offset = 0):
-    return await list_news_records(request.app.state.sessions, status=status, source_id=source_id, bucket=bucket,
+    return await list_news_records(request.app.state.sessions, category=category, status=status, source_id=source_id, bucket=bucket,
                                    q=q, limit=limit, offset=offset, owner_id=request.state.owner_id)
 
 @router.get("/news/{news_item_id}", response_model=NewsRead, tags=["资讯"])
@@ -633,27 +598,20 @@ async def history(request: Request, news_item_id: UUID, source_id: str | None = 
         raise HTTPException(404, "资讯不存在") from None
 
 # 事件路由复用现有路由器的认证依赖。
-from src.schemas import EventCreate, EventRefresh
+from src.schemas import TrackInvestigation, EventRefresh
 from src.service import event_service
 
 
-@router.post("/events", status_code=202, tags=["事件"])
-async def create_event(request: Request, response: Response, body: EventCreate):
+@router.post("/events", status_code=201, tags=["事件"])
+async def create_event(request: Request, response: Response, body: TrackInvestigation):
     try:
-        event_id, run_id = await event_service.create_event(request.app.state.sessions, body,
-            owner_id=request.state.owner_id, limits=request.app.state.api_settings)
-    except NewsNotFound:
-        raise HTTPException(404, "资讯不存在") from None
+        event_id = await event_service.track(request.app.state.sessions,body.investigation_id,request.state.owner_id)
     except RunNotFound:
-        raise HTTPException(404, "任务不存在") from None
-    except (ValueError, OSError) as exc:
-        from src.service.credential_service import CredentialUnavailable
-        if isinstance(exc, (CredentialUnavailable, event_service.EventConflict)):
-            raise HTTPException(422, str(exc)) from None
-        raise HTTPException(422, "事件参数或 AI 配置无效") from None
+        raise HTTPException(404,"调查不存在") from None
+    except event_service.EventConflict as exc:
+        raise HTTPException(409,str(exc)) from None
     response.headers["Location"] = f"/api/events/{event_id}"
-    return {"event_id": event_id, **accepted(run_id, "queued").model_dump(),
-            "result_url": f"/api/events/{event_id}"}
+    return {"event_id":event_id}
 
 
 @router.get("/events", tags=["事件"])
@@ -672,7 +630,7 @@ async def event_detail(request: Request, event_id: UUID):
 @router.post("/events/{event_id}/refresh", status_code=202, tags=["事件"])
 async def refresh_event(request: Request, event_id: UUID, body: EventRefresh = EventRefresh()):
     try:
-        run_id = await event_service.refresh_event(request.app.state.sessions, event_id, body.run_id,
+        run_id = await event_service.investigate_more(request.app.state.sessions, event_id, body.run_id,
             owner_id=request.state.owner_id, limits=request.app.state.api_settings)
     except event_service.EventNotFound:
         raise HTTPException(404, "事件不存在") from None
@@ -680,4 +638,4 @@ async def refresh_event(request: Request, event_id: UUID, body: EventRefresh = E
         raise HTTPException(404, "任务不存在") from None
     except event_service.EventConflict as exc:
         raise HTTPException(409, str(exc)) from None
-    return {**accepted(run_id, "queued").model_dump(), "result_url": f"/api/events/{event_id}"}
+    return {**accepted(run_id, "queued",task_type="agent",resolved_mode="agent").model_dump(), "result_url": f"/api/events/{event_id}"}

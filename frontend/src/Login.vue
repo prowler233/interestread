@@ -11,7 +11,8 @@ import {
 import { api, login, adminPage, notify } from "./api";
 import Recovery from "./Recovery.vue";
 const forgot = ref(false),
-  localAdmin = ref(false);
+  email = ref(""),
+  code = ref("");
 const opened = ref(false),
   register = ref(false),
   busy = ref(false),
@@ -21,21 +22,32 @@ const username = ref(""),
 onMounted(async () => {
   const options = await api<{
     registration_enabled: boolean;
-    local_admin_test?: boolean;
   }>("/auth/options");
   opened.value = options.registration_enabled;
-  localAdmin.value = !!options.local_admin_test;
 });
+async function sendCode() {
+  if (busy.value || !email.value) return;
+  busy.value = true;
+  try {
+    await api("/auth/register-code", "POST", {email:email.value});
+    notify("验证码已发送，10 分钟内有效");
+  } finally {
+    busy.value = false;
+  }
+}
 async function enter() {
   if (busy.value) return;
   busy.value = true;
   try {
     const body = { username: username.value.trim(), password: password.value };
     if (register.value) {
-      await api("/auth/register", "POST", body);
+      await api("/auth/register", "POST", {
+        ...body,
+        email: email.value,
+        code: code.value,
+      });
       register.value = false;
-      location.hash = "security";
-      notify("注册成功，请验证恢复邮箱以便以后找回密码");
+      notify("邮箱已验证，注册成功");
     }
     await login(body);
   } finally {
@@ -96,7 +108,7 @@ async function enter() {
           adminPage
             ? "使用已授权的管理账户登录。"
             : register
-              ? "注册后请验证你的密码恢复邮箱。"
+              ? "请先验证邮箱，便于日后找回密码。"
               : "登录 InterestRead，继续你的调查。"
         }}
       </p>
@@ -108,8 +120,9 @@ async function enter() {
             v-model="username"
             autocomplete="username"
             required
-            pattern="[a-zA-Z0-9][a-zA-Z0-9_.\-]{2,63}"
-            placeholder="字母或数字开头，至少 3 位"
+            minlength="2"
+            maxlength="64"
+            placeholder="至少 2 位，可用中文、字母、数字或 _ . -"
           /></div
       ></label>
       <label
@@ -120,10 +133,10 @@ async function enter() {
             v-model="password"
             :type="show ? 'text' : 'password'"
             required
-            minlength="12"
+            minlength="8"
             maxlength="256"
             :autocomplete="register ? 'new-password' : 'current-password'"
-            placeholder="至少 12 个字符"
+            placeholder="至少 8 个字符"
           /><button
             type="button"
             class="icon"
@@ -133,6 +146,29 @@ async function enter() {
             <EyeOff v-if="show" /><Eye v-else />
           </button></div
       ></label>
+      <template v-if="register">
+        <label
+          >邮箱<input
+            v-model.trim="email"
+            type="email"
+            required
+            autocomplete="email"
+        /></label>
+        <button
+          type="button"
+          class="link"
+          :disabled="!email || busy"
+          @click="sendCode"
+        >
+          发送验证码
+        </button>
+        <label
+          >邮箱验证码<input
+            v-model.trim="code"
+            required
+            autocomplete="one-time-code"
+        /></label>
+      </template>
       <button id="enter" :disabled="busy">
         {{ busy ? "处理中…" : register ? "注册并登录" : "登录" }} <ArrowRight />
       </button>
@@ -156,11 +192,6 @@ async function enter() {
         >
           忘记密码？
         </button>
-        <a
-          v-if="adminPage || localAdmin"
-          :href="adminPage ? '/' : '/admin/login'"
-          >{{ adminPage ? "用户登录" : "管理员登录" }}</a
-        >
       </div>
     </form>
   </section>

@@ -28,8 +28,8 @@ class ReportReviewBody(BaseModel):
 
 class AccountCredentials(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
-    username: str = Field(min_length=3, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
-    password: SecretStr = Field(min_length=12, max_length=256)
+    username: str = Field(min_length=2, max_length=64, pattern=r"^[\w.-]+$")
+    password: SecretStr = Field(min_length=8, max_length=256)
 
     @field_validator("username")
     @classmethod
@@ -39,8 +39,8 @@ class AccountCredentials(BaseModel):
 
 class PasswordChange(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
-    current_password: SecretStr = Field(min_length=12, max_length=256)
-    new_password: SecretStr = Field(min_length=12, max_length=256)
+    current_password: SecretStr = Field(min_length=8, max_length=256)
+    new_password: SecretStr = Field(min_length=8, max_length=256)
 
     @model_validator(mode="after")
     def different_password(self):
@@ -51,7 +51,7 @@ class PasswordChange(BaseModel):
 
 class RecoveryRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
-    username: str = Field(min_length=3, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+    username: str = Field(min_length=2, max_length=64, pattern=r"^[\w.-]+$")
 
 
 class VerifyCode(BaseModel):
@@ -60,13 +60,20 @@ class VerifyCode(BaseModel):
 
 
 class RecoverPassword(RecoveryRequest, VerifyCode):
-    new_password: SecretStr = Field(min_length=12, max_length=256)
+    new_password: SecretStr = Field(min_length=8, max_length=256)
 
 
-class BindEmail(BaseModel):
+class RegistrationEmail(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
     email: str = Field(max_length=254, pattern=r"^[A-Za-z0-9_+.-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}$")
-    current_password: SecretStr = Field(min_length=12, max_length=256)
+
+
+class Registration(AccountCredentials, RegistrationEmail, VerifyCode):
+    pass
+
+
+class BindEmail(RegistrationEmail):
+    current_password: SecretStr = Field(min_length=8, max_length=256)
 
 
 class UserLimits(BaseModel):
@@ -267,6 +274,11 @@ class RunAccepted(TracedRun):
 
 
 from src.events.extract_event import Identity
+
+
+class TrackInvestigation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    investigation_id: UUID
 
 
 class EventCreate(BaseModel):

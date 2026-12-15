@@ -105,6 +105,7 @@ class NewsTools(ToolRegistry):
 
     async def search(self, args):
         if self.modern_search:
+            from src.news.enrich import item_identity
             from src.news.search import search_fields, search_hit
             from src.news.parse import NewsItem
             candidates, cache_available = await self.candidate_pool(for_search=True)
@@ -114,13 +115,24 @@ class NewsTools(ToolRegistry):
                 source_id=args.source_id, published_after=args.published_after,
                 published_before=args.published_before, candidates=candidates,
                 owner_id=self.owner_id)
+            excerpts = {}
             if self.store is not None:
-                await self.store.retain_candidate_evidence([NewsItem.model_validate({
-                    **row, "source": row["source_id"], "observed_at": row.get("last_seen_at")
-                }) for row in page["items"]], origin="candidate", library_ids={
+                from src.news.semantic import candidates as semantic_candidates
+                items = [NewsItem.model_validate({
+                    **row,"source":row["source_id"],"observed_at":row.get("last_seen_at")
+                }) for row in page["items"]]
+                if self.store.snapshot.get("semantic_v1") and items:
+                    items,excerpts = await semantic_candidates(self.store,items,args.query)
+                    by_id = {str(row["id"]):row for row in page["items"]}
+                    page["items"] = [by_id[str(item_identity(i,self.owner_id))] for i in items]
+                await self.store.retain_candidate_evidence(items,origin="candidate",library_ids={
                     str(row["id"]) for row in page["items"] if row["filter_status"] != "candidate"})
-            return {**page, "items": [search_hit(row, page["terms"], search_fields(args.search_field), content_only=self.content_only)
-                                     for row in page["items"]],
+            hits = [search_hit(row,page["terms"],search_fields(args.search_field),content_only=self.content_only)
+                    for row in page["items"]]
+            if excerpts:
+                for hit,item in zip(hits,items):
+                    hit["content"] = excerpts[str(item.url)] if item.content else ""
+            return {**page, "items": hits,
                     "scope": ("本人已采集资讯与当前任务候选；字面多词检索，不联网" if cache_available else
                               "候选缓存暂不可用，仅检索本人库内资讯与已保存快照，未覆盖仅存缓存的候选")}
         if self.store is not None:

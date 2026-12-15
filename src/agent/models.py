@@ -25,7 +25,14 @@ class Finding(StrictModel):
     citations: list[Citation] = Field(min_length=1, max_length=10)
 
 
+class Heading(StrictModel):
+    topic: str = Field(min_length=1,max_length=80)
+    subtitle: str = Field(min_length=1,max_length=100)
+
+
 class Analysis(StrictModel):
+    title: str | None = Field(default=None,max_length=120)
+    headings: list[Heading] = Field(default_factory=list,max_length=30)
     summary: str = Field(min_length=1, max_length=4000)
     findings: list[Finding] = Field(default_factory=list, max_length=30)
     limitations: list[str] = Field(default_factory=list, max_length=20)

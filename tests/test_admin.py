@@ -18,29 +18,10 @@ class AdminTests(AccountDatabaseFixture):
         self.headers_user = self.headers(await self.login("regular"))
         self.sent = self.enterContext(patch.object(recovery_service, "send_code"))
 
-    async def test_local_test_login_requires_loopback_origin_flag_and_existing_admin(self):
-        import os
-        origin = "http://127.0.0.1:8000"
-        headers = {"Origin": origin, "X-InterestRead": "web", "X-InterestRead-Admin": "test"}
-        path = origin + "/api/auth/local-admin"
-        self.enterContext(patch.dict(os.environ, IR_LOOPBACK_TEST_PORT="8000"))
-        self.assertEqual((await self.client.post(path, headers=headers)).status_code, 404)
-        self.settings.local_admin_test = True
-        self.assertEqual((await self.client.post(path, headers=headers)).status_code, 409)
-        await admin_service.set_role(self.sessions, "admin", True)
-        for extra in [{"Origin": "https://example.org"}, {"X-Forwarded-For": "127.0.0.1"}, {"Host": "example.org"}]:
-            self.assertEqual((await self.client.post(path, headers=headers | extra)).status_code, 404)
-        self.assertEqual((await self.client.post(path, headers=headers)).status_code, 204)
-        again = await self.client.post(path, headers=headers)
-        self.assertEqual(again.status_code, 204)
-        self.assertNotIn("set-cookie", again.headers)
-        overview = origin + "/api/admin/overview"
-        self.assertEqual((await self.client.get(overview, headers=headers)).status_code, 200)
-        self.assertEqual((await self.client.get(origin + "/api/me/settings", headers=headers)).status_code, 401)
-        self.settings.public_mode = True
-        self.assertEqual((await self.client.post(path, headers=headers)).status_code, 404)
-        self.assertEqual((await self.client.get(overview, headers=headers)).status_code, 401)
-        self.assertNotIn("local_admin_test", (await self.client.get(origin + "/api/auth/options")).json())
+    async def test_no_local_admin_login(self):
+        await admin_service.set_role(self.sessions,"admin",True)
+        self.assertEqual((await self.client.post("/api/auth/local-admin")).status_code,404)
+        self.assertNotIn("local_admin_test",(await self.client.get("/api/auth/options")).json())
 
     async def test_admin_grant_enforced_and_audited(self):
         before = self.headers(await self.login("admin"))
@@ -52,7 +33,7 @@ class AdminTests(AccountDatabaseFixture):
         await admin_service.set_role(self.sessions,"admin",True)
         self.assertEqual((await self.client.get(overview, headers=before)).status_code,401)
         admin = self.headers(await self.login("admin"))
-        self.assertEqual((await self.client.post(path+"/recovery",headers=admin)).status_code,409)
+        self.assertEqual((await self.client.post(path+"/recovery",headers=admin)).status_code,204)
         await self.bind()
         self.assertEqual((await self.client.post(path+"/recovery",headers=admin)).status_code,204)
         self.assertEqual(self.sent.call_args.args[2], "reset")
@@ -68,7 +49,7 @@ class AdminTests(AccountDatabaseFixture):
         self.assertEqual((await self.client.get("/api/me",headers=self.headers_user)).status_code,401)
         for enabled in (False,True):
             self.assertEqual((await self.client.put("/api/admin/registration",headers=admin,json={"enabled":enabled})).status_code,200)
-            self.assertEqual((await self.client.post("/api/auth/register",json=self.credentials("extra"))).status_code,201 if enabled else 403)
+            self.assertEqual((await self.client.post("/api/auth/register",json=await self.signup("extra") if enabled else dict(self.credentials("extra"),email="a@example.org",code="0"*16))).status_code,201 if enabled else 403)
         result = await self.client.get(overview,headers=admin)
         self.assertEqual(result.json()["accounts"],3)
         self.assertEqual(result.json()["audit"][0]["action"],"open")
@@ -89,7 +70,8 @@ class AdminTests(AccountDatabaseFixture):
         reset = "/api/auth/reset-password"
         await self.client.put("/api/me/preferences",headers=self.headers_user,json={"notification_email":"fake@example.org"})
         await self.client.post(forgot,json={"username":"regular"})
-        self.sent.assert_not_called()
+        self.sent.assert_called_once()
+        self.assertNotEqual(self.sent.call_args.args[0],"fake@example.org")
         await self.bind()
         response = await self.client.post(forgot,json={"username":"regular"})
         self.assertEqual(response.json(), (await self.client.post(forgot,json={"username":"missing"})).json())

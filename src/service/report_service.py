@@ -12,6 +12,7 @@ from urllib.parse import urlsplit
 from src.service.analysis_service import MODEL_FAILURE_MESSAGES, analysis_result
 from src.service.evaluation_service import evaluate, saved_review
 from src.reports.conclusion import brief_rows
+from src.reports.overview import history, overview, agent_topics
 from src.service.run_service import RunResultUnavailable, require_run
 
 REPORT_ROOT = Path(__file__).resolve().parents[1] / "reports"
@@ -94,10 +95,17 @@ def quality_chart(metrics):
             f'<p class="visual-meta">{total} 项发现 · {metrics["limitations"]} 项限制 · 引用覆盖不代表事实准确率</p>')
 
 
-def render_analysis_report(result, *, question, generated_at=None, preview=False, review=None):
+def render(template, **fields):
+    return Template((REPORT_ROOT / template).read_text(encoding="utf-8")).substitute(
+        css=(REPORT_ROOT / "analysis_report.css").read_text(encoding="utf-8"), **fields)
+
+
+def render_analysis_report(result, *, question, generated_at=None, preview=False, review=None, stats=None):
     """以服务端来源表生成编号、标题和链接，不让模型自行拼接报告 HTML。"""
     data = result.model_dump(mode="json")
     analysis = data["analysis"] or {"summary": "本次调查尚未形成可展示的结论。", "findings": [], "limitations": []}
+    question = analysis.get("title") or question
+    headings = analysis.get("headings",[])
     findings = analysis["findings"]
     sources = {str(source["news_item_id"]): source for source in data["sources"]}
     presentation = data.get("presentation") or {}
@@ -131,7 +139,10 @@ def render_analysis_report(result, *, question, generated_at=None, preview=False
             quotes.append('<figure><blockquote>' + escape(citation["quote"]) +
                           '</blockquote><figcaption><a href="#source-' + str(number) + '">' +
                           escape(source.get("title") or "来源标题未记录") + '</a></figcaption></figure>')
-        sections.append(f'<article id="finding-{index}" class="finding"><div class="finding-label">发现 {index:02}</div>' +
+        heading = headings[index-1] if index<=len(headings) else {}
+        label = escape(heading.get("topic") or f"发现 {index:02}")
+        subtitle = escape(heading.get("subtitle",""))
+        sections.append(f'<article id="finding-{index}" class="finding"><div class="finding-label">{label}</div><h3>{subtitle}</h3>' +
                         '<div class="prose">' + paragraphs(finding["text"]) + '</div><div class="citations">' +
                         '参考依据 ' + "".join(citations) + '</div><details class="evidence"><summary>查看原文证据（' +
                         str(len(quotes)) + '）</summary>' + "".join(quotes) + '</details></article>')
@@ -148,8 +159,10 @@ def render_analysis_report(result, *, question, generated_at=None, preview=False
             url_html = '<span class="ref-url">' + escape(url or "原文链接未记录") + '</span>'
         references.append(f'<li id="source-{number}" class="reference"><span class="ref-number">[{number}]</span><div>' +
                           title_html + url_html + f'<a class="backlink" href="#{first_use[identity]}">返回引用处 ↑</a></div></li>')
-    toc = ['<a href="#overview">01　证据与复核</a>', '<a href="#brief">简短结论</a>', '<a href="#findings">02　分析发现</a>']
-    toc.extend(f'<a class="minor" href="#finding-{index}">发现 {index:02}</a>' for index in range(1, len(findings) + 1))
+    toc = ['<a href="#overview">01　调查概览</a>', '<a href="#brief">简短结论</a>', '<a href="#findings">02　分析发现</a>']
+    for i in range(len(findings)):
+        text = headings[i]["subtitle"] if i<len(headings) else f"发现 {i+1:02}"
+        toc.append(f'<a class="minor" href="#finding-{i+1}">{escape(text)}</a>')
     toc.extend(['<a href="#limitations">03　分析限制</a>', '<a href="#references">04　参考来源</a>'])
     limitations = analysis["limitations"]
     is_partial = data["status"] != "success"
@@ -179,18 +192,17 @@ def render_analysis_report(result, *, question, generated_at=None, preview=False
     metrics = evaluate(result, review) if result.analysis else None
     if not rows and len(analysis["summary"]) > 80:
         summary_html = '<details><summary>展开完整结论</summary>' + summary_html + '</details>'
-    return Template((REPORT_ROOT / "analysis_report.html").read_text(encoding="utf-8")).substitute(
-        css=(REPORT_ROOT / "analysis_report.css").read_text(encoding="utf-8"),
+    return render("analysis_report.html",
         page_title=escape(question, quote=True), question=escape(question),
         preview='<div class="preview">版式示例 · 以下内容为虚构示例，不代表真实调查</div>' if preview else "",
-        generated_at=escape(date_text), overview=evidence_overview(used, metrics["policy"]["domain_limit"]) if metrics else "",
-        quality=quality_chart(metrics) if metrics else "",
+        generated_at=escape(date_text), overview=stats if stats is not None else (evidence_overview(used, metrics["policy"]["domain_limit"]) if metrics else ""),
+        quality=quality_chart(metrics) if metrics and (stats is None or review) else "",
         badge='<span class="badge' + (' partial' if is_partial else '') + '">' +
               ('部分完成' if is_partial else '已完成') + '</span>',
         notice='<p class="notice">本次调查尚有未完成事项，请结合分析限制阅读结论。</p>' if is_partial else "",
         toc="".join(toc), summary=summary_html,
         visualizations=visualizations,
-        details_open='<details class="report-details"><summary>展开结论、详细分析、限制与原始证据</summary>',
+        details_open='<details class="report-details"><summary>展开详细分析、限制与原始证据</summary>',
         details_close='</details>',
         findings="".join(sections) or '<p class="empty">当前证据尚不足以形成可靠发现。</p>',
         limitations='<ul class="limits">' + "".join('<li>' + escape(value) + '</li>' for value in limitations) + '</ul>'
@@ -200,14 +212,61 @@ def render_analysis_report(result, *, question, generated_at=None, preview=False
 
 
 async def get_analysis_report(sessions, run_id, *, owner_id=None):
-    """沿用认证用户归属，只展示已完成且已有分析结果的 Agent 任务。"""
+    """读取本人已完成报告。"""
     run = await require_run(sessions, run_id, owner_id=owner_id)
+    if run["resolved_mode"] != "agent" and (run["status"] not in ("success","partial") or run["config_snapshot"].get("kind")=="event_refresh"):
+        raise RunResultUnavailable("该任务尚无报告")
+    prior = await history(sessions,run) if run["finished_at"] else []
     if run["resolved_mode"] != "agent":
-        raise RunResultUnavailable("该任务没有 Agent 分析报告")
+        return await workflow_report(sessions,run,prior)
     result = await analysis_result(sessions, run_id, run=run, owner_id=owner_id)
     if result.analysis is None:
         reason = MODEL_FAILURE_MESSAGES.get(result.termination_reason)
         raise RunResultUnavailable(reason or "该任务尚无可展示的分析报告，请查看任务状态和错误记录")
     question = run["config_snapshot"].get("analysis", {}).get("question") or "事件调查报告"
     return render_analysis_report(result, question=question, generated_at=run.get("finished_at"),
-                                  review=await saved_review(sessions, result))
+                                  review=await saved_review(sessions, result),
+                                  stats=overview(run,{s["news_item_id"]:run["summary"].get("report_sources",{}).get(s["news_item_id"],s.get("source_id","库内资料")) for s in result.sources},
+                                      agent_topics(result.analysis.model_dump()).items(),prior,
+                                      sum(len(f.citations) for f in result.analysis.findings)))
+
+
+async def workflow_report(sessions,run,prior):
+    from sqlalchemy import select
+    from src.db.tables import collection_observations as obs, news_items as news
+    o,n = obs.c,news.c
+    query = select(o.position,o.source_id,o.ai_summary,n.id,n.title,n.url).select_from(
+        obs.join(news,n.id==o.news_item_id)).where(o.run_id==run["id"],n.owner_id==run["owner_id"],
+                                              o.filter_status=="kept").order_by(o.position)
+    async with sessions() as session:
+        rows = (await session.execute(query)).mappings().all()
+    cfg = run["config_snapshot"].get("filter",{}).get("keyword",{})
+    topics = cfg.get("topics") or [{"id":"all","title":"本期资讯","sections":[{"id":"all","title":"全部收录"}]}]
+    matches = run["summary"].get("sections",[])
+    toc,sections,distribution = ['<a href="#overview">本期概览</a>'],[],[]
+    for i,topic in enumerate(topics,1):
+        title = escape(topic["title"])
+        toc.append(f'<a href="#topic-{i}">{i:02}　{title}</a>')
+        sections.append(f'<section class="section" id="topic-{i}"><h2><span class="section-number">{i:02}</span>{title}</h2>')
+        included = set()
+        for section in topic["sections"]:
+            found = {}
+            for row in rows:
+                if section["id"]=="all" or section["id"] in matches[row["position"]-1]:
+                    found[str(row["id"])] = row
+            included.update(found)
+            sections.append(f'<h3>{escape(section["title"])} · {len(found)}</h3>')
+            if not found:
+                sections.append('<p class="empty">本期暂无相关资讯</p>')
+            for row in found.values():
+                link = escape(row["title"])
+                if public_link(row["url"]):
+                    link = f'<a href="{escape(row["url"])}" rel="noopener noreferrer">{link} ↗</a>'
+                sections.append(f'<article class="story">{link}<small>{escape(row["source_id"])}</small>'
+                                + paragraphs(row["ai_summary"] or "")+'</article>')
+        distribution.append((topic["title"],included))
+        sections.append("</section>")
+    items = {str(r["id"]):r["source_id"] for r in rows}
+    return render("workflow_report.html",title=escape(cfg.get("name","Workflow")),toc="".join(toc),
+        date=run["finished_at"].astimezone(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M UTC+08:00"),status="已完成" if run["status"]=="success" else "部分完成",
+        overview=overview(run,items,distribution,prior),sections="".join(sections))

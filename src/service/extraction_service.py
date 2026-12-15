@@ -76,6 +76,14 @@ def prepare_run(body, preferences=None, *, owner_id=None, personal=None):
     if selection["resolved_mode"] == "agent":
         from config.agent_settings import load_agent_snapshot
         analysis = load_agent_snapshot(body.question)
+        if analysis.get("phase_prompts"):
+            analysis["semantic_v1"] = True
+            analysis["phase_prompts"]["synthesis"] = analysis["phase_prompts"]["synthesis"].replace(
+                "final={summary,", "final={title,headings,summary,") + (
+                "\n填写纯文本报告标题 title。headings 按 finding_indices 顺序逐项填写 topic 主题和 subtitle 小标题，"
+                "同一主题使用相同名称。没有发现时填空列表。禁止生成 HTML。")
+            analysis["phase_prompts"]["executing"] += (
+                "\n工具优先返回最相关正文片段。需核实上下文时按资讯 ID 分页读取原文。没有正文的线索只能 defer 后补取或 skip。")
         if analysis.get("collection") is not None:
             from config.snapshot_settings import restore_crawl_settings
             frozen = restore_crawl_settings(analysis["collection"], CrawlSettings.model_construct())
@@ -106,7 +114,7 @@ def prepare_run(body, preferences=None, *, owner_id=None, personal=None):
     if "keyword" in updates:
         updates["keyword"] = updates["keyword"].model_dump()
     settings = load_filter_settings(overrides=updates)
-    if owner_id is not None and not settings.keyword.include and any(
+    if owner_id is not None and not settings.keyword.groups() and any(
             s.enabled and s.adapter == "platforms" and s.needs_query for s in crawl.iter_sources()):
         raise InvalidRunSettings("已选择 OpenCLI 搜索，请先在个人设置填写包含关键词。")
     if not any(source.enabled for source in crawl.iter_sources()):
@@ -118,7 +126,7 @@ def prepare_run(body, preferences=None, *, owner_id=None, personal=None):
     return snapshot
 
 
-async def schedule_extraction(sessions, body, *, owner_id=None, limits=None):
+async def schedule_extraction(sessions, body, *, owner_id=None, limits=None, tracking=None):
     if body.run_id is not None:
         existing = await get_run_record(sessions, body.run_id, owner_id=owner_id)
         if existing is not None:
@@ -142,6 +150,11 @@ async def schedule_extraction(sessions, body, *, owner_id=None, limits=None):
         if isinstance(exc, CredentialUnavailable):
             raise InvalidRunSettings(str(exc)) from None
         raise InvalidRunSettings("任务配置无效，请检查服务器模型目录、来源和个人凭据。") from None
+    if tracking:
+        snapshot["tracking"] = tracking
+        snapshot["analysis"]["match_question"] = tracking["question"]
+    from src.reports.overview import version
+    snapshot["report_version"] = version(snapshot)
     run_id = await submit_run(sessions, snapshot, body.run_id, owner_id=owner_id, limits=limits)
     return await require_run(sessions, run_id, owner_id=owner_id)
 
@@ -195,14 +208,37 @@ async def run_pipeline(crawl_settings=None, filter_settings=None, *, run_id=None
                 crawl, settings, transport=transport, on_error=failures.report,
                 check_active=check_active,
             )
+        if settings.keyword.topics and collected.items:
+            from src.news.semantic import workflow_bodies, rank
+            with local_execution(session_factory,run_id,version,"workflow"):
+                items = await workflow_bodies(collected.items,session_factory,owner_id,crawl,check_active)
+            groups = {str(s.id):s.keywords for t in settings.keyword.topics for s in t.sections}
+            labels = {str(s.id):f"{t.title} / {s.title}" for t in settings.keyword.topics for s in t.sections}
+            ranked = await asyncio.to_thread(rank,items,owner_id,run_id,groups,
+                                             settings.keyword.threshold,settings.keyword.exclude,require_body=True)
+            for outcome,(item,tags,block,score) in zip(outcomes,ranked,strict=True):
+                collected.items[outcome.index] = item
+                outcome.status = "kept" if tags else "excluded"
+                outcome.tags = [labels[k] for k in tags]
+                outcome.reason = f"相似度 {score:.3f}" if tags else ("未达阈值、排除词或重复" if item.content else "未获取正文")
+                outcome.summary = block if tags else None
         stage = "statistics"
         summary = statistics(collected, outcomes)
+        if settings.keyword.topics and collected.items:
+            summary["sections"] = [r[1] for r in ranked]
         summary["execution"] = timing
         log_event(logger, logging.INFO, "statistics", run_id=run_id, collected=len(collected.items))
         stage = "enrich"
         with span("workflow.enrich"):
             accepted, enrichment_summary = await enrich_news(collected, outcomes, enrich, failures.report, owner_id=owner_id)
         stage = "statistics"
+        if settings.keyword.topics:
+            enrichment_summary["stored_observations"] = len(accepted)
+            enrichment_summary["stored_unique_identities"] = enrichment_summary["kept_unique_identities"]
+            summary["report_topics"] = {str(t.id):{"title":t.title,"ids":sorted({
+                o.identity for o in outcomes if o.identity and o.status=="kept" and
+                any(str(s.id) in summary["sections"][o.index] for s in t.sections)})}
+                for t in settings.keyword.topics}
         errors, error_store_failed = await failures.summarize()
         result = build_run_result(
             run_id, collected, outcomes, accepted, summary, enrichment_summary, errors, error_store_failed,
@@ -363,6 +399,7 @@ def statistics(collection, outcomes):
 
 def build_run_result(run_id, collected, outcomes, accepted, summary, enrichment_summary,
                      errors, error_store_failed):
+    summary["report_ids"] = sorted({o.identity for o in outcomes if o.status=="kept" and o.identity})
     summary.update(enrichment_summary)
     summary.update({
         "error_records": len(errors), "error_store_failed": error_store_failed,

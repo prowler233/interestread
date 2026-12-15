@@ -477,6 +477,7 @@ class AnalysisStore:
             state = await self.state(session)
             presentation = None
             ids = set()
+            report_topics = {}
             if (status == "partial" and not state["final_result"] and reason in ("token_budget", "context_budget", "max_turns")
                     and self.snapshot.get("phase_protocol") == "bounded_v1"):
                 from src.agent.models import Analysis
@@ -512,18 +513,28 @@ class AnalysisStore:
                 ids = {str(c["news_item_id"]) for finding in state["final_result"]["findings"] for c in finding["citations"]}
                 if presentation:
                     ids.update(item["news_item_id"] for dataset in presentation["datasets"] for item in dataset["provenance"])
+                from src.reports.overview import agent_topics, topic_id
+                from src.news.enrich import item_identity
+                categories = agent_topics(state["final_result"])
+                report_topics = {topic_id(k):{"title":k,"ids":sorted(v)} for k,v in categories.items()}
                 snapshots = [NewsItem.model_validate(item["snapshot"]) for key, item in state["evidence"].items()
                              if key in ids and item.get("snapshot")]
                 if snapshots:
                     await save_collected_news(session, self.run_id, now(), snapshots, snapshots,
-                        [FilterOutcome(index=i, status="kept", reason="最终分析引用保留") for i in range(len(snapshots))])
+                        [FilterOutcome(index=i, status="kept", reason="最终分析引用保留",
+                            tags=[topic for topic,keys in categories.items() if str(item_identity(item,self.owner_id)) in keys])
+                         for i,item in enumerate(snapshots)])
             stamp = now()
             await session.execute(update(sessions_table).where(sessions_table.c.id == self.session_id).values(
                 status=status, termination_reason=reason, finished_at=stamp))
             await session.execute(update(processing_runs).where(processing_runs.c.id == self.run_id).values(
                 status=status, finished_at=stamp, collected_at=stamp if status in ("success", "partial") else None,
-                summary={"analysis_session_id": str(self.session_id), "turns": state["next_turn"],
+                summary={"analysis_session_id": str(self.session_id),
+                         "report_ids":sorted(ids),"report_topics":report_topics,
+                         "turns": state["next_turn"],
                          "termination_reason": reason, "usage": state["usage"], "presentation": presentation,
+                         "report_sources": {key:(item.get("snapshot") or item.get("library_snapshot") or {}).get("source") or item.get("screening_input",{}).get("source_id") or "库内资料"
+                                            for key,item in state["evidence"].items() if key in ids},
                          "sources": [{"news_item_id": key, "title": item["title"], "url": item["url"]}
                                      for key, item in state["evidence"].items()
                                      if key in ids]}))

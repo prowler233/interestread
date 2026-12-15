@@ -72,8 +72,15 @@ class AccountDatabaseFixture(unittest.IsolatedAsyncioTestCase):
     def credentials(self, username="alice"):
         return {"username": username, "password": "correct horse battery staple"}
 
+    async def signup(self,username):
+        email = uuid4().hex+"@example.org"
+        with patch("src.service.recovery_service.send_code") as mail:
+            sent = await self.client.post("/api/auth/register-code",json={"email":email})
+        self.assertEqual(sent.status_code,202,sent.text)
+        return {**self.credentials(username),"email":email,"code":mail.call_args.args[1]}
+
     async def register(self, username="alice"):
-        response = await self.client.post("/api/auth/register", json=self.credentials(username))
+        response = await self.client.post("/api/auth/register", json=await self.signup(username))
         self.assertEqual(response.status_code, 201, response.text)
         return response.json()
 
@@ -135,7 +142,7 @@ class AccountPostgresTests(AccountDatabaseFixture):
     async def test_rate_limit_across_sessions_and_registration(self):
         self.settings.registrations_per_hour = self.settings.requests_per_minute = 1
         await self.register()
-        denied = await self.client.post("/api/auth/register", json=self.credentials("bob"))
+        denied = await self.client.post("/api/auth/register", json=await self.signup("bob"))
         self.assertEqual(denied.status_code, 429)
         self.assertGreater(int(denied.headers["retry-after"]), 0)
         first, second = await self.login(), await self.login()
@@ -176,12 +183,12 @@ class AccountPostgresTests(AccountDatabaseFixture):
 
     async def test_registration_switch_duplicate_and_concurrent_normalized_username(self):
         self.settings.registration_enabled = False
-        self.assertEqual((await self.client.post("/api/auth/register", json=self.credentials())).status_code, 403)
+        self.assertEqual((await self.client.post("/api/auth/register", json=dict(self.credentials(),email="test@example.org",code="0"*16))).status_code, 403)
         self.settings.registration_enabled = True
-        replies = await asyncio.gather(*(self.client.post("/api/auth/register", json=self.credentials(name))
-                                        for name in ("Alice", "ALICE")))
+        bodies = [await self.signup(name) for name in ("Alice","ALICE")]
+        replies = await asyncio.gather(*(self.client.post("/api/auth/register",json=b) for b in bodies))
         self.assertEqual(sorted(response.status_code for response in replies), [201, 409])
-        self.assertEqual((await self.client.post("/api/auth/register", json=self.credentials())).status_code, 409)
+        self.assertEqual((await self.client.post("/api/auth/register", json=await self.signup("alice"))).status_code, 409)
 
     async def test_invalid_credentials_missing_and_foreign_tokens(self):
         await self.register()

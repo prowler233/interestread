@@ -153,6 +153,11 @@ def main():
             except OSError:
                 raise SystemExit(f"无法监听 {url}，请检查端口是否已占用。") from None
             check_redis()
+            local = ROOT / ".state/mysql-local"
+            if (local/"url").exists() and not os.getenv("NEWS_MYSQL_URL"):
+                with socket.socket(socket.AF_UNIX) as probe:
+                    if probe.connect_ex(str(local/"mysql.sock")):
+                        subprocess.run(["bash",str(local/"start.sh"),"--daemonize"],check=True)
             prepare_frontend(args.build)
             fd = listener.fileno()
             launch("API", "uvicorn", "src.main:app", "--no-proxy-headers", "--fd", str(fd),

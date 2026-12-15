@@ -65,17 +65,17 @@ def main():
             import sys
             if not sys.stdin.isatty():
                 parser.error("请在交互式终端执行密码重置。")
-            password = getpass("新密码（12～256 个字符）：")
+            password = getpass("新密码（8～256 个字符）：")
             if password != getpass("再次输入新密码："):
                 parser.exit(2, "两次密码不一致，未修改。\n")
         else:
             password = (args.password_file.read_text(encoding="utf-8-sig").rstrip("\r\n")
-                    if args.password_file else getpass("登录密码（至少 12 个字符）："))
+                    if args.password_file else getpass("登录密码（至少 8 个字符）："))
         if "\n" in password or "\r" in password:
             raise ValueError("密码文件必须只有一行")
         credentials = AccountCredentials(username=args.username, password=password)
     except (ValueError, ValidationError, OSError):
-        parser.exit(2, "无法读取有效凭据：用户名须符合账户规则，密码须为 12～256 字符；未输出原始输入。\n")
+        parser.exit(2, "无法读取有效凭据：用户名须符合账户规则，密码须为 8～256 字符；未输出原始输入。\n")
     try:
         asyncio.run(execute(args, credentials))
     except UsernameTaken:

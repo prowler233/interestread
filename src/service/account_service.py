@@ -84,7 +84,7 @@ async def register_user(sessions, credentials):
     password_hash = await asyncio.to_thread(hash_password, credentials.password.get_secret_value())
     async with sessions.begin() as session:
         row = (await session.execute(pg_insert(users).values(id=uuid4(), username=credentials.username,
-            password_hash=password_hash, created_at=now()).on_conflict_do_nothing(
+            password_hash=password_hash, recovery_email=getattr(credentials, "email", None), created_at=now()).on_conflict_do_nothing(
                 index_elements=[users.c.username]).returning(users))).mappings().one_or_none()
         if row is None:
             raise UsernameTaken
@@ -104,29 +104,16 @@ async def login(sessions, credentials, ttl_seconds):
     return await issue_session(sessions, user, ttl_seconds)
 
 
-async def local_admin_session(sessions):
-    """仅供本机测试入口。没有唯一的有效管理员时，保留正常密码登录。"""
-    async with sessions() as session:
-        admins = (await session.execute(select(users).where(
-            users.c.is_admin.is_(True), users.c.disabled_at.is_(None)).limit(2))).mappings().all()
-    if len(admins) != 1:
-        raise InvalidSession
-    return await issue_session(sessions, admins[0], 1800, local=True)
-
-
-async def issue_session(sessions, user, ttl_seconds, *, local=False):
-    token = ("local-test." if local else "") + secrets.token_urlsafe(32)
+async def issue_session(sessions, user, ttl_seconds):
+    token = secrets.token_urlsafe(32)
     timestamp = now()
     expires = timestamp + timedelta(seconds=ttl_seconds)
     async with sessions.begin() as session:
         # 与账户停用并发时重新核对账户状态，再发放会话。
         active = (await session.execute(select(users).where(users.c.id == user["id"],
             users.c.disabled_at.is_(None), users.c.password_hash == user["password_hash"]).with_for_update())).first()
-        if active is None or (local and not active.is_admin):
+        if active is None:
             raise InvalidSession
-        if local:
-            from src.service.admin_service import audit
-            await audit(session, user["username"], user["username"], "local_test_login")
         await session.execute(delete(user_sessions).where(user_sessions.c.user_id == user["id"],
                                                          user_sessions.c.expires_at <= timestamp))
         await session.execute(insert(user_sessions).values(token_hash=token_digest(token), user_id=user["id"],

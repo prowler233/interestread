@@ -798,3 +798,19 @@ progress {
     font-size: 14px;
   }
 }
+
+dialog:has(.builder),
+dialog:has(.workflow-preview) {
+  width: min(96vw, 1040px);
+}
+.workflow-preview {
+  display: block;
+  width: 100%;
+  height: 62vh;
+  border: 1px solid #dde4f1;
+  border-radius: 12px;
+  margin: 16px 0;
+}
+#prefs:has(.builder) {
+  max-width: 1080px;
+}

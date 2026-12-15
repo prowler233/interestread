@@ -69,6 +69,10 @@ async def cleanup_expired_news(sessions, policy=None, batch=500):
     policy = policy or RetentionSettings()
     if not policy.cleanup_enabled:
         return 0
+    from src.db.news_archive import expire, configured
+    import asyncio
+    if configured():
+        await asyncio.to_thread(expire,policy.expire_days,batch)
     stamp = now()
     item = news_items.c
     run = processing_runs.c
@@ -94,8 +98,10 @@ async def cleanup_expired_news(sessions, policy=None, batch=500):
 
 
 async def list_news(sessions, *, status, source_id, q, limit, offset, search_field="title",
-                    published_after=None, published_before=None, exclude_ids=None, owner_id=None, bucket="all"):
+                    published_after=None, published_before=None, exclude_ids=None, owner_id=None, bucket="all", category=None):
     conditions = [news_items.c.owner_id == owner_id]
+    if category:
+        conditions.append(news_items.c.tags.contains([category]))
     if bucket != "all":
         conditions.append(age_filter(bucket, RetentionSettings(), now()))
     if exclude_ids:

@@ -26,7 +26,7 @@ def send_code(email, code, purpose):
     settings = ConnectSettings()
     if not settings.smtp_enabled:
         raise MailUnavailable
-    action = "绑定恢复邮箱" if purpose == "bind" else "重置登录密码"
+    action = {"bind": "绑定恢复邮箱", "register": "注册账户", "reset": "重置登录密码"}[purpose]
     message = EmailMessage()
     message["Subject"] = f"InterestRead · {action}"
     message["From"] = settings.smtp_from_email
@@ -94,3 +94,29 @@ async def redeem(sessions, body, *, identity=None):
             replacement = await asyncio.to_thread(hash_password, body.new_password.get_secret_value())
             await session.execute(update(users).where(users.c.id == user.id).values(password_hash=replacement))
             await revoke_access(session, user.id)
+
+
+async def registration(email, code=None):
+    from redis.asyncio import Redis
+    from redis.exceptions import RedisError
+    from config.api_settings import QueueSettings
+    config = QueueSettings()
+    email = email.lower()
+    key = f"{config.queue_name}:signup:{token_digest(email)}"
+    try:
+        async with Redis.from_url(config.redis_url.get_secret_value(), socket_timeout=4) as client:
+            if code is not None:
+                valid = await client.eval("""
+                    if redis.call('GET',KEYS[1]) == ARGV[1] then
+                        return redis.call('DEL',KEYS[1])
+                    end
+                    return 0
+                """, 1, key, token_digest(code.strip().upper()))
+                if not valid:
+                    raise InvalidSession
+                return
+            value = secrets.token_hex(8).upper()
+            await asyncio.to_thread(send_code, email, value, "register")
+            await client.set(key, token_digest(value), ex=600)
+    except (RedisError, OSError, smtplib.SMTPException, MailUnavailable):
+        raise MailUnavailable from None

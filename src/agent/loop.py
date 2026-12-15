@@ -217,7 +217,7 @@ class AgentLoop:
             elif compact_tools:
                 names = self.store.remaining_evidence_tool_names(state)
                 allowed = ToolRegistry(t for t in self.tools.tools.values() if t.name in names)
-            self.action_model = phase_output(phase, allowed, closing=closing, screening=bool(pending))
+            self.action_model = phase_output(phase, allowed, report=self.store.snapshot.get("semantic_v1"), closing=closing, screening=bool(pending))
             if phase in ("planning", "replanning"):
                 payload["available_capabilities"] = list(self.tools.tools)
             if phase == "synthesis":
@@ -327,7 +327,7 @@ class AgentLoop:
         for prior in attempts:
             if prior["status"] == "success":
                 if self.phased and state["plan_state"]["phase"] == "synthesis":
-                    action = decode_action(prior["response"], phase_output("synthesis", self.tools), state["plan_state"])
+                    action = decode_action(prior["response"], phase_output("synthesis", self.tools, report=self.store.snapshot.get("semantic_v1")), state["plan_state"])
                 elif self.phased:
                     # 重放已成功校验的决定，不按已结算后的预算重算旧请求结构。
                     saved = json.loads(prior["response"])

@@ -1,4 +1,7 @@
 <script setup lang="ts">
+import WorkflowEditor from "./WorkflowEditor.vue";
+import { workflow } from "./api";
+const draft = ref(workflow(settings.value?.effective.keyword));
 import { computed, reactive, ref } from "vue";
 import { Trash2, Check, KeyRound } from "@lucide/vue";
 import Recovery from "./Recovery.vue";
@@ -30,7 +33,11 @@ async function save() {
     await api("/me/preferences", "PUT", {
       default_task_type: mode.value,
       source_ids: ids.value,
-      keyword: { include: words(include.value), exclude: words(exclude.value) },
+      keyword: {
+        ...draft.value,
+        include: draft.value.topics.length ? [] : words(include.value),
+        exclude: words(exclude.value),
+      },
       notification_email: email.value.trim() || null,
     });
     await loadSettings();
@@ -114,14 +121,15 @@ async function change() {
         <option value="workflow">Workflow 采集</option>
       </select></label
     >
-    <p>已选择 {{ ids.length }} 个 Workflow 来源。<a href="#sources">管理信息源</a></p>
+    <p>
+      已选择 {{ ids.length }} 个 Workflow 来源。<a href="#sources"
+        >管理信息源</a
+      >
+    </p>
+    <WorkflowEditor v-model="draft" />
     <div class="fields">
-      <label
-        >包含关键词<textarea
-          v-model="include"
-          rows="3"
-          placeholder="每行一条"
-        />
+      <label v-if="!draft.topics.length && prefs?.keyword.include.length">
+        包含关键词<textarea v-model="include" rows="3" placeholder="每行一条" />
       </label>
       <label
         >排除关键词<textarea
@@ -209,7 +217,7 @@ async function change() {
           type="password"
           id="old"
           autocomplete="current-password"
-          minlength="12"
+          minlength="8"
           maxlength="256"
           required
       /></label>
@@ -220,9 +228,9 @@ async function change() {
             type="password"
             id="next"
             autocomplete="new-password"
-            minlength="12"
+            minlength="8"
             maxlength="256"
-            placeholder="至少 12 个字符"
+            placeholder="至少 8 个字符"
             required
         /></label>
         <label
@@ -231,7 +239,7 @@ async function change() {
             type="password"
             id="repeat"
             autocomplete="new-password"
-            minlength="12"
+            minlength="8"
             maxlength="256"
             required
         /></label>

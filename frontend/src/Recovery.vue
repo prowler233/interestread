@@ -80,7 +80,7 @@ async function send() {
           >当前密码<input
             v-model="password"
             type="password"
-            minlength="12"
+            minlength="8"
             maxlength="256"
             autocomplete="current-password"
             required
@@ -95,7 +95,7 @@ async function send() {
           v-model.trim="username"
           :readonly="sent"
           autocomplete="username"
-          minlength="3"
+          minlength="2"
           maxlength="64"
           required
       /></label>
@@ -122,7 +122,7 @@ async function send() {
         <label
           >新密码<input
             type="password"
-            minlength="12"
+            minlength="8"
             maxlength="256"
             v-model="password"
             autocomplete="new-password"
@@ -131,7 +131,7 @@ async function send() {
         <label
           >确认密码<input
             type="password"
-            minlength="12"
+            minlength="8"
             maxlength="256"
             v-model="repeat"
             autocomplete="new-password"

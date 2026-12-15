@@ -102,16 +102,18 @@ class SupplementaryCollection:
         with execution:
             result = await collect_result(crawl, transport=self.transport, search_queries=queries)
         items = result.items
-        # 原生搜索交给来源检索，不以完整查询词逐字匹配二次删掉平台命中；刷新时过滤是可选行为。
-        accepted = [item for item in items if operation == "search" or query is None or query.casefold() in
-                    "\n".join((item.title, item.source_excerpt, item.content)).casefold()]
+        from src.news.semantic import candidates
+        accepted, excerpts = await candidates(store,items,query)
+        if not store.snapshot.get("semantic_v1"):
+            accepted = [item for item in items if operation == "search" or query is None or query.casefold() in
+                        " ".join((item.title,item.source_excerpt,item.content)).casefold()]
         output = {"collection_run_id": str(run_id), "operation": operation,
             "retrieval_scope": "platform_native" if operation == "search" else
                                "source_refresh" if operation == "refresh" else "configured_sources",
             ("keyword" if operation == "refresh" else "query"): query,
             "items": [{"news_item_id": str(item_identity(item, store.owner_id)), "url": str(item.url),
                 "title": item.title[:1000], "source_excerpt": item.source_excerpt[:500],
-                "content": item.content[:1500], "source_id": item.source, "channel": item.channel,
+                "content": excerpts.get(str(item.url),item.content[:1500]) if item.content else "", "source_id": item.source, "channel": item.channel,
                 "published_at": item.published_at.isoformat() if item.published_at else None,
                 "rank": item.rank} for item in accepted[:batch_size]],
             "statistics": {"fetched_count": len(items), "matched_count": len(accepted),

@@ -3,7 +3,6 @@ import { ref, onMounted, onUnmounted, computed, watch } from "vue";
 import {
   Search,
   ExternalLink,
-  Orbit,
   RefreshCw,
   Inbox,
   ChevronRight,
@@ -15,6 +14,7 @@ import Modal from "./Modal.vue";
 type News = {
   id: string;
   title: string;
+  tags: string[];
   source_id: string;
   last_seen_at: string;
   published_at: string | null;
@@ -31,6 +31,17 @@ type Tracked = {
   identity?: { subject: string; action: string; description: string } | null;
 };
 type Detail = Tracked & {
+  history?: {
+    id: string;
+    status: string;
+    started_at: string;
+    analysis?: {
+      title: string;
+      summary: string;
+      headings?: { topic: string; subtitle: string }[];
+    };
+    sources: unknown[];
+  }[];
   latest_run?: {
     id: string;
     status: string;
@@ -65,6 +76,7 @@ const story = ref<News>(),
   detail = ref<Detail>(),
   busy = ref(false),
   loading = ref(false);
+const category = ref("");
 const bucket = ref("active");
 const policy = computed(() => settings.value?.server.retention);
 const sources = computed(
@@ -105,10 +117,6 @@ watch(tracking, (active) => {
     }, 4000);
 });
 onUnmounted(() => clearInterval(poll));
-const subject = ref(""),
-  action = ref(""),
-  anchors = ref(""),
-  mode = ref("ai");
 const counts = computed(() => {
   const map = new Map<string, Set<string>>();
   for (const { evidence: e } of detail.value?.news ?? []) {
@@ -131,6 +139,9 @@ async function load(start = 0) {
         "&offset=" +
         start +
         (props.events ? "" : "&bucket=" + bucket.value) +
+        (!props.events && category.value
+          ? "&category=" + encodeURIComponent(category.value)
+          : "") +
         (q ? "&q=" + encodeURIComponent(q) : ""),
     );
     offset.value = start;
@@ -140,8 +151,6 @@ async function load(start = 0) {
 }
 async function open(item: News | Tracked) {
   if ("source_id" in item) {
-    subject.value = action.value = anchors.value = "";
-    mode.value = "ai";
     story.value = await api<News>("/news/" + item.id);
   } else detail.value = await api<Detail>("/events/" + item.id);
 }
@@ -149,48 +158,7 @@ async function enqueue() {
   if (busy.value) return;
   busy.value = true;
   try {
-    if (story.value) {
-      const phrases = [
-        ...new Set(
-          anchors.value
-            .split(/[,，\n]/)
-            .map((t) => t.trim())
-            .filter(Boolean),
-        ),
-      ];
-      if (
-        mode.value === "rules" &&
-        (phrases.length < 2 ||
-          phrases.length > 12 ||
-          phrases.some(
-            (t) =>
-              t.length < 2 ||
-              t.length > 100 ||
-              ![
-                story.value!.title,
-                story.value!.source_excerpt,
-                story.value!.content,
-              ]
-                .join("\n")
-                .toLowerCase()
-                .includes(t.toLowerCase()),
-          ))
-      )
-        throw Error("请填写 2 至 12 个不同的原文短语，每个 2 至 100 字");
-      const identity = {
-        subject: subject.value.trim(),
-        action: action.value.trim(),
-        anchors: phrases,
-        description: subject.value.trim() + " · " + action.value.trim(),
-      };
-      const task = await submit("/events", {
-        news_item_id: story.value.id,
-        mode: mode.value,
-        ...(mode.value === "rules" ? { identity } : {}),
-      });
-      story.value = undefined;
-      location.hash = "events/" + task.event_id;
-    } else if (detail.value) {
+    if (detail.value) {
       const id = detail.value.id;
       await submit("/events/" + id + "/refresh", {});
       if (detail.value?.id === id)
@@ -224,10 +192,21 @@ function closeEvent() {
     </button>
   </div>
   <p v-if="events">
-    以一条资讯为起点，追踪同一事件的后续进展、来源分布与跨平台线索。采集新资讯后，打开事件并点击「更新追踪」重新检查库内证据。当前按需更新，不自动联网。
+    从已完成的 Agent
+    调查创建追踪。更新时会根据上期主题、结论和证据进行增量调查，可能产生模型费用。
   </p>
   <div class="card">
     <template v-if="!events">
+      <button
+        v-if="category"
+        class="soft"
+        @click="
+          category = '';
+          load();
+        "
+      >
+        分类 · {{ category }} ×
+      </button>
       <div class="row age">
         <button
           v-for="(label, key) in {
@@ -290,20 +269,28 @@ function closeEvent() {
       <p>
         {{
           events
-            ? "打开一篇资讯，选择「AI 识别并追踪」开始追踪。"
+            ? "在工作台选择已完成的 Agent 调查，点击「持续追踪」。"
             : "采集完成后，可在这里查看标题、原文和来源。"
         }}
       </p>
-      <a :href="events ? '#news' : '#tasks'"
-        >{{ events ? "浏览资讯" : "前往工作台" }} →</a
-      >
+      <a :href="'#tasks'">{{ "前往工作台" }} →</a>
     </div>
     <div v-for="item in page?.items" :key="item.id" class="entry">
       <button class="link headline" @click="open(item)">
         {{ item.title }} <ChevronRight />
       </button>
       <div v-if="'source_id' in item" class="metadata">
-        <b>{{ source(item.source_id) }}</b>
+        <b>{{ source(item.source_id) }}</b><button
+          class="link"
+          v-for="tag in item.tags"
+          :key="tag"
+          @click="
+            category = tag;
+            load();
+          "
+        >
+          {{ tag }}
+        </button>
         <time v-if="item.published_at"
           >发布 {{ fullDate(item.published_at) }}</time
         >
@@ -355,53 +342,6 @@ function closeEvent() {
         }}
       </p>
     </article>
-    <a v-if="story.event_id" :href="'#events/' + story.event_id"
-      >打开已追踪事件 →</a
-    >
-    <form v-else @submit.prevent="enqueue">
-      <p v-if="mode === 'ai'">
-        使用<a href="#keys">个人分析密钥</a
-        >识别事件，并关联库内相关资讯，生成时间线和来源分布。可能产生模型费用。
-      </p>
-      <button
-        type="button"
-        class="soft"
-        :disabled="busy"
-        @click="mode = mode === 'ai' ? 'rules' : 'ai'"
-      >
-        {{ mode === "ai" ? "高级选项 · 手动指定规则" : "返回 AI 自动识别" }}
-      </button>
-      <template v-if="mode === 'rules'">
-        <div class="fields">
-          <label
-            >主体<input
-              required
-              minlength="2"
-              maxlength="200"
-              v-model="subject"
-          /></label>
-          <label
-            >发生的事<input
-              required
-              minlength="2"
-              maxlength="300"
-              v-model="action"
-          /></label>
-        </div>
-        <label
-          >原文短语<textarea
-            required
-            v-model="anchors"
-            placeholder="至少两个原文短语，用逗号分隔"
-          />
-        </label>
-      </template>
-      <button :disabled="busy">
-        <Orbit />{{
-          busy ? "提交中…" : mode === "ai" ? "AI 识别并追踪" : "按规则创建追踪"
-        }}
-      </button>
-    </form>
   </Modal>
   <Modal v-if="detail" title="事件追踪" @close="closeEvent">
     <article>
@@ -433,39 +373,18 @@ function closeEvent() {
         :value="c.count"
       /><b>{{ c.count }}</b>
     </div>
-    <h3>事实时间线 · {{ detail.timeline.length }}</h3>
-    <p>时间按采集观察或分析记录展示，不代表首次发布时间。</p>
-    <div
-      v-for="fact in detail.timeline"
-      :key="fact.time + fact.summary"
-      class="fact"
-    >
-      <small>{{ date(fact.time) }}</small>
-      <div>{{ fact.summary }}</div>
-      <template v-for="e in fact.evidence" :key="e.url + e.source_id"
-        ><a
-          v-if="website(e.url)"
-          :href="website(e.url)"
-          :title="e.quote"
-          target="_blank"
-          rel="noopener noreferrer"
-          >{{ e.source_id }} ↗
-        </a></template
+    <h3>调查历史</h3>
+    <div class="fact" v-for="h in detail.history" :key="h.id">
+      <a :href="'#investigation/' + h.id"
+        >{{ date(h.started_at) }} ·
+        {{ h.analysis?.title || phase[h.status] }} ↗</a
       >
+      <p v-for="(heading, i) in h.analysis?.headings" :key="i">
+        {{ heading.topic }} / {{ heading.subtitle }}
+      </p>
+      <p class="body">{{ h.analysis?.summary }}</p>
+      <small>{{ h.sources.length }} 条证据</small>
     </div>
-    <p v-if="!detail.timeline.length">
-      尚无已提取事实。可到<a href="#tasks">工作台</a>确认任务状态。
-    </p>
-    <h3>跨来源线索</h3>
-    <p>
-      {{ detail.theme_continuities.length }} 个共同主题 ·
-      {{ detail.diffusion_evidence.length }}
-      条引用或共享链接线索。共同话题和链接不能证明传播因果。
-    </p>
-    <p v-for="t in detail.theme_continuities" :key="t.theme">
-      {{ t.theme }} ·
-      {{ t.appearances.map((a) => source(a.source_id)).join("、") }}
-    </p>
     <h3>关联原文 · {{ articles.length }}</h3>
     <div v-for="n in articles" :key="n.evidence.news_item_id" class="entry">
       <a

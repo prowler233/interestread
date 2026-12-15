@@ -9,7 +9,6 @@ class APISettings(BaseSettings):
     model_config = SettingsConfigDict(env_file=ENV_FILE, env_prefix="API_", extra="ignore", hide_input_in_errors=True)
     auth_enabled: bool = False
     public_mode: bool = False
-    local_admin_test: bool = False
     active_runs: int = Field(default=3, ge=1)
     daily_runs: int = Field(default=50, ge=1)
     requests_per_minute: int = Field(default=120, ge=1)
