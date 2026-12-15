@@ -18,6 +18,30 @@ class AdminTests(AccountDatabaseFixture):
         self.headers_user = self.headers(await self.login("regular"))
         self.sent = self.enterContext(patch.object(recovery_service, "send_code"))
 
+    async def test_local_test_login_requires_loopback_origin_flag_and_existing_admin(self):
+        import os
+        origin = "http://127.0.0.1:8000"
+        headers = {"Origin": origin, "X-InterestRead": "web", "X-InterestRead-Admin": "test"}
+        path = origin + "/api/auth/local-admin"
+        self.enterContext(patch.dict(os.environ, IR_LOOPBACK_TEST_PORT="8000"))
+        self.assertEqual((await self.client.post(path, headers=headers)).status_code, 404)
+        self.settings.local_admin_test = True
+        self.assertEqual((await self.client.post(path, headers=headers)).status_code, 409)
+        await admin_service.set_role(self.sessions, "admin", True)
+        for extra in [{"Origin": "https://example.org"}, {"X-Forwarded-For": "127.0.0.1"}, {"Host": "example.org"}]:
+            self.assertEqual((await self.client.post(path, headers=headers | extra)).status_code, 404)
+        self.assertEqual((await self.client.post(path, headers=headers)).status_code, 204)
+        again = await self.client.post(path, headers=headers)
+        self.assertEqual(again.status_code, 204)
+        self.assertNotIn("set-cookie", again.headers)
+        overview = origin + "/api/admin/overview"
+        self.assertEqual((await self.client.get(overview, headers=headers)).status_code, 200)
+        self.assertEqual((await self.client.get(origin + "/api/me/settings", headers=headers)).status_code, 401)
+        self.settings.public_mode = True
+        self.assertEqual((await self.client.post(path, headers=headers)).status_code, 404)
+        self.assertEqual((await self.client.get(overview, headers=headers)).status_code, 401)
+        self.assertNotIn("local_admin_test", (await self.client.get(origin + "/api/auth/options")).json())
+
     async def test_admin_grant_enforced_and_audited(self):
         before = self.headers(await self.login("admin"))
         overview = "/api/admin/overview"

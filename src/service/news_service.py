@@ -1,11 +1,13 @@
 """资讯读取、筛选结果及采集观察历史查询；供 API、工作流和 Agent 工具共用。"""
 from uuid import UUID
+from datetime import timedelta
+from config.api_settings import RetentionSettings
 
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import case, func, or_, select, update, Text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.db.database import fetch_page
-from src.db.tables import collection_observations, news_items, processing_runs
+from src.db.database import fetch_page, now
+from src.db.tables import collection_observations, news_items, processing_runs, events, event_news
 from src.news.filter import FilterOutcome
 from src.news.parse import NewsItem
 
@@ -54,9 +56,48 @@ async def find_news_url(sessions, url, *, owner_id=None):
         return dict(row) if row is not None else None
 
 
+def age_filter(bucket, policy, stamp):
+    archive = stamp - timedelta(days=policy.archive_days)
+    expire = stamp - timedelta(days=policy.expire_days)
+    seen = news_items.c.last_seen_at
+    return {"active": seen > archive, "archived": (seen <= archive) & (seen > expire),
+            "expired": seen <= expire}[bucket]
+
+
+async def cleanup_expired_news(sessions, policy=None, batch=500):
+    """后台按批清理过期大字段。保留观察、事件版本、报告引用与执行中账户的数据。"""
+    policy = policy or RetentionSettings()
+    if not policy.cleanup_enabled:
+        return 0
+    stamp = now()
+    item = news_items.c
+    run = processing_runs.c
+    protected = [
+        select(events.c.id).where(events.c.seed_news_id == item.id).exists(),
+        select(event_news.c.event_id).where(event_news.c.news_item_id == item.id).exists(),
+        select(run.id).where(run.owner_id.is_not_distinct_from(item.owner_id),
+            or_(run.status.in_(["queued", "running"]),
+                run.summary["sources"].contains(func.jsonb_build_array(
+                    func.jsonb_build_object("news_item_id", item.id.cast(Text)))))).exists(),
+    ]
+    eligible = [age_filter("expired", policy, stamp), item.purged_at.is_(None),
+                or_(item.content != "", item.source_excerpt != "", item.ai_summary.is_not(None),
+                    item.version_summary != ""), ~or_(*protected)]
+    async with sessions.begin() as session:
+        ids = list(await session.scalars(select(item.id).where(*eligible)
+            .order_by(item.last_seen_at, item.id).limit(batch).with_for_update(skip_locked=True)))
+        if not ids:
+            return 0
+        changed = await session.execute(update(news_items).where(item.id.in_(ids), *eligible)
+            .values(content="", source_excerpt="", ai_summary=None, version_summary="", purged_at=stamp))
+        return changed.rowcount
+
+
 async def list_news(sessions, *, status, source_id, q, limit, offset, search_field="title",
-                    published_after=None, published_before=None, exclude_ids=None, owner_id=None):
+                    published_after=None, published_before=None, exclude_ids=None, owner_id=None, bucket="all"):
     conditions = [news_items.c.owner_id == owner_id]
+    if bucket != "all":
+        conditions.append(age_filter(bucket, RetentionSettings(), now()))
     if exclude_ids:
         conditions.append(news_items.c.id.not_in([UUID(str(value)) for value in exclude_ids]))
     if status is not None:
@@ -109,6 +150,9 @@ async def list_observations(sessions, news_item_id, *, source_id, limit, offset,
 async def require_news_item(sessions, news_item_id, *, owner_id=None):
     async with sessions() as session:
         row = await load_news_item(session, news_item_id, owner_id=owner_id)
+        if row is not None:
+            row["event_id"] = await session.scalar(select(events.c.id).where(
+                events.c.owner_id == owner_id, events.c.seed_news_id == news_item_id))
     if row is None:
         raise NewsNotFound(news_item_id)
     return row

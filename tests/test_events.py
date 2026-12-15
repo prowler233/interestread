@@ -127,6 +127,32 @@ class EventPostgresTests(unittest.IsolatedAsyncioTestCase):
         await execute_run(run_id, session_factory=self.sessions, ai_client=self.ai)
         return await event_detail(self.sessions, event_id)
 
+    async def test_retention_protects_event_and_report_evidence(self):
+        from src.service.news_service import cleanup_expired_news, list_news
+        from config.api_settings import RetentionSettings
+        items = await self.collect(1, [("wire", "Nova battery recall begins", "https://news.example/" + str(i),
+                                      "Nova battery recall begins") for i in range(2)])
+        event_id, run = await create_event(self.sessions, EventCreate(news_item_id=item_identity(items[0]),
+                                            mode="rules", identity=IDENTITY))
+        await execute_run(run, session_factory=self.sessions)
+        others = await self.collect(2, [("wire", "Other", "https://other.example/" + str(i), "Body")
+                                        for i in range(3)])
+        async with self.sessions.begin() as session:
+            await session.execute(update(news_items).values(last_seen_at=now()-timedelta(days=95)))
+            await session.execute(update(news_items).where(news_items.c.id == item_identity(others[2]))
+                                  .values(last_seen_at=now()-timedelta(days=45)))
+            await session.execute(update(processing_runs).where(processing_runs.c.id == run)
+                .values(summary={"sources": [{"news_item_id": str(item_identity(others[1]))}]}))
+        page = await list_news(self.sessions, status=None, source_id=None, q=None, limit=10, offset=0, bucket="archived")
+        self.assertEqual(page["total"], 1)
+        self.assertEqual(await cleanup_expired_news(self.sessions, RetentionSettings(cleanup_enabled=False)), 0)
+        self.assertEqual(await cleanup_expired_news(self.sessions), 1)
+        self.assertEqual(await cleanup_expired_news(self.sessions), 0)
+        async with self.sessions() as session:
+            cleaned = list(await session.scalars(select(news_items.c.id).where(news_items.c.purged_at.is_not(None))))
+            self.assertEqual(cleaned, [item_identity(others[0])])
+            self.assertEqual(await session.scalar(select(func.count()).select_from(collection_observations)), 5)
+
     async def test_three_rounds(self):
         seed = ("wire", "Nova battery recall begins", "https://wire.example/nova",
                 "Nova battery recall begins. fire risk")

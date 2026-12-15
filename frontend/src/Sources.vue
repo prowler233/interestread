@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
+import { computed, ref, onMounted, onUnmounted } from "vue";
 import { api, settings, loadSettings, notify, type Settings } from "./api";
 import BulkSelect from "./BulkSelect.vue";
 
@@ -21,9 +21,12 @@ const available = computed(
 );
 const group = (channel: string) =>
   available.value.filter((s) => s.channel === channel);
-const missing = computed(() =>
-  ids.value.filter((id) => !available.value.some((s) => s.id === id)),
-);
+const missing = computed(() => {
+  const listed = new Set(available.value.map((s) => s.id));
+  for (const d of settings.value?.devices ?? [])
+    for (const id of Object.values(d.source_ids ?? {})) listed.add(id);
+  return ids.value.filter((id) => !listed.has(id));
+});
 const personal = (id: string) => settings.value?.feeds.find((f) => f.id === id);
 const busy = ref(false),
   name = ref(""),
@@ -37,6 +40,35 @@ function matches(d: Device) {
   return d.capabilities.filter((key) => key.toLowerCase().includes(term));
 }
 const origin = location.origin;
+const stateLabels: Record<string, string> = {
+  logged_in: "已登录",
+  public: "公开读取",
+  not_logged_in: "未登录",
+  unknown: "登录状态未知",
+  error: "检测失败",
+};
+function stateOf(d: Device, key: string) {
+  if (!d.checked_at) return "待检测";
+  if (!d.seen_at || Date.now() - Date.parse(d.seen_at) > 120000)
+    return "设备离线";
+  if (Date.now() - Date.parse(d.checked_at) > 240000) return "检测已过期";
+  if (!settings.value?.server.platforms_enabled) return "服务已关闭";
+  return stateLabels[d.login_status?.[key] ?? "unknown"];
+}
+const availableKeys = (d: Device) =>
+  matches(d).filter((k) => d.usable?.includes(k));
+const workflowKeys = (d: Device) =>
+  availableKeys(d)
+    .filter((k) => d.authorized.includes(k))
+    .map((k) => d.source_ids[k]);
+let timer: number;
+onMounted(() => {
+  timer = window.setInterval(() => {
+    if (!busy.value && !document.hidden && settings.value?.devices.length)
+      void loadSettings();
+  }, 45000);
+});
+onUnmounted(() => clearInterval(timer));
 const dirty = computed(
   () =>
     JSON.stringify(ids.value) !==
@@ -209,7 +241,8 @@ function toggleCapability(d: Device, key: string) {
       </form>
       <p>
         同机运行 <code>./start</code> 会自动检测当前环境的 OpenCLI。
-        在启动终端输入设备令牌后刷新设备，授权所需能力。连接后每 10 分钟同步。
+        在启动终端输入设备令牌后刷新设备，授权所需能力。每 90 秒检查登录状态，每
+        10 分钟更新目录。
       </p>
       <p>
         仅当设备与服务分开运行时，在安装了 OpenCLI 的设备上执行
@@ -238,7 +271,7 @@ function toggleCapability(d: Device, key: string) {
           />
           <BulkSelect
             :scope="d.name"
-            :items="matches(d)"
+            :items="availableKeys(d)"
             :selected="d.authorized"
             :busy="busy"
             grant
@@ -250,35 +283,80 @@ function toggleCapability(d: Device, key: string) {
           </button>
         </div>
         <p>
-          授权立即生效，允许 Agent 和 Workflow
-          调用。平台登录、参数和结果格式仍需执行时验证。
+          授权立即生效，允许 Agent 使用。勾选 Workflow
+          后需保存选择。未登录请在本机浏览器登录，等待状态同步。灰色项目暂不可执行。
         </p>
         <p v-if="!matches(d).length">
           {{ d.capabilities.length ? "没有匹配的能力" : "等待设备同步能力" }}
         </p>
-        <div class="choices caps">
-          <label v-for="key in matches(d)" :key="key">
+        <div class="row">
+          <span
+            >当前筛选可用 {{ availableKeys(d).length }} /
+            {{ matches(d).length }}</span
+          >
+          <BulkSelect
+            :scope="d.name + ' Workflow'"
+            :items="workflowKeys(d)"
+            :selected="ids"
+            :busy="busy"
+            @change="ids = $event"
+          />
+        </div>
+        <div class="caps" v-if="matches(d).length">
+          <div class="cap head">
+            <span>平台与命令</span><span>状态</span><span>授权</span
+            ><span>Workflow</span>
+          </div>
+          <div
+            class="cap"
+            v-for="key in matches(d)"
+            :key="key"
+            :class="{ locked: !d.usable?.includes(key) }"
+          >
+            <span>{{ key }}</span>
+            <span>{{ stateOf(d, key) }}</span>
             <input
               type="checkbox"
-              :disabled="busy"
+              :aria-label="key + ' 授权'"
+              :disabled="busy || !d.usable?.includes(key)"
               :checked="d.authorized.includes(key)"
               @click.prevent="toggleCapability(d, key)"
-            />{{ key }}
-          </label>
+            />
+            <input
+              type="checkbox"
+              :aria-label="key + ' Workflow'"
+              :disabled="
+                busy || !d.usable?.includes(key) || !d.authorized.includes(key)
+              "
+              v-model="ids"
+              :value="d.source_ids?.[key]"
+            />
+            <button
+              v-if="!d.usable?.includes(key) && d.authorized.includes(key)"
+              class="link revoke"
+              :disabled="busy"
+              @click="toggleCapability(d, key)"
+            >
+              撤销已有授权
+            </button>
+            <button
+              v-if="
+                !d.usable?.includes(key) && ids.includes(d.source_ids?.[key])
+              "
+              class="link revoke"
+              :disabled="busy"
+              @click="ids = ids.filter((id) => id !== d.source_ids[key])"
+            >
+              移出 Workflow
+            </button>
+          </div>
         </div>
       </details>
-      <div class="row">
-        <h4>Workflow 可选能力</h4>
-        <BulkSelect
-          scope="OpenCLI Workflow"
-          :items="group(channel).map((s) => s.id)"
-          :selected="ids"
-          :busy="busy"
-          @change="ids = $event"
-        />
-      </div>
+      <p v-if="!settings?.devices.length">
+        尚未绑定设备。绑定后在这里统一管理平台授权和采集选择。
+      </p>
     </template>
-    <div class="choices">
+    <div class="choices" v-if="channel !== 'opencli'">
       <div v-for="s in group(channel)" :key="s.id">
         <label
           ><input
@@ -296,7 +374,7 @@ function toggleCapability(d: Device, key: string) {
         </template>
       </div>
     </div>
-    <p v-if="!group(channel).length">暂无可用来源</p>
+    <p v-if="channel !== 'opencli' && !group(channel).length">暂无可用来源</p>
   </section>
   <section v-if="missing.length" class="card">
     <h3>暂不可用，可取消选择</h3>
@@ -347,8 +425,43 @@ section > label input {
   accent-color: #177663;
 }
 .caps {
-  max-height: 280px;
+  max-height: 410px;
   overflow: auto;
+}
+.cap {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 96px 48px 80px;
+  align-items: center;
+  padding: 10px 4px;
+  border-bottom: 1px solid #e6e9ef;
+  font-size: 14px;
+}
+.cap input {
+  justify-self: center;
+}
+.cap span:nth-child(n + 3) {
+  text-align: center;
+}
+.cap.locked {
+  color: #717988;
+  background: #f4f5f8;
+}
+.cap.head {
+  font-weight: 600;
+  background: #f5f6fb;
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+.revoke {
+  grid-column: 1/-1;
+  justify-self: start;
+}
+@media (max-width: 580px) {
+  .cap {
+    grid-template-columns: minmax(0, 1fr) 66px 34px 58px;
+    font-size: 12px;
+  }
 }
 summary {
   cursor: pointer;

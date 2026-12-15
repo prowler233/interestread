@@ -61,7 +61,7 @@ def analyze_communities(rows, source_status):
             "communities": communities, "coverage": coverage,
             "cross_community_appearance": {"level": 1, "sources": observed},
             "theme_continuities": continuities, "diffusion_evidence": detect_diffusion(entries),
-            "news": [{"evidence": e["ref"], "relation": e["decision"]["relation"],
+            "news": [{"evidence": e["ref"], "title": e["evidence"].get("title", ""), "relation": e["decision"]["relation"],
                       "time": e["time"], "analysis_at": str(e["analyzed_at"])} for e in entries],
             "limitations": ["时间为本站采集到该版本的时间，不是全网首发时间",
                 "未覆盖或未采集到不表示无人讨论；旧正文无法从历史哈希恢复",

@@ -9,6 +9,7 @@ class APISettings(BaseSettings):
     model_config = SettingsConfigDict(env_file=ENV_FILE, env_prefix="API_", extra="ignore", hide_input_in_errors=True)
     auth_enabled: bool = False
     public_mode: bool = False
+    local_admin_test: bool = False
     active_runs: int = Field(default=3, ge=1)
     daily_runs: int = Field(default=50, ge=1)
     requests_per_minute: int = Field(default=120, ge=1)
@@ -23,6 +24,20 @@ class APISettings(BaseSettings):
         if self.auth_enabled and not self.public_mode and not self.key.get_secret_value().strip():
             raise ValueError("启用 API 认证时必须设置 API_KEY")
         return self
+
+class RetentionSettings(BaseSettings):
+    """归档、过期均以最近一次观察为起点，按天计算。"""
+    model_config = SettingsConfigDict(env_file=ENV_FILE, env_prefix="NEWS_", extra="ignore")
+    archive_days: int = Field(default=30, ge=1, le=36500)
+    expire_days: int = Field(default=90, ge=2, le=36500)
+    cleanup_enabled: bool = True
+
+    @model_validator(mode="after")
+    def order(self):
+        if self.expire_days <= self.archive_days:
+            raise ValueError("过期天数必须大于归档天数")
+        return self
+
 
 class QueueSettings(BaseSettings):
     model_config = SettingsConfigDict(env_file=ENV_FILE, env_prefix="TASK_", extra="ignore", hide_input_in_errors=True)

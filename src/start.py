@@ -155,7 +155,8 @@ def main():
             check_redis()
             prepare_frontend(args.build)
             fd = listener.fileno()
-            launch("API", "uvicorn", "src.main:app", "--fd", str(fd), pass_fds=(fd,))
+            launch("API", "uvicorn", "src.main:app", "--no-proxy-headers", "--fd", str(fd),
+                   pass_fds=(fd,), env=dict(os.environ, IR_LOOPBACK_TEST_PORT=str(args.port)))
             wait_api(url, children)
         launch("Celery", "celery", "-A", "src.worker:celery_app", "worker", "--loglevel=INFO")
         launch("任务投递器", "src.worker")

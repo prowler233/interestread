@@ -112,12 +112,26 @@ async def dispatch_one(sessions, publish, redispatch_seconds=None, *, settings=N
         return True
 
 
+async def retention_loop(sessions):
+    """定期小批处理，独立于任务投递循环，多个进程通过行锁避开重复清理。"""
+    from src.service.news_service import cleanup_expired_news
+    while True:
+        try:
+            count = await cleanup_expired_news(sessions)
+            if count:
+                logger.info("本批清理过期资讯内容 %d 条", count)
+        except Exception as exc:
+            logger.warning("资讯清理失败 %s", type(exc).__name__)
+        await asyncio.sleep(3600)
+
+
 async def serve():
     settings = QueueSettings()
     engine = create_async_engine(DatabaseSettings().sqlalchemy_url(), hide_parameters=True)
     sessions = async_sessionmaker(engine)
     redis = Redis.from_url(settings.redis_url.get_secret_value(), socket_timeout=2, socket_connect_timeout=2)
     admission = DispatchAdmission(redis, settings)
+    retention = asyncio.create_task(retention_loop(sessions))
     next_reconcile = 0
     async def publish(run_id):
         await asyncio.to_thread(celery_app.send_task, "interetread.execute_run",
@@ -141,6 +155,8 @@ async def serve():
                 logger.error(json.dumps({"event": "task_dispatch_failed", "error_type": type(exc).__name__}))
             await asyncio.sleep(settings.poll_interval)
     finally:
+        retention.cancel()
+        await asyncio.gather(retention, return_exceptions=True)
         await redis.aclose()
         await engine.dispose()
 

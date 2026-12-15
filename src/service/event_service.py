@@ -128,6 +128,11 @@ async def event_detail(sessions, event_id, *, owner_id=None):
             events.c.owner_id == owner_id))).mappings().one_or_none()
         if not event:
             raise EventNotFound(event_id)
+        latest = (await session.execute(select(processing_runs.c.id, processing_runs.c.status,
+            processing_runs.c.started_at, processing_runs.c.finished_at).where(
+            processing_runs.c.owner_id == owner_id, processing_runs.c.config_snapshot["kind"].astext == "event_refresh",
+            processing_runs.c.config_snapshot["event_id"].astext == str(event_id))
+            .order_by(processing_runs.c.started_at.desc()).limit(1))).mappings().first()
         rows = (await session.execute(select(event_news).where(
             event_news.c.event_id == event_id).order_by(event_news.c.analyzed_at))).mappings().all()
         runs = (await session.execute(select(processing_runs).where(
@@ -144,7 +149,7 @@ async def event_detail(sessions, event_id, *, owner_id=None):
     for row in rows:
         for source in row["evidence"]["sources"]:
             statuses.setdefault(source, {"status": "unknown", "last_attempt_at": None})
-    return {**event, **analyze_communities(rows, statuses)}
+    return {**event, "latest_run": dict(latest) if latest else None, **analyze_communities(rows, statuses)}
 
 
 async def attach_news(sessions, run_id, version, event_id, row, evidence, decision, fp):

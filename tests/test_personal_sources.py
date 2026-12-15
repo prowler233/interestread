@@ -71,7 +71,7 @@ class PersonalSourceTests(AccountDatabaseFixture):
         auth = self.headers(device["token"])
         path = "/api/me/devices/" + device["id"]
         keys = ["zhihu search", "weibo hot"]
-        await self.client.post("/api/device/exchange", headers=auth, json={"capabilities": keys})
+        await self.client.post("/api/device/exchange", headers=auth, json={"capabilities": keys, "login_status": {k: "logged_in" for k in keys}})
         await self.client.put(path, headers=self.a, json={"authorized": keys})
         owner = UUID((await self.client.get("/api/me", headers=self.a)).json()["id"])
         personal = await directory(self.sessions, owner)
@@ -82,7 +82,14 @@ class PersonalSourceTests(AccountDatabaseFixture):
         def platforms(rows):
             return {item["operation"] for item in rows["items"] if item["channel"] == "opencli"}
         self.assertEqual(platforms(await service.live_catalog()), {"refresh", "search"})
+        await self.client.post("/api/device/exchange", headers=auth, json={"capabilities": keys,
+            "login_status": {"zhihu search": "not_logged_in", "weibo hot": "logged_in"}})
+        self.assertEqual(platforms(await service.live_catalog()), {"refresh"})
+        sid = "device-" + UUID(device["id"]).hex + "-zhihu.search"
+        self.assertEqual((await self.client.put("/api/me/preferences", headers=self.a,
+            json={"source_ids": [sid]})).status_code, 422)
         await self.client.put(path, headers=self.a, json={"authorized": []})
+        self.assertEqual((await self.client.put(path, headers=self.a, json={"authorized": keys})).status_code, 422)
         self.assertEqual(platforms(await service.live_catalog()), set())
         self.assertEqual((await self.settings_for(self.a))["effective"], settings["effective"])
 
@@ -94,7 +101,7 @@ class PersonalSourceTests(AccountDatabaseFixture):
         async def exchange(data):
             return await self.client.post("/api/device/exchange", headers=auth, json=data)
         self.assertEqual((await exchange({"capabilities": ["zhihu post"]})).status_code, 422)
-        self.assertEqual((await exchange({"capabilities": ["zhihu hot"]})).status_code, 200)
+        self.assertEqual((await exchange({"capabilities": ["zhihu hot"], "login_status": {"zhihu hot": "logged_in"}})).status_code, 200)
         grants = {"authorized": ["zhihu hot"]}
         sid = "device-" + UUID(device["id"]).hex + "-zhihu.hot"
         self.assertEqual((await self.create(self.a, sid)).status_code, 422)

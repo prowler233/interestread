@@ -181,6 +181,7 @@ class LocalItem(BaseModel):
 
 class DeviceExchange(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    login_status: dict[Capability, Literal["logged_in", "not_logged_in", "unknown", "error", "public"]] = Field(default_factory=dict, max_length=300)
     capabilities: list[Capability] | None = Field(default=None, max_length=300)
     job_id: UUID | None = None
     claim: UUID | None = None
@@ -284,6 +285,7 @@ class EventRefresh(BaseModel):
     run_id: UUID | None = None
 
 class RunRead(TracedRun):
+    task_title: str | None = None
     event_id: UUID | None = None
     task_type: ExecutionMode
     resolved_mode: ResolvedMode
@@ -303,6 +305,8 @@ class RunRead(TracedRun):
     dispatch_error: str | None
 
 class NewsRead(BaseModel):
+    event_id: UUID | None = None
+    purged_at: datetime | None = None
     id: UUID
     title: str
     url: str

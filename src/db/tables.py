@@ -127,6 +127,7 @@ class NewsItem(Base):
     last_run_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('processing_runs.id'), nullable=False)
     first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    purged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     __table_args__ = (
         CheckConstraint("filter_status IN ('kept','excluded','insufficient','failed')", name='ck_news_filter_status'),
@@ -429,6 +430,8 @@ user_devices = Table("user_devices", metadata,
     Column("user_id", Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True),
     Column("name", Text, nullable=False), Column("digest", Text, unique=True, nullable=False),
     Column("capabilities", JSONB, nullable=False), Column("authorized", JSONB, nullable=False),
+    Column("login_status", JSONB, nullable=False, server_default="{}"),
+    Column("checked_at", DateTime(timezone=True)),
     Column("seen_at", DateTime(timezone=True)))
 
 device_jobs = Table("device_jobs", metadata,

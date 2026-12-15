@@ -10,7 +10,8 @@ import {
 } from "@lucide/vue";
 import { api, login, adminPage, notify } from "./api";
 import Recovery from "./Recovery.vue";
-const forgot = ref(false);
+const forgot = ref(false),
+  localAdmin = ref(false);
 const opened = ref(false),
   register = ref(false),
   busy = ref(false),
@@ -18,9 +19,12 @@ const opened = ref(false),
 const username = ref(""),
   password = ref("");
 onMounted(async () => {
-  opened.value = (
-    await api<{ registration_enabled: boolean }>("/auth/options")
-  ).registration_enabled;
+  const options = await api<{
+    registration_enabled: boolean;
+    local_admin_test?: boolean;
+  }>("/auth/options");
+  opened.value = options.registration_enabled;
+  localAdmin.value = !!options.local_admin_test;
 });
 async function enter() {
   if (busy.value) return;
@@ -152,9 +156,11 @@ async function enter() {
         >
           忘记密码？
         </button>
-        <a :href="adminPage ? '/' : '/admin/login'">{{
-          adminPage ? "用户登录" : "管理员登录"
-        }}</a>
+        <a
+          v-if="adminPage || localAdmin"
+          :href="adminPage ? '/' : '/admin/login'"
+          >{{ adminPage ? "用户登录" : "管理员登录" }}</a
+        >
       </div>
     </form>
   </section>

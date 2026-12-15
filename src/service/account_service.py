@@ -101,15 +101,32 @@ async def login(sessions, credentials, ttl_seconds):
                                    user["password_hash"] if user else DUMMY_PASSWORD_HASH)
     if not valid or user is None or user["disabled_at"] is not None:
         raise InvalidSession
-    token = secrets.token_urlsafe(32)
+    return await issue_session(sessions, user, ttl_seconds)
+
+
+async def local_admin_session(sessions):
+    """仅供本机测试入口。没有唯一的有效管理员时，保留正常密码登录。"""
+    async with sessions() as session:
+        admins = (await session.execute(select(users).where(
+            users.c.is_admin.is_(True), users.c.disabled_at.is_(None)).limit(2))).mappings().all()
+    if len(admins) != 1:
+        raise InvalidSession
+    return await issue_session(sessions, admins[0], 1800, local=True)
+
+
+async def issue_session(sessions, user, ttl_seconds, *, local=False):
+    token = ("local-test." if local else "") + secrets.token_urlsafe(32)
     timestamp = now()
     expires = timestamp + timedelta(seconds=ttl_seconds)
     async with sessions.begin() as session:
         # 与账户停用并发时重新核对账户状态，再发放会话。
         active = (await session.execute(select(users).where(users.c.id == user["id"],
             users.c.disabled_at.is_(None), users.c.password_hash == user["password_hash"]).with_for_update())).first()
-        if active is None:
+        if active is None or (local and not active.is_admin):
             raise InvalidSession
+        if local:
+            from src.service.admin_service import audit
+            await audit(session, user["username"], user["username"], "local_test_login")
         await session.execute(delete(user_sessions).where(user_sessions.c.user_id == user["id"],
                                                          user_sessions.c.expires_at <= timestamp))
         await session.execute(insert(user_sessions).values(token_hash=token_digest(token), user_id=user["id"],
@@ -180,7 +197,19 @@ async def get_preferences(sessions, user_id: UUID):
     return UserPreferencesBody.model_validate(preferences or {})
 
 
+class InvalidSourceSelection(ValueError):
+    """不允许新增离线、未登录或未授权的个人设备能力。"""
+
+
 async def save_preferences(sessions, user_id: UUID, preferences: UserPreferencesBody):
+    selected = {key for key in preferences.source_ids or [] if key.startswith("device-")}
+    if selected:
+        from src.service.personal_source_service import directory, usable_keys, device_source
+        previous = await get_preferences(sessions, user_id)
+        _, devices = await directory(sessions, user_id)
+        allowed = {device_source(d, key).id for d in devices for key in usable_keys(d).intersection(d["authorized"])}
+        if selected - set(previous.source_ids or []) - allowed:
+            raise InvalidSourceSelection
     values = preferences.model_dump(mode="json", exclude_none=True)
     async with sessions.begin() as session:
         await session.execute(pg_insert(user_preferences).values(user_id=user_id, preferences=values,

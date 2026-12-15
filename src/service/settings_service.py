@@ -58,11 +58,14 @@ def build_user_settings(preferences, owner_id, personal=None):
     origins = {field: "user_preferences" if field in personal else "application_default"
                for field in ("default_task_type", "source_ids", "keyword", "notification_email")}
     from src.service.llm_service import model_catalog
+    from config.api_settings import RetentionSettings
+    agent = load_agent_settings()
     return UserSettingsRead(preferences=preferences, defaults=defaults, effective=effective, origins=origins,
         sources=sources, locations=LOCATIONS, server={
+            "retention": RetentionSettings().model_dump(), "platforms_enabled": crawl.platforms.enabled,
             "collection": crawl.model_dump(include={"enabled", "timeout", "retries", "concurrency", "interval"}),
             "search_limits": {"max_terms": filter_settings.search_max_terms, "max_chars": filter_settings.search_max_chars},
-            "agent_limits": load_agent_settings().effective_limits(), "llm": model_catalog()})
+            "agent_limits": agent.effective_limits(), "llm": {**model_catalog(), "default_provider": agent.ai.provider}})
 
 
 async def get_user_settings(sessions, owner_id):
@@ -71,7 +74,11 @@ async def get_user_settings(sessions, owner_id):
         from src.service.personal_source_service import directory
         personal = await directory(sessions, owner_id)
         result = await asyncio.to_thread(build_user_settings, preferences, owner_id, personal)
-        result.devices = [dict(row) for row in personal[1]]
+        from src.service.personal_source_service import usable_keys, device_source
+        result.devices = [dict(row, usable=sorted(usable_keys(row)) if result.server["collection"]["enabled"]
+                               and result.server["platforms_enabled"] else [],
+                               source_ids={k: device_source(row, k).id for k in row["capabilities"]})
+                          for row in personal[1]]
         result.feeds = [{"id": "feed-usr-" + row["id"].hex, "url": row["url"],
                                    "verified_at": row["verified_at"]} for row in personal[0]]
         from src.service.credential_service import list_credentials

@@ -22,6 +22,8 @@
 
 前提是已安装 uv，已准备服务端配置，PostgreSQL 和 Redis 可连接。前端首次构建或源码更新时需要 WSL 中的 Node.js 24 和 npm。启动器按需安装前端依赖并构建，等 API 完成数据库迁移并就绪后启动后台任务进程。它不会启停共享数据库、Redis 或可选的追踪容器。公网 HTTPS 部署仍使用独立进程管理。
 
+工作台可筛选进行中的任务。资讯详情默认用个人分析密钥识别事件，高级选项可手工指定规则。事件页按需刷新库内关联，展示时间线、来源分布与证据。资讯默认 30 天归档、90 天过期，按小时清理过期正文和摘要，保留事件与报告证据。
+
 [个人配置与全局配置清单](docs/configuration.md) 记录每个设置的归属、存储位置、修改方式、覆盖顺序和设备授权边界。
 
 ## Vue 个人工作台（分步部署）
@@ -47,6 +49,8 @@ uv run uvicorn src.main:app --host 127.0.0.1 --port 8000
 ### 自助找回与管理后台
 
 普通用户从 `/login` 登录或注册，在个人账户安全页 `/#security` 输入当前密码并用邮件验证码绑定恢复邮箱。通知邮箱不会自动成为恢复邮箱。忘记密码时在登录页输入用户名申请重置，使用 10 分钟内有效的一次性验证码设置新密码。未绑定时由服务器维护者核实身份后使用上述终端命令。部署前配置 SMTP 并开启 `SMTP_ENABLED=true`，在实际收件箱验证收信。
+
+仅在可信单机测试时设置 `API_LOCAL_ADMIN_TEST=true`，用 `./start` 启动后访问 `/admin`，自动登录唯一启用的管理员。独立测试会话有效期 30 分钟。本机程序也可能取得管理权限，禁止转发端口。正式部署设置 `API_LOCAL_ADMIN_TEST=false`、`API_PUBLIC_MODE=true`，普通登录页隐藏后台入口，管理员仍在 `/admin/login` 使用账户密码登录。
 
 管理员使用同一账户密码从 `/admin/login` 登录，访问 `/admin`。仅在服务器终端对已有账户运行 `uv run python -m src.manage grant-admin --username NAME --migrate` 授权，使用 `uv run python -m src.manage revoke-admin --username NAME` 撤权。角色变更会注销旧会话。后台可查看任务状态、账户和操作记录，调整普通用户并发与每日额度、停用或启用账户、强制退出、申请向已验证邮箱发送重置邮件。后台不展示用户密钥和调查正文。
 
@@ -565,7 +569,7 @@ uv run python -m src.local_worker --list
 uv run python -m src.local_worker http://127.0.0.1:8000
 ```
 
-Worker 从 PATH 或 nvm 目录寻找 OpenCLI，启动及每十分钟调用一次分页目录发现。刷新设备，展开设备名授权具体能力，再勾选 Workflow 来源。授权即时生效，Agent 可用已授权能力，取消 Workflow 勾选不会撤权。解绑立即撤销设备凭证。只支持只读 search 及 hot、trending、latest、top、hot-search、ranking 等列表，搜索需要包含关键词。执行前核对本机命令说明，额外必填参数或没有标题和链接的返回不适用。平台登录由本机维护，Worker 离线时不会回退服务器。设备回传校验任务归属、租约、版本与领取凭证。每次能力同步时清理过期超过一天的设备任务。
+Worker 从 PATH 或 nvm 目录寻找 OpenCLI，启动及每十分钟调用一次分页目录发现。每 90 秒同步登录状态，执行前复查。展开设备，在同一行授权并勾选 Workflow。未登录、离线、检查失败或状态未知时禁用。缺少登录适配器时只开放明确不依赖浏览器的只读命令，仍可能受平台访问限制。授权即时生效，Agent 可用已授权能力，取消 Workflow 勾选不会撤权。解绑立即撤销设备凭证。只支持只读 search 及 hot、trending、latest、top、hot-search、ranking 等列表，搜索需要包含关键词。执行前核对本机命令说明，额外必填参数或没有标题和链接的返回不适用。平台登录由本机维护，Worker 离线时不会回退服务器。设备回传校验任务归属、租约、版本与领取凭证。每次能力同步时清理过期超过一天的设备任务。
 
 登录后先查看 `GET /api/me/settings`：`preferences` 是数据库个人配置，`defaults` 是固定的应用中性初值，`effective` 是个人值与中性初值合并后的设置；`origins` 标记 user_preferences 或 application_default，不再指向个人配置文件。`sources` 展示选中、启用和授权状态，`locations` 说明修改入口。`server` 只返回安全执行限制摘要，不返回连接密钥、请求头、平台命令或提示词正文。此接口仅接受用户会话，新增代码后需重启未自动重载的 API 进程。
 
@@ -620,7 +624,7 @@ Worker 从 PATH 或 nvm 目录寻找 OpenCLI，启动及每十分钟调用一次
 
 个人偏好在创建任务时生效：`default_task_type` 决定缺省模式，`source_ids` 和 `keyword` 只作用于 Workflow；Agent 使用当前全部允许来源。请求显式字段优先；null 或未设置字段采用应用中性初值，空关键词表示不筛词，空来源表示未选择。通知邮箱只供本人查询/修改，不进入采集或分析快照。既有任务按原配置与提示词快照恢复，重复 run_id 不改变原任务，跨用户不复用。
 
-服务器 OpenCLI 可能使用私有浏览器登录态。在设备绑定与来源授权完成前，普通用户的 Workflow 和 Agent 均不开放服务器 OpenCLI，仅可使用启用的 NewsNow 与 Feed 来源；个人配置不能解除这一限制。系统范围保留服务端受控采集能力。
+服务器 OpenCLI 可能使用私有浏览器登录态。个人任务只使用本人已绑定设备上已授权且可用的命令；个人配置不能解除这一限制。系统范围保留服务端受控采集能力。
 
 ### 全局文件与个人数据库的边界
 

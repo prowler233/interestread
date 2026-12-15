@@ -1,6 +1,7 @@
 """合并个人已验证的 Feed 和设备授权，不从订阅选择推断执行权限。"""
 import asyncio
 from uuid import UUID, uuid4
+from datetime import timedelta
 
 import httpx
 from sqlalchemy import delete, select, update
@@ -11,6 +12,15 @@ from src.db.database import now
 from src.db.tables import user_devices, user_feeds, user_preferences, users
 from src.news.parse import ParseStats, parse_source
 from src.news.public_feed import download_feed
+
+
+def usable_keys(device):
+    """掉线、旧客户端和过期状态均不能继续放行，保留用户原授权以便重新登录。"""
+    if (not device["seen_at"] or device["seen_at"] < now() - timedelta(minutes=2)
+            or not device["checked_at"] or device["checked_at"] < now() - timedelta(minutes=4)):
+        return set()
+    return {key for key in device["capabilities"]
+            if device["login_status"].get(key) in ("logged_in", "public")}
 
 
 def device_source(device, capability):
@@ -26,6 +36,7 @@ async def directory(sessions, owner):
         feeds = (await session.execute(select(user_feeds).where(user_feeds.c.user_id == owner)
             .order_by(user_feeds.c.verified_at))).mappings().all()
         devices = (await session.execute(select(user_devices.c.id, user_devices.c.name, user_devices.c.seen_at,
+            user_devices.c.login_status, user_devices.c.checked_at,
             user_devices.c.capabilities, user_devices.c.authorized).where(user_devices.c.user_id == owner)
             .order_by(user_devices.c.id))).mappings().all()
     return feeds, devices
@@ -36,8 +47,8 @@ def merge_directory(crawl, personal):
         return crawl
     feeds, devices = personal
     added = [RAJSource(id="feed-usr-" + row["id"].hex, name=row["name"], url=row["url"]) for row in feeds]
-    platforms = [device_source(device, key) for device in devices for key in device["authorized"]
-                 if key in device["capabilities"]]
+    platforms = [device_source(device, key) for device in devices for valid in [usable_keys(device)]
+                 for key in device["authorized"] if key in valid]
     merged = crawl.model_copy(update={
         "RAJ": crawl.RAJ.model_copy(update={"feeds": [*crawl.RAJ.feeds, *added]}),
         "platforms": crawl.platforms.model_copy(update={"sources": platforms, "web_read_hosts": []})})

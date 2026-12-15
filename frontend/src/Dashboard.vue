@@ -15,6 +15,7 @@ import {
 } from "@lucide/vue";
 import {
   api,
+  loadSettings,
   date,
   settings,
   notify,
@@ -26,6 +27,13 @@ import Modal from "./Modal.vue";
 import Pager from "./Pager.vue";
 
 type Run = {
+  task_title?: string;
+  summary: {
+    sources?: number;
+    filter?: { kept: number; excluded: number };
+    analyzed?: number;
+    reused?: number;
+  };
   run_id: string;
   event_id: string | null;
   task_type: string;
@@ -42,6 +50,7 @@ type Usage = {
   requests_per_minute: number;
   resets_at: string;
 };
+const activeOnly = ref(false);
 const usage = ref<Usage>(),
   runs = ref<Page<Run>>(),
   offset = ref(0),
@@ -56,6 +65,66 @@ const mode = ref(settings.value!.effective.default_task_type),
 const models = settings.value!.server.llm.providers.flatMap((p) =>
   p.models.map((m) => ({ provider: p.provider, model: m })),
 );
+const configured = (provider: string, purpose: string) =>
+  settings.value?.server.credentials.some(
+    (k) => k.provider === provider && k.purpose === purpose,
+  );
+const provider = computed(() =>
+  model.value
+    ? models[+model.value].provider
+    : settings.value?.server.llm.default_provider,
+);
+const hasAnalysis = computed(
+  () => provider.value && configured(provider.value, "analysis"),
+);
+const hasSearch = computed(
+  () =>
+    settings.value?.server.llm.search.enabled &&
+    configured(settings.value.server.llm.search.provider, "search"),
+);
+const keywords = ref("");
+const chosen = computed(
+  () =>
+    settings.value?.sources.filter(
+      (s) =>
+        s.enabled &&
+        s.authorized &&
+        !s.unavailable_reason &&
+        settings.value?.effective.source_ids.includes(s.id),
+    ) ?? [],
+);
+const needsQuery = computed(() =>
+  chosen.value.some((s) => s.channel === "opencli" && s.id.endsWith(".search")),
+);
+const unavailable = computed(
+  () =>
+    (settings.value?.effective.source_ids.length ?? 0) - chosen.value.length,
+);
+const limited = computed(
+  () =>
+    usage.value &&
+    (usage.value.active >= usage.value.active_limit ||
+      usage.value.today >= usage.value.daily_limit),
+);
+const blocked = computed(
+  () =>
+    busy.value ||
+    limited.value ||
+    (mode.value === "agent"
+      ? !question.value.trim() || !hasAnalysis.value
+      : !chosen.value.length || (needsQuery.value && !keywords.value.trim())),
+);
+async function newTask() {
+  if (busy.value) return;
+  busy.value = true;
+  try {
+    await loadSettings();
+    keywords.value = settings.value!.effective.keyword.include.join("\n");
+    creating.value = true;
+  } finally {
+    busy.value = false;
+  }
+}
 const errors = ref<
   { stage: string; error_type: string; reason: string; occurred_at: string }[]
 >([]);
@@ -102,7 +171,14 @@ async function refresh(start = offset.value) {
   try {
     const [u, list] = await Promise.all([
       api<Usage>("/me/usage"),
-      api<Page<Run>>("/runs?limit=" + size + "&offset=" + start),
+      api<Page<Run>>(
+        "/runs?limit=" +
+          size +
+          "&offset=" +
+          start +
+          "&active_only=" +
+          activeOnly.value,
+      ),
     ]);
     usage.value = u;
     runs.value = list;
@@ -111,13 +187,28 @@ async function refresh(start = offset.value) {
     loading.value = false;
   }
 }
+async function toggleActive() {
+  if (loading.value) return;
+  activeOnly.value = !activeOnly.value;
+  await refresh(0);
+}
 async function create() {
-  if (busy.value) return;
+  if (blocked.value) return;
   busy.value = true;
   try {
     const body =
       mode.value === "workflow"
-        ? { task_type: "workflow" }
+        ? {
+            task_type: "workflow",
+            source_ids: chosen.value.map((s) => s.id),
+            keyword: {
+              include: keywords.value
+                .split(/\r?\n/)
+                .map((t) => t.trim())
+                .filter(Boolean),
+              exclude: settings.value!.effective.keyword.exclude,
+            },
+          }
         : {
             task_type: "agent",
             question: question.value.trim(),
@@ -163,7 +254,7 @@ onMounted(async () => {
   timer = window.setInterval(() => {
     if (
       !document.hidden &&
-      usage.value?.active &&
+      (usage.value?.active || (activeOnly.value && runs.value?.total)) &&
       !selected.value &&
       !creating.value
     )
@@ -177,10 +268,10 @@ onUnmounted(() => clearInterval(timer));
 <template>
   <div class="row heading">
     <h2>工作台</h2>
-    <button id="new" @click="creating = true"><Plus />新建任务</button>
+    <button id="new" @click="newTask" :disabled="busy"><Plus />新建任务</button>
   </div>
   <div class="metrics">
-    <article class="card" v-for="m in metrics" :key="m.title">
+    <article class="card" v-for="(m, i) in metrics" :key="m.title">
       <div class="row">
         <span>{{ m.title }}</span><component :is="m.icon" />
       </div>
@@ -200,12 +291,22 @@ onUnmounted(() => clearInterval(timer));
         </svg>
       </div>
       <small>{{ m.note }}</small>
+      <button
+        v-if="i === 0"
+        class="link"
+        :disabled="loading"
+        :aria-pressed="activeOnly"
+        @click="toggleActive"
+      >
+        {{ activeOnly ? "显示全部任务" : "查看进行中任务" }} →
+      </button>
     </article>
   </div>
   <div class="card">
     <div class="row">
       <h3>
-        任务记录 <em>{{ runs?.total }}</em>
+        {{ activeOnly ? "排队及执行中" : "任务记录" }}
+        <em>{{ runs?.total }}</em>
       </h3>
       <button id="reload" class="soft" :disabled="loading" @click="refresh()">
         <RefreshCw />刷新
@@ -213,11 +314,16 @@ onUnmounted(() => clearInterval(timer));
     </div>
     <div id="runs">
       <div v-if="!runs" class="empty">读取中…</div>
+      <div v-else-if="!runs.total && activeOnly" class="empty">
+        当前没有进行中的任务。<button class="link" @click="toggleActive">
+          查看全部
+        </button>
+      </div>
       <div v-else-if="!runs.total" class="empty">
         <Inbox />
         <h3>还没有任务</h3>
         <p>输入一个调查问题，或选择资讯来源开始采集。</p>
-        <button class="soft" @click="creating = true">
+        <button class="soft" @click="newTask" :disabled="busy">
           创建首个任务 <ArrowUpRight />
         </button>
       </div>
@@ -239,7 +345,18 @@ onUnmounted(() => clearInterval(timer));
                 : run.task_type === "agent"
                   ? "Agent 调查"
                   : "Workflow 采集"
-            }}<small>{{ run.run_id.slice(0, 8) }}</small></span
+            }}<small class="task-name" :title="run.task_title || run.run_id">{{
+              run.task_title ||
+              (run.summary.filter
+                ? "保留 " +
+                  run.summary.filter.kept +
+                  " 条 · " +
+                  run.summary.sources +
+                  " 个来源"
+                : run.event_id && run.summary.analyzed !== undefined
+                  ? "新增分析 " + run.summary.analyzed + " 条"
+                  : run.run_id.slice(0, 8))
+            }}</small></span
           >
         </button>
         <time>{{ date(run.started_at) }}</time><b
@@ -275,18 +392,31 @@ onUnmounted(() => clearInterval(timer));
   </div>
   <Modal v-if="creating" title="新建任务" @close="creating = false">
     <form id="task" @submit.prevent="create">
-      <label
-        >执行方式<select id="mode" v-model="mode">
-          <option value="agent">Agent 调查</option>
-          <option value="workflow">Workflow 采集</option>
-        </select></label
-      >
+      <div class="modes" role="group" aria-label="选择任务类型">
+        <button
+          type="button"
+          :aria-pressed="mode === 'agent'"
+          @click="mode = 'agent'"
+        >
+          <Bot />Agent 调查<small>围绕一个问题找证据并生成报告</small>
+        </button>
+        <button
+          type="button"
+          :aria-pressed="mode === 'workflow'"
+          @click="mode = 'workflow'"
+        >
+          <Layers />Workflow 采集<small>拉取选定来源，按关键词筛选入库</small>
+        </button>
+      </div>
       <template v-if="mode === 'agent'">
         <label
           >分析服务商 / 模型<select id="model" v-model="model">
-            <option value="">服务端默认模型</option>
+            <option value="">
+              默认模型 · {{ settings?.server.llm.default_provider }}
+            </option>
             <option v-for="(m, i) in models" :key="i" :value="String(i)">
-              {{ m.provider }} / {{ m.model }}
+              {{ m.provider }} / {{ m.model
+              }}{{ configured(m.provider, "analysis") ? "" : " · 未配密钥" }}
             </option>
           </select></label
         >
@@ -297,33 +427,78 @@ onUnmounted(() => clearInterval(timer));
             rows="5"
             maxlength="4000"
             v-model="question"
-            placeholder="描述事件、时间范围和你希望核实的问题"
+            placeholder="例如，过去一周有哪些关于固态电池量产的新进展？请区分企业公告和媒体推测。"
+            @keydown.ctrl.enter.prevent="create"
+            @keydown.meta.enter.prevent="create"
           ></textarea>
         </label>
-        <p>
-          使用个人分析密钥。全网搜索需单独配置<a href="#keys">搜索密钥</a>。
+        <small>{{ question.length }} / 4000 · Ctrl + Enter 提交</small>
+        <p v-if="!hasAnalysis" class="alert">
+          请先配置
+          <a href="#keys">{{ provider }} 分析密钥</a>，或切换到已配置的模型。
+        </p>
+        <p v-else>
+          调查可使用全部已授权来源。{{
+            hasSearch
+              ? "全网搜索已配置。"
+              : "全网搜索未启用，可使用已授权的其他来源。"
+          }}
         </p>
       </template>
-      <p v-else>
-        已选择 <a href="#sources">{{ settings?.effective.source_ids.length }} 个信息源</a>，使用<a
-          href="#preferences"
-          >个人设置</a
-        >中保存的关键词。
-      </p>
-      <button
-        :disabled="
-          busy ||
-          (mode === 'agent'
-            ? !question.trim()
-            : !settings?.effective.source_ids.length)
-        "
-      >
-        提交任务
+      <template v-else>
+        <div class="row">
+          <strong>本次采集 · {{ chosen.length }} 个来源</strong
+          ><a href="#sources">管理信息源 →</a>
+        </div>
+        <p v-if="!chosen.length" class="alert">请先选择可用的信息源。</p>
+        <details v-else>
+          <summary>
+            {{
+              chosen
+                .slice(0, 3)
+                .map((s) => s.name)
+                .join("、")
+            }}{{ chosen.length > 3 ? " 等 · 展开查看" : "" }}
+          </summary>
+          <p>{{ chosen.map((s) => s.name).join("、") }}</p>
+        </details>
+        <p v-if="unavailable > 0">
+          {{ unavailable }} 项暂不可用，本次将跳过。可在信息源查看设备状态。
+        </p>
+        <label
+          >本次包含关键词<textarea
+            rows="3"
+            v-model="keywords"
+            :required="needsQuery"
+            placeholder="每行一个，留空保留全部"
+          />
+        </label>
+        <small
+          >{{
+            needsQuery ? "已选 OpenCLI 搜索，至少填写一个关键词。" : ""
+          }}本次修改不覆盖个人设置。排除词沿用<a href="#preferences">个人设置</a
+          >。</small
+        >
+      </template>
+      <p v-if="limited" class="alert">已达到并发或今日额度上限，请稍后再试。</p>
+      <button :disabled="blocked">
+        {{ busy ? "提交中…" : mode === "agent" ? "开始调查" : "开始采集" }}
       </button>
     </form>
   </Modal>
   <Modal v-if="selected" title="任务详情" @close="selected = undefined">
     <p>{{ states[selected.status] }} · {{ date(selected.started_at) }}</p>
+    <div v-if="selected.summary.filter" class="card">
+      <strong>保留 {{ selected.summary.filter.kept }} 条资讯</strong>
+      <p>
+        {{ selected.summary.sources }} 个来源 · 排除
+        {{ selected.summary.filter.excluded }} 条
+      </p>
+      <a href="#news">查看资讯库 →</a>
+    </div>
+    <a v-if="selected.event_id" :href="'#events/' + selected.event_id"
+      >查看追踪进展 →</a
+    >
     <small>任务 ID</small><code>{{ selected.run_id }}</code>
     <small>Trace ID</small><code>{{ selected.trace_id }}</code>
     <div v-for="e in errors" :key="e.occurred_at" class="alert">
@@ -346,3 +521,46 @@ onUnmounted(() => clearInterval(timer));
     </button>
   </Modal>
 </template>
+<style scoped>
+.modes {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
+}
+.modes button {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  white-space: normal;
+  text-align: left;
+  justify-items: start;
+  background: #f5f6fa;
+  border: 1px solid #dae0ed;
+  color: inherit;
+  padding: 16px;
+  line-height: 1.5;
+}
+.modes button[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: #f0efff;
+}
+.modes small {
+  grid-column: 1/-1;
+  font-weight: 400;
+}
+.task-name {
+  max-width: 220px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: block;
+}
+summary {
+  cursor: pointer;
+}
+@media (max-width: 520px) {
+  .modes {
+    grid-template-columns: 1fr;
+  }
+}
+</style>

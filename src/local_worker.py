@@ -48,10 +48,53 @@ async def discover(settings):
     raise ValueError("OpenCLI 目录分页异常")
 
 
+async def login_states(settings, capabilities, public_cache=None):
+    """只传递状态枚举，绝不上传 OpenCLI 返回的身份、错误详情或登录材料。"""
+    states = dict.fromkeys(capabilities, "unknown")
+    if not capabilities:
+        return states
+    sites = sorted({key.split()[0] for key in capabilities})
+    try:
+        result = json.loads(await _run_opencli(settings, "auth", "status", "--site", ",".join(sites),
+            "--timeout", "4", "--concurrency", "5", "-f", "json"))
+        if result.get("ok") is not True or not isinstance(result.get("data"), list):
+            return states
+        statuses = {row["site"]: row["status"].replace("-", "_") for row in result["data"]}
+    except (OSError, ValueError, TimeoutError, AttributeError, KeyError, TypeError):
+        return dict.fromkeys(capabilities, "error")
+    # 没有登录适配器时，只开放命令元数据明确标为不依赖浏览器的只读能力。
+    cache = public_cache if public_cache is not None else {}
+    gate = asyncio.Semaphore(4)
+
+    async def inspect_site(site):
+        if site in statuses or site in cache:
+            return
+        try:
+            async with gate:
+                spec = json.loads(await _run_opencli(settings, site, "--help", "-f", "json"))
+            if spec.get("site") == site:
+                cache[site] = {site + " " + row["name"] for row in spec["commands"]
+                               if row.get("browser") is False and row.get("access") == "read"}
+        except (OSError, ValueError, TimeoutError, AttributeError, KeyError, TypeError):
+            return
+
+    await asyncio.gather(*(inspect_site(site) for site in sites))
+    for key in capabilities:
+        site = key.split()[0]
+        value = statuses.get(site)
+        if value in ("logged_in", "not_logged_in", "error", "unknown"):
+            states[key] = value
+        elif site not in statuses and key in cache.get(site, set()):
+            states[key] = "public"
+    return states
+
+
 async def execute(settings, allowed, task):
     key = task["capability"]
     if key not in allowed:
         raise ValueError("本机没有此只读能力")
+    if (await login_states(settings, [key]))[key] not in ("logged_in", "public"):
+        raise ValueError("平台登录状态不可用")
     site, command = key.split()
     spec = json.loads(await _run_opencli(settings, site, command, "--help", "-f", "json"))
     if (spec.get("access") != "read" or spec.get("site") != site or spec.get("name") != command
@@ -118,7 +161,8 @@ async def run(server, list_only=False, *, token_stdin=False):
             result.raise_for_status()
             return result.json()
 
-        next_sync = 0
+        next_sync = next_check = 0
+        public_cache = {}
         pending = None
         while True:
             try:
@@ -128,9 +172,15 @@ async def run(server, list_only=False, *, token_stdin=False):
                 if time.monotonic() >= next_sync:
                     if next_sync:
                         allowed = await discover(settings)
-                    await exchange(capabilities=allowed)
-                    print(f"已同步 {len(allowed)} 个只读候选能力，请在信息源页面授权")
+                    public_cache.clear()
                     next_sync = time.monotonic() + 600
+                    next_check = 0
+                if time.monotonic() >= next_check:
+                    states = await login_states(settings, allowed, public_cache)
+                    await exchange(capabilities=allowed, login_status=states)
+                    available = sum(s in ("logged_in", "public") for s in states.values())
+                    print(f"已同步 {len(allowed)} 项能力，登录状态允许 {available} 项")
+                    next_check = time.monotonic() + 90
                 job = await exchange()
                 if not job:
                     await asyncio.sleep(2)
@@ -139,6 +189,7 @@ async def run(server, list_only=False, *, token_stdin=False):
                 try:
                     pending.update(items=await execute(settings, allowed, job), ok=True)
                 except Exception as exc:
+                    next_check = 0
                     print("采集失败", type(exc).__name__)
                     pending.update(items=[], ok=False)
             except (httpx.TransportError, httpx.HTTPStatusError, OSError, ValueError, TimeoutError) as exc:

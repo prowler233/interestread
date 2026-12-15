@@ -14,7 +14,7 @@ from config.crawl_settings import CrawlSettings
 from src.db.database import guard, now
 from src.db.tables import device_jobs as jobs, processing_runs as runs, user_devices as devices, users
 from src.service.account_service import token_digest
-from src.service.personal_source_service import device_source, prune
+from src.service.personal_source_service import device_source, prune, usable_keys
 
 _execution = ContextVar("local_collection")
 
@@ -45,7 +45,7 @@ async def set_caps(session, device, found, granted):
     uid = device["id"]
     await session.execute(update(devices).where(devices.c.id == uid).values(
         capabilities=list(dict.fromkeys(found)), authorized=granted))
-    await session.execute(delete(jobs).where(jobs.c.device_id == uid, jobs.c.capability.not_in(granted)))
+    await session.execute(delete(jobs).where(jobs.c.device_id == uid, jobs.c.capability.not_in(usable_keys(device).intersection(granted))))
     await prune(session, device["user_id"], f"device-{uid.hex}-",
                 {device_source(device, key).id for key in granted})
 
@@ -56,6 +56,8 @@ async def authorize(sessions, owner, uid, keys):
             devices.c.id == uid).with_for_update())).mappings().one_or_none()
         if not device or not set(keys) <= set(device["capabilities"]):
             raise ValueError("设备或能力不可用")
+        if set(keys) - set(device["authorized"]) - usable_keys(device):
+            raise ValueError("平台未登录、状态不可确认或设备离线，请登录后等待同步")
         await set_caps(session, device, device["capabilities"], keys)
 
 
@@ -73,13 +75,18 @@ async def exchange(sessions, token, body):
         if body.capabilities is not None:
             await session.execute(delete(jobs).where(jobs.c.device_id == uid,
                 jobs.c.expires_at < now() - timedelta(days=1)))
+            statuses = {key: body.login_status.get(key, "unknown") for key in body.capabilities}
+            stamp = now()
+            await session.execute(update(devices).where(devices.c.id == uid).values(
+                login_status=statuses, checked_at=stamp, seen_at=stamp))
+            device = dict(device, login_status=statuses, checked_at=stamp, seen_at=stamp, capabilities=body.capabilities)
             await set_caps(session, device, body.capabilities, device["authorized"])
             return {}
         valid = select(jobs).join(runs).where(jobs.c.device_id == uid,
             runs.c.owner_id == device["user_id"], runs.c.status == "running",
             jobs.c.version == runs.c.execution_version, runs.c.lease_expires_at > now(),
             jobs.c.expires_at > now(), jobs.c.result.is_(None),
-            jobs.c.capability.in_(device["authorized"])).with_for_update(skip_locked=True)
+            jobs.c.capability.in_(usable_keys(device).intersection(device["authorized"]))).with_for_update(skip_locked=True)
         if body.job_id:
             valid = valid.where(jobs.c.id == body.job_id, jobs.c.claim == body.claim)
         else:
@@ -111,7 +118,8 @@ async def request_local(settings, source):
         run = await guard(session, run_id, version)
         device = (await session.execute(select(devices).where(devices.c.id == uid,
             devices.c.user_id == run["owner_id"]))).mappings().one_or_none()
-        if not device or capability not in device["authorized"] or source.id != device_source(device, capability).id:
+        if (not device or capability not in device["authorized"] or capability not in usable_keys(device)
+                or source.id != device_source(device, capability).id):
             raise ValueError("设备未授权")
         row = (await session.execute(select(jobs).where(jobs.c.run_id == run_id,
             jobs.c.key == key))).mappings().one_or_none()

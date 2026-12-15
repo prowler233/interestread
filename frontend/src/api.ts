@@ -18,6 +18,10 @@ export type Settings = {
     id: string;
     name: string;
     capabilities: string[];
+    login_status: Record<string, string>;
+    checked_at: string | null;
+    usable: string[];
+    source_ids: Record<string, string>;
     authorized: string[];
     seen_at: string | null;
   }[];
@@ -31,8 +35,15 @@ export type Settings = {
     unavailable_reason: string | null;
   }[];
   server: {
+    retention: {
+      archive_days: number;
+      expire_days: number;
+      cleanup_enabled: boolean;
+    };
+    platforms_enabled: boolean;
     credentials: Key[];
     llm: {
+      default_provider: string;
       providers: { provider: string; models: string[] }[];
       search: { provider: string; enabled: boolean };
     };
@@ -56,17 +67,24 @@ export function notify(text: string, error = false) {
   notice.value = { text, error };
   hide = window.setTimeout(() => (notice.value.text = ""), 5500);
 }
+let localPanel = false;
+export function enterLocalPanel() {
+  localPanel = true;
+}
 const channel =
   "BroadcastChannel" in window
     ? new BroadcastChannel("interestread-session")
     : null;
-if (channel) channel.onmessage = () => location.replace("/");
+if (channel)
+  channel.onmessage = (e) => {
+    if ((e.data === "local-admin") === localPanel) location.replace("/");
+  };
 window.addEventListener("pageshow", (e) => {
   if (e.persisted) location.reload();
 });
 export function signedOut() {
-  channel?.postMessage("changed");
-  location.replace(adminPage ? "/admin/login" : "/");
+  channel?.postMessage(localPanel ? "local-admin" : "changed");
+  location.replace(adminPage && !localPanel ? "/admin/login" : "/");
 }
 export class HttpError extends Error {
   constructor(
@@ -78,6 +96,7 @@ export class HttpError extends Error {
 }
 async function request(path: string, method: string, data?: unknown) {
   const headers: Record<string, string> = { "X-InterestRead": "web" };
+  if (adminPage) headers["X-InterestRead-Admin"] = "test";
   if (data) headers["Content-Type"] = "application/json";
   const response = await fetch("/api" + path, {
     method,

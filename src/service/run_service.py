@@ -222,6 +222,7 @@ def _run_query():
         processing_errors.c.run_id == processing_runs.c.id).correlate(processing_runs).scalar_subquery()
     return select(
         processing_runs, count.label("error_count"),
+        func.left(processing_runs.c.config_snapshot["analysis"]["question"].astext, 96).label("task_title"),
         case((processing_runs.c.config_snapshot["kind"].astext == "event_refresh",
               processing_runs.c.config_snapshot["event_id"].astext)).label("event_id"),
         func.coalesce(processing_runs.c.config_snapshot["execution"]["task_type"].astext,
@@ -259,8 +260,10 @@ async def get_run_execution(sessions, run_id):
         return (await session.execute(query)).mappings().one_or_none()
 
 
-async def list_run_records(sessions, *, status, limit, offset, owner_id=None):
+async def list_run_records(sessions, *, status, limit, offset, owner_id=None, active_only=False):
     conditions = [processing_runs.c.owner_id == owner_id]
+    if active_only:
+        conditions.append(processing_runs.c.status.in_(("queued", "running")))
     if status is not None:
         conditions.append(processing_runs.c.status == status)
     query = _run_query().where(*conditions).order_by(processing_runs.c.started_at.desc(), processing_runs.c.id)

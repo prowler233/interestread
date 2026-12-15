@@ -1,5 +1,6 @@
 """HTTP 接口。通过 schemas 校验请求和响应，处理认证、任务操作和资讯查询。"""
 import secrets
+import os
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -50,7 +51,27 @@ def cookie_name(request):
     return "__Host-ir_session" if request.app.state.api_settings.public_mode else "ir_session"
 
 
+def local_test(request):
+    """仅接受一键启动器绑定的回环端口，公网、反向代理和非本机地址一律关闭。"""
+    settings = request.app.state.api_settings
+    port = os.getenv("IR_LOOPBACK_TEST_PORT", "")
+    host = request.headers.get("host", "")
+    return bool(settings.local_admin_test and not settings.public_mode and port.isdecimal()
+                and request.client and request.client.host in ("127.0.0.1", "::1")
+                and host in {f"127.0.0.1:{port}", f"localhost:{port}"}
+                and request.url.scheme == "http"
+                and not any(h.startswith(("forwarded", "x-forwarded-", "x-real-ip")) for h in request.headers))
+
+
+def local_panel(request):
+    return (local_test(request) and request.headers.get("x-interestread-admin") == "test"
+            and request.headers.get("x-interestread") == "web"
+            and "authorization" not in request.headers)
+
+
 def web_token(request):
+    if local_panel(request) and request.cookies.get("ir_local_admin"):
+        return request.cookies["ir_local_admin"]
     # 浏览器内嵌同源只读报告时不能设置自定义请求头，仍只接受本人会话。
     if (request.scope["endpoint"] is preview_report and "authorization" not in request.headers
             and request.headers.get("sec-fetch-site") == "same-origin"
@@ -63,6 +84,10 @@ def web_token(request):
 
 
 async def user_session(request, token):
+    if token and token.startswith("local-test.") and (
+            not local_panel(request) or not (request.url.path.startswith("/api/admin/") or
+                request.url.path in {"/api/me", "/api/me/security", "/api/auth/logout"})):
+        raise account_service.InvalidSession
     identity = await account_service.authenticate_session(request.app.state.sessions, token)
     # 用户即使耗尽额度或 Redis 离线，仍可撤销当前会话。
     if request.scope["endpoint"] is not logout_account:
@@ -72,7 +97,34 @@ async def user_session(request, token):
 
 @account_router.get("/auth/options")
 async def auth_options(request: Request):
-    return {"registration_enabled": admin_service.registration_enabled(request.app.state.api_settings)}
+    options = {"registration_enabled": admin_service.registration_enabled(request.app.state.api_settings)}
+    if local_test(request):
+        options["local_admin_test"] = True
+    return options
+
+
+@account_router.post("/auth/local-admin", status_code=204)
+async def local_admin(request: Request):
+    if (not local_panel(request) or request.headers.get("origin") != f"http://{request.headers['host']}"
+            or request.headers.get("sec-fetch-site", "same-origin") != "same-origin"):
+        raise HTTPException(404, "入口不可用")
+    await limit_service.check_rate("local-admin", request.client.host, 20)
+    token = request.cookies.get("ir_local_admin", "")
+    if token.startswith("local-test."):
+        try:
+            identity = await account_service.authenticate_session(request.app.state.sessions, token)
+        except account_service.InvalidSession:
+            pass
+        else:
+            if identity.is_admin:
+                return Response(status_code=204, headers={"Cache-Control": "no-store"})
+    try:
+        result = await account_service.local_admin_session(request.app.state.sessions)
+    except account_service.InvalidSession:
+        raise HTTPException(409, "需要唯一启用的管理员，请使用密码登录") from None
+    response = Response(status_code=204, headers={"Cache-Control": "no-store"})
+    response.set_cookie("ir_local_admin", result["access_token"], httponly=True, samesite="strict", max_age=1800)
+    return response
 
 
 async def current_session(request: Request, response: Response,
@@ -221,6 +273,9 @@ async def web_login(request: Request, response: Response, body: AccountCredentia
 
 def signed_out(request):
     response = Response(status_code=204, headers={"Cache-Control": "no-store"})
+    if local_panel(request) and request.cookies.get("ir_local_admin"):
+        response.delete_cookie("ir_local_admin", httponly=True, samesite="strict")
+        return response
     response.delete_cookie(cookie_name(request), secure=request.app.state.api_settings.public_mode,
                            httponly=True, samesite="strict")
     return response
@@ -309,7 +364,10 @@ async def read_preferences(request: Request, identity: CurrentSession):
 
 @account_router.put("/me/preferences", response_model=UserPreferencesBody)
 async def replace_preferences(request: Request, body: UserPreferencesBody, identity: CurrentSession):
-    return await account_service.save_preferences(request.app.state.sessions, identity.user.id, body)
+    try:
+        return await account_service.save_preferences(request.app.state.sessions, identity.user.id, body)
+    except account_service.InvalidSourceSelection:
+        raise HTTPException(422, "所选设备能力不可用，请检查平台登录与授权") from None
 
 
 @account_router.get("/me/settings", response_model=UserSettingsRead)
@@ -406,8 +464,9 @@ async def create_run(request: Request, response: Response, body: RunCreate = Run
     return result
 
 @router.get("/runs", response_model=Page[RunRead], tags=["任务"])
-async def list_runs(request: Request, status: RunStatus | None = None, limit: Limit = 20, offset: Offset = 0):
-    page = await list_run_records(request.app.state.sessions, status=status, limit=limit, offset=offset,
+async def list_runs(request: Request, status: RunStatus | None = None, limit: Limit = 20, offset: Offset = 0,
+                    active_only: bool = False):
+    page = await list_run_records(request.app.state.sessions, status=status, limit=limit, offset=offset, active_only=active_only,
                                   owner_id=request.state.owner_id)
     for row in page["items"]:
         row["run_id"] = row["id"]
@@ -551,9 +610,10 @@ async def analysis_trace(request: Request, run_id: UUID,
 
 @router.get("/news", response_model=Page[NewsRead], tags=["资讯"])
 async def list_news(request: Request, status: FilterStatus | None = "kept", source_id: str | None = None,
+                    bucket: Literal["all", "active", "archived", "expired"] = "all",
                     q: Annotated[str | None, Query(min_length=1, max_length=200)] = None,
                     limit: Limit = 20, offset: Offset = 0):
-    return await list_news_records(request.app.state.sessions, status=status, source_id=source_id,
+    return await list_news_records(request.app.state.sessions, status=status, source_id=source_id, bucket=bucket,
                                    q=q, limit=limit, offset=offset, owner_id=request.state.owner_id)
 
 @router.get("/news/{news_item_id}", response_model=NewsRead, tags=["资讯"])
@@ -586,7 +646,10 @@ async def create_event(request: Request, response: Response, body: EventCreate):
         raise HTTPException(404, "资讯不存在") from None
     except RunNotFound:
         raise HTTPException(404, "任务不存在") from None
-    except (ValueError, OSError):
+    except (ValueError, OSError) as exc:
+        from src.service.credential_service import CredentialUnavailable
+        if isinstance(exc, (CredentialUnavailable, event_service.EventConflict)):
+            raise HTTPException(422, str(exc)) from None
         raise HTTPException(422, "事件参数或 AI 配置无效") from None
     response.headers["Location"] = f"/api/events/{event_id}"
     return {"event_id": event_id, **accepted(run_id, "queued").model_dump(),
