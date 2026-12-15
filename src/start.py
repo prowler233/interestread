@@ -99,13 +99,13 @@ def wait_api(url, children):
 
 
 def start_local_worker(launch, url):
-    """启动时自动发现本机能力，只有提供设备凭证才允许同步和领取任务。"""
+    """启动本机 Worker；没有 OpenCLI 时仍可执行 RSS/NewsNow 与 URL 读取。"""
     from src.local_worker import find_cli
 
-    if not find_cli():
-        print("当前环境未找到 OpenCLI，跳过本机采集。", flush=True)
-        return
-    print("检测到本机 OpenCLI，正在读取只读能力目录。", flush=True)
+    if find_cli():
+        print("检测到本机 OpenCLI，正在读取只读能力目录。", flush=True)
+    else:
+        print("未找到 OpenCLI，仍启动 Local Worker 执行普通网页和 RSS 采集。", flush=True)
     local = launch("Local Worker", "src.local_worker", url, "--token-stdin", stdin=subprocess.PIPE)
     try:
         with local.stdin as pipe:
@@ -172,7 +172,7 @@ def main():
             local = children.get("Local Worker")
             if local is not None and local.poll() is not None:
                 if local.returncode:
-                    print("本机 OpenCLI 已退出，其他服务继续运行。", flush=True)
+                    print("Local Worker 已退出，其他服务继续运行。", flush=True)
                 del children["Local Worker"]
             check_children(children)
             time.sleep(.5)

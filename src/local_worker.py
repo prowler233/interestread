@@ -9,12 +9,20 @@ import re
 import shutil
 import sys
 import time
+from datetime import datetime, UTC
 
 import httpx
 
-from config.crawl_settings import CrawlSettings
+from config.crawl_settings import CrawlSettings, NewsNowSource, RAJSource
+from src.news.page_fetch import fetch_http_resource, fetch_url_page, validate_public_url
 from src.news.collect import _run_opencli
+from src.news.parse import ParseStats, normalize_url, parse_source
 from src.schemas import DeviceExchange, LocalItem
+
+FETCH_URL_CAPABILITY = "fetch_url"
+HTTP_COLLECT_CAPABILITY = "http_collect"
+BUILTIN_CAPABILITIES = (FETCH_URL_CAPABILITY, HTTP_COLLECT_CAPABILITY)
+HTTP_SLOT_CONCURRENCY = 4
 
 
 def find_cli():
@@ -50,10 +58,11 @@ async def discover(settings):
 
 async def login_states(settings, capabilities, public_cache=None):
     """只传递状态枚举，绝不上传 OpenCLI 返回的身份、错误详情或登录材料。"""
-    states = dict.fromkeys(capabilities, "unknown")
-    if not capabilities:
+    states = {key: ("public" if key in BUILTIN_CAPABILITIES else "unknown") for key in capabilities}
+    platform_capabilities = [key for key in capabilities if key not in BUILTIN_CAPABILITIES]
+    if not platform_capabilities:
         return states
-    sites = sorted({key.split()[0] for key in capabilities})
+    sites = sorted({key.split()[0] for key in platform_capabilities})
     try:
         result = json.loads(await _run_opencli(settings, "auth", "status", "--site", ",".join(sites),
             "--timeout", "4", "--concurrency", "5", "-f", "json"))
@@ -61,7 +70,7 @@ async def login_states(settings, capabilities, public_cache=None):
             return states
         statuses = {row["site"]: row["status"].replace("-", "_") for row in result["data"]}
     except (OSError, ValueError, TimeoutError, AttributeError, KeyError, TypeError):
-        return dict.fromkeys(capabilities, "error")
+        return {**states, **{key: "error" for key in platform_capabilities}}
     # 没有登录适配器时，只开放命令元数据明确标为不依赖浏览器的只读能力。
     cache = public_cache if public_cache is not None else {}
     gate = asyncio.Semaphore(4)
@@ -79,7 +88,7 @@ async def login_states(settings, capabilities, public_cache=None):
             return
 
     await asyncio.gather(*(inspect_site(site) for site in sites))
-    for key in capabilities:
+    for key in platform_capabilities:
         site = key.split()[0]
         value = statuses.get(site)
         if value in ("logged_in", "not_logged_in", "error", "unknown"):
@@ -89,10 +98,120 @@ async def login_states(settings, capabilities, public_cache=None):
     return states
 
 
+async def fetch_url(url, *, settings=None, authorized=None):
+    """本机读取公开网页；执行前再次校验 URL/DNS/重定向并限制大小与类型。"""
+    settings = settings or CrawlSettings.model_construct()
+    target = httpx.URL(normalize_url(str(url)))
+    validate_public_url(target)
+    host_labels = set((target.host or "").lower().split("."))
+    browser_site = next((key.split()[0] for key in (authorized or [])
+                         if key not in BUILTIN_CAPABILITIES and " " in key
+                         and key.split()[0].lower() in host_labels), None)
+    if browser_site:
+        # 只有用户已明确授权的本地站点能力才复用本机 OpenCLI 登录态。
+        output = await _run_opencli(
+            settings, "web", "read", "--url", str(target), "--stdout", "true",
+            "--download-images", "false", "--frames", "none", "--site-session", "persistent",
+        )
+        header, separator, content = output.decode("utf-8", "replace").partition("\n\n---\n\n")
+        if separator and content.strip():
+            title = header.removeprefix("# ").strip() or str(target)
+            return LocalItem(title=title[:1000], url=str(target), author="", source_excerpt="",
+                             content=content.strip()[:500_000], published_at="").model_dump(mode="json")
+    page = await fetch_url_page(
+        url,
+        timeout=float(getattr(settings, "timeout", 15.0) or 15.0),
+        max_bytes=int(getattr(settings, "max_response_bytes", 2_000_000) or 2_000_000),
+        max_redirects=3,
+        user_agent=str(getattr(settings, "user_agent", "InterestRead/0.1") or "InterestRead/0.1"),
+    )
+    return LocalItem(
+        title=(page.get("title") or str(url))[:1000],
+        url=page.get("url") or url,
+        author=(page.get("author") or "")[:256],
+        source_excerpt=(page.get("source_excerpt") or "")[:4000],
+        content=page.get("content") or "",
+        published_at=(page.get("published_at") or "")[:80],
+    ).model_dump(mode="json")
+
+
+def _local_item_from_news(item):
+    """把本机解析的资讯转换为有界的设备回传模型。"""
+    def iso(value):
+        return value.isoformat() if isinstance(value, datetime) else ""
+    return LocalItem(
+        title=item.title[:1000], url=str(item.url),
+        author=(item.author or "")[:256], source_excerpt=item.source_excerpt[:4000],
+        content=item.content[:500_000], published_at=iso(item.published_at)[:80],
+        source_item_id=item.source_item_id, rank=item.rank, source_position=item.source_position,
+        source_updated_at=iso(item.source_updated_at)[:80],
+        version_summary=(item.version_summary or "")[:4000], observed_at=iso(item.observed_at)[:80],
+    ).model_dump(mode="json")
+
+
+async def collect_http_source(settings, descriptor):
+    """在本机执行 NewsNow/RSS/Atom 采集；解析和返回均为有界数据。"""
+    kind = descriptor.get("kind")
+    source_data = descriptor.get("source") or {}
+    timeout = float(getattr(settings, "timeout", 15.0) or 15.0)
+    max_bytes = int(getattr(settings, "max_response_bytes", 2_000_000) or 2_000_000)
+    user_agent = str(getattr(settings, "user_agent", "InterestRead/0.1") or "InterestRead/0.1")
+    stats = ParseStats()
+    if kind == "newsnow":
+        source = NewsNowSource.model_validate(source_data)
+        url = descriptor.get("url")
+        params = descriptor.get("params") or {"id": source.id}
+        headers = descriptor.get("headers") or {}
+        body, final_url, _ = await fetch_http_resource(
+            url, params=params, headers=headers, timeout=timeout, max_bytes=max_bytes,
+            user_agent=user_agent,
+        )
+        parsed = parse_source(source, body, final_url, stats=stats)
+    elif kind == "feed":
+        source = RAJSource.model_validate(source_data)
+        body, final_url, _ = await fetch_http_resource(
+            str(source.url), timeout=timeout, max_bytes=max_bytes, user_agent=user_agent,
+        )
+        parsed = parse_source(source, body, final_url or str(source.url), stats=stats)
+    else:
+        raise ValueError("不支持的 HTTP 来源类型")
+    return [_local_item_from_news(item) for item in parsed[:100]]
+
+
+async def execute_job(settings, allowed, task):
+    """执行已领取任务并返回待回传字段；HTTP 来源使用批量 items，URL 读取保持单条。"""
+    key = task["capability"]
+    if key not in allowed and not (key == HTTP_COLLECT_CAPABILITY and FETCH_URL_CAPABILITY in allowed):
+        raise ValueError("本机没有此只读能力")
+    if key == HTTP_COLLECT_CAPABILITY:
+        try:
+            descriptor = json.loads(task.get("query") or "")
+        except (TypeError, ValueError):
+            raise ValueError("本机 HTTP 采集任务无效") from None
+        if not isinstance(descriptor, dict):
+            raise ValueError("本机 HTTP 采集任务无效")
+        return {"items": await collect_http_source(settings, descriptor)}
+    return {"items": await execute(settings, allowed, task)}
+
+
 async def execute(settings, allowed, task):
     key = task["capability"]
-    if key not in allowed:
+    if key not in allowed and not (key == HTTP_COLLECT_CAPABILITY and FETCH_URL_CAPABILITY in allowed):
         raise ValueError("本机没有此只读能力")
+    if key == FETCH_URL_CAPABILITY:
+        url = task.get("url") or task.get("query")
+        if not url or len(str(url)) > 4096:
+            raise ValueError("本地 URL 读取目标无效")
+        return [await fetch_url(url, settings=settings, authorized=task.get("authorized"))]
+    if key == HTTP_COLLECT_CAPABILITY:
+        # 兼容直接调用 execute 的调用方；run 使用 execute_job 取得完整回传字段。
+        try:
+            descriptor = json.loads(task.get("query") or "")
+        except (TypeError, ValueError):
+            raise ValueError("本机 HTTP 采集任务无效") from None
+        if not isinstance(descriptor, dict):
+            raise ValueError("本机 HTTP 采集任务无效")
+        return await collect_http_source(settings, descriptor)
     if (await login_states(settings, [key]))[key] not in ("logged_in", "public"):
         raise ValueError("平台登录状态不可用")
     site, command = key.split()
@@ -136,14 +255,20 @@ async def execute(settings, allowed, task):
 
 
 async def run(server, list_only=False, *, token_stdin=False):
-    if not find_cli():
-        raise SystemExit("未找到 OpenCLI，请在安装它的终端启动 Worker")
     settings = CrawlSettings.model_construct()
-    allowed = await discover(settings)
+    has_cli = bool(find_cli())
+    allowed = await discover(settings) if has_cli else []
+    for capability in BUILTIN_CAPABILITIES:
+        if capability not in allowed:
+            allowed.append(capability)
     if list_only:
         print("\n".join(allowed))
         return
-    print(f"本机发现 {len(allowed)} 个 OpenCLI 只读候选能力。", flush=True)
+    if has_cli:
+        print(f"本机发现 {len(allowed) - len(BUILTIN_CAPABILITIES)} 个 OpenCLI 只读候选能力，"
+              "并启用本机 HTTP/Feed 采集和 URL 读取。", flush=True)
+    else:
+        print("未找到 OpenCLI，仍启用本机 HTTP/Feed 采集和 URL 读取能力。", flush=True)
     url = httpx.URL(server)
     if url.scheme != "https" and not (url.scheme == "http" and url.host in ("localhost", "127.0.0.1", "::1")):
         raise SystemExit("远程连接须使用 HTTPS")
@@ -152,7 +277,7 @@ async def run(server, list_only=False, *, token_stdin=False):
         print("未提供设备令牌，跳过设备同步与任务领取。")
         return
     async with httpx.AsyncClient(base_url=server, headers={"Authorization": "Bearer " + token},
-                                 trust_env=False, timeout=15) as client:
+                                 trust_env=False, timeout=20) as client:
         async def exchange(**kwargs):
             data = DeviceExchange(**kwargs).model_dump(mode="json", exclude_none=True)
             result = await client.post("/api/device/exchange", json=data)
@@ -161,40 +286,88 @@ async def run(server, list_only=False, *, token_stdin=False):
             result.raise_for_status()
             return result.json()
 
-        next_sync = next_check = 0
-        public_cache = {}
-        pending = None
-        while True:
-            try:
-                if pending:
-                    await exchange(**pending)
-                    pending = None
-                if time.monotonic() >= next_sync:
-                    if next_sync:
-                        allowed = await discover(settings)
-                    public_cache.clear()
-                    next_sync = time.monotonic() + 600
-                    next_check = 0
-                if time.monotonic() >= next_check:
-                    states = await login_states(settings, allowed, public_cache)
-                    await exchange(capabilities=allowed, login_status=states)
-                    available = sum(s in ("logged_in", "public") for s in states.values())
-                    print(f"已同步 {len(allowed)} 项能力，登录状态允许 {available} 项")
-                    next_check = time.monotonic() + 90
-                job = await exchange()
-                if not job:
-                    await asyncio.sleep(2)
-                    continue
-                pending = {"job_id": job["job_id"], "claim": job["claim"]}
+        state = {"allowed": allowed, "public_cache": {}, "force_check": False}
+        network_errors = (httpx.TransportError, httpx.HTTPStatusError, OSError, ValueError, TimeoutError)
+
+        async def sync_loop():
+            next_sync = next_check = 0
+            while True:
                 try:
-                    pending.update(items=await execute(settings, allowed, job), ok=True)
-                except Exception as exc:
-                    next_check = 0
-                    print("采集失败", type(exc).__name__)
-                    pending.update(items=[], ok=False)
-            except (httpx.TransportError, httpx.HTTPStatusError, OSError, ValueError, TimeoutError) as exc:
-                print("设备同步失败，稍后重试", type(exc).__name__)
-                await asyncio.sleep(5)
+                    if time.monotonic() >= next_sync:
+                        if next_sync and has_cli:
+                            try:
+                                discovered = await discover(settings)
+                            except Exception:
+                                discovered = []
+                            for capability in BUILTIN_CAPABILITIES:
+                                if capability not in discovered:
+                                    discovered.append(capability)
+                            state["allowed"] = discovered
+                        state["public_cache"].clear()
+                        next_sync = time.monotonic() + 600
+                        next_check = 0
+                    if time.monotonic() >= next_check or state["force_check"]:
+                        current = state["allowed"]
+                        states = await login_states(settings, current, state["public_cache"])
+                        await exchange(capabilities=current, login_status=states)
+                        available = sum(s in ("logged_in", "public") for s in states.values())
+                        print(f"已同步 {len(current)} 项能力，登录状态允许 {available} 项")
+                        next_check = time.monotonic() + 90
+                        state["force_check"] = False
+                except SystemExit:
+                    raise
+                except network_errors as exc:
+                    print("设备同步失败，稍后重试", type(exc).__name__)
+                    await asyncio.sleep(3)
+                await asyncio.sleep(0.5)
+
+        http_gate = asyncio.Semaphore(HTTP_SLOT_CONCURRENCY)
+        opencli_lock = asyncio.Lock()
+
+        async def slot(scope, builtin):
+            pending = None
+            while True:
+                try:
+                    if pending:
+                        await exchange(**pending)
+                        pending = None
+                    job = await exchange(claim_scope=scope)
+                    if not job:
+                        await asyncio.sleep(0.2)
+                        continue
+                    pending = {"job_id": job["job_id"], "claim": job["claim"]}
+                    if job.get("run_id"):
+                        pending["run_id"] = job["run_id"]
+                    if job.get("execution_version") is not None:
+                        pending["execution_version"] = job["execution_version"]
+                    capability = job.get("capability")
+                    if capability == FETCH_URL_CAPABILITY:
+                        pending["url"] = job.get("url") or job.get("query")
+                    try:
+                        if builtin:
+                            async with http_gate:
+                                outcome = await execute_job(settings, state["allowed"], job)
+                            pending.update(items=outcome.get("items", []), ok=True)
+                        else:
+                            # 单一 platform slot + 浏览器会话锁：OpenCLI 始终串行。
+                            async with opencli_lock:
+                                items = await execute(settings, state["allowed"], job)
+                            pending.update(items=items, ok=True)
+                    except Exception as exc:
+                        state["force_check"] = True
+                        print("采集失败", type(exc).__name__, flush=True)
+                        pending.update(items=[], ok=False, error_type=type(exc).__name__)
+                except SystemExit:
+                    raise
+                except network_errors as exc:
+                    print("设备同步失败，稍后重试", type(exc).__name__, flush=True)
+                    await asyncio.sleep(5)
+
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(sync_loop())
+            for _ in range(HTTP_SLOT_CONCURRENCY):
+                tasks.create_task(slot("builtin", True))
+            tasks.create_task(slot("platform", False))
 
 
 if __name__ == "__main__":

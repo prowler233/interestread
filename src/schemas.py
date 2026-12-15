@@ -167,7 +167,8 @@ class SettingLocation(BaseModel):
     edit_via: str
 
 
-Capability = Annotated[str, StringConstraints(pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62} (search|hot|trending|latest|top|hot-search|ranking)$")]
+Capability = Annotated[str, StringConstraints(
+    pattern=r"^(fetch_url|http_collect|[a-zA-Z0-9][a-zA-Z0-9_-]{0,62} (search|hot|trending|latest|top|hot-search|ranking))$")]
 
 
 class NamedSource(BaseModel):
@@ -189,9 +190,15 @@ class LocalItem(BaseModel):
     title: str = Field(min_length=1, max_length=1000)
     url: HttpUrl
     author: str = Field(default="", max_length=256)
-    source_excerpt: str = Field(default="", max_length=2000)
-    content: str = Field(default="", max_length=10000)
+    source_excerpt: str = Field(default="", max_length=4000)
+    content: str = Field(default="", max_length=500_000)
     published_at: str = Field(default="", max_length=80)
+    source_item_id: str | None = Field(default=None, max_length=256)
+    rank: int | None = None
+    source_position: int | None = None
+    source_updated_at: str = Field(default="", max_length=80)
+    version_summary: str = Field(default="", max_length=4000)
+    observed_at: str = Field(default="", max_length=80)
 
 
 class DeviceExchange(BaseModel):
@@ -202,6 +209,11 @@ class DeviceExchange(BaseModel):
     claim: UUID | None = None
     ok: bool = False
     items: list[LocalItem] = Field(default_factory=list, max_length=100)
+    run_id: UUID | None = None
+    execution_version: int | None = Field(default=None, ge=0)
+    url: HttpUrl | None = None
+    error_type: str | None = Field(default=None, max_length=80)
+    claim_scope: Literal["builtin", "platform"] | None = None
 
     @model_validator(mode="after")
     def valid_exchange(self):

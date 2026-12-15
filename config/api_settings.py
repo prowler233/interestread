@@ -42,7 +42,8 @@ class QueueSettings(BaseSettings):
     model_config = SettingsConfigDict(env_file=ENV_FILE, env_prefix="TASK_", extra="ignore", hide_input_in_errors=True)
     redis_url: SecretStr = Field(validation_alias="REDIS_URL")
     queue_name: str = Field(default="interetread", min_length=1, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
-    worker_concurrency: int = Field(default=1, ge=1)
+    # 初期三个 Celery 执行进程；每个进程内部用 asyncio 处理 I/O 并发。
+    worker_concurrency: int = Field(default=3, ge=1, le=64)
     poll_interval: float = Field(default=2, ge=0.1, le=60)
     redispatch_seconds: int = Field(default=30, ge=5, le=300)
     redispatch_max_seconds: int = Field(default=600, ge=5, le=86400)

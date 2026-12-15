@@ -18,7 +18,7 @@
 | 8000 端口已被其他应用占用 | `./start --port 8080` |
 | 强制重建前端 | `./start --build` |
 
-`./start` 默认检查当前 WSL/Linux 环境的 PATH 和 nvm 目录，发现 OpenCLI 后自动读取只读能力目录，未安装则跳过。无需另开终端。首次使用时在「信息源 → OpenCLI」绑定设备，将设备令牌输入启动终端。已绑定的设备使用之前保管的令牌即可。令牌不回显，不写入文件。直接回车或无交互终端时仅发现本机能力，不同步、不领取任务。授权后再保存 Workflow 选择。旧参数 `--opencli` 仍兼容。
+`./start` 默认检查当前 WSL/Linux 环境的 PATH 和 nvm 目录；发现 OpenCLI 后读取只读能力目录，未安装时仍启动 Local Worker，用于 NewsNow、RSS/Atom 和 URL 读取。无需另开终端。首次使用时在「信息源 → OpenCLI」绑定设备，将设备令牌输入启动终端；并授权 `http_collect` 或 `fetch_url` 非 AI 采集能力。已绑定的设备使用之前保管的令牌即可。令牌不回显，不写入文件。直接回车或无交互终端时仅发现本机能力，不同步、不领取任务。授权后再保存 Workflow 选择。旧参数 `--opencli` 仍兼容。
 
 前提是已安装 uv，已准备服务端配置，PostgreSQL 和 Redis 可连接。前端首次构建或源码更新时需要 WSL 中的 Node.js 24 和 npm。启动器按需安装前端依赖并构建，等 API 完成数据库迁移并就绪后启动后台任务进程。它不会启停共享数据库、Redis 或可选的追踪容器。公网 HTTPS 部署仍使用独立进程管理。
 
@@ -525,7 +525,7 @@ HookContext 带 run_id、analysis_session_id、执行权版本以及适用的 tu
 API_AUTH_ENABLED=true
 API_KEY=自行设置的访问密钥
 TASK_QUEUE_NAME=interetread
-TASK_WORKER_CONCURRENCY=1
+TASK_WORKER_CONCURRENCY=3
 TASK_POLL_INTERVAL=2
 TASK_REDISPATCH_SECONDS=30
 TASK_REDISPATCH_MAX_SECONDS=600
@@ -538,7 +538,7 @@ TASK_QUEUE_HIGH_WATERMARK=1000
 TASK_QUEUE_LOW_WATERMARK=500
 ```
 
-`TASK_WORKER_CONCURRENCY` 控制每个 Celery worker 同时执行的任务数，默认 1。修改后要重启 worker。
+`TASK_WORKER_CONCURRENCY` 控制每个 Celery worker 同时执行的任务数，默认 3（三个执行进程）。每个进程内部用 asyncio 做有界 I/O 并发；Celery prefork 下 asyncio.run 不会让一个进程同时推进多个独立 Celery 任务，设备等待有界并可经 Outbox/Reconciler 重投。修改后要重启 worker。
 
 启用后，任务、资讯、事件及分析追踪接口必须带 Bearer 凭据：用户登录令牌进入该用户的个人范围，共享 API_KEY 仅进入系统范围；共享密钥不能读取个人数据。Swagger 中使用 Authorize 输入相应凭据。下述个人账户接口只接受用户会话。
 /docs、OpenAPI 模式说明及健康检查不要求密钥，不包含运行配置或凭据。
@@ -663,7 +663,7 @@ TASK_DISPATCH_RATE_PER_SECOND 限制同一队列所有 Dispatcher 的总投递�
 重复投递只允许一个执行者持有有效执行权，已经提交结果的任务不会再次采集或入库。
 
 恢复沿用原业务配置快照；Agent 同时沿用其提示词快照，连接凭据重新读取服务器设置。仍需保持当前服务器采集配置可读取。
-本轮未最终提交的正常数据仍在内存，中断恢复时重新采集筛选；已保存错误继续保留。
+流式流程中已经提交的入选批次保留；尚未刷入内存队列的数据中断后重新采集。同一 run 重试按 `run_id + news_item_id` 幂等更新观察，已保存错误继续保留。
 已提交的 success、partial、failed 以及 cancelled 任务不重新处理；重新采集或重筛使用新 run_id。
 取消会先持久化状态并撤销执行权，正在等待的外部请求不保证瞬间结束；检查执行权后停止，最终提交会被拒绝。
 
@@ -684,20 +684,21 @@ Python 流程入口：`src.service.extraction_service.run_pipeline()`。保留�
 ## 处理顺序
 
 ```text
-启动后同时进行：
-    ├─ 固定来源立即采集 → 解析 → 拆批筛选
-    └─ 配置关键词生成搜索词 → 需要自动查询词的来源采集 → 解析 → 拆批筛选
-
-全部来源和筛选批次结束 → 汇总统计 → 补齐身份等字段 → 最终入库
+用户本机 Local Worker 执行 NewsNow、RSS/Atom、OpenCLI 采集与 URL 正文读取
+    │ 有界并发领取任务；OpenCLI 共用浏览器会话串行
+    ▼
+服务器按到达批次：URL 校验 → 本轮 URL Set 去重 → 个人 Redis → 个人 PostgreSQL 历史正文 → 本机读取
+    ▼
+关键词或 Embedding 混合筛选 → 仅通过项进入 asyncio.Queue + Batch Writer（100 条或 3 秒）
+    ▼
+全部来源与筛选结束 → writer.close() 等待全部事务 → 从 PostgreSQL 本轮 kept 记录统计与生成报告
 ```
 
-采集与解析按来源连续执行；一个来源完成后立即拆批进入筛选队列，不等待慢来源。队列有容量限制，避免来源结果无限堆积。来源并发执行，最终列表仍按配置顺序排列，不按完成顺序排列。
+用户 Workflow 的所有非 AI 来源采集都由本机 Worker 执行（内置 `http_collect`；旧设备已授权 `fetch_url` 时可等价执行）。没有绑定设备、设备离线、未授权或未同步能力时明确失败，不回退服务器抓取。NewsNow、RSS/Atom 与网页读取使用有界 HTTP 并发；OpenCLI 共用本地浏览器会话时必须串行；未安装 OpenCLI 仍可采集 RSS/NewsNow 和读取 URL。
 
-关键词筛选使用一个消费者，每批最多处理 64 条，不调用模型。OpenCLI 共用浏览器会话，继续串行执行；来源采集并发由 crawl.concurrency 和 RAJ.concurrency 控制。
+只有通过筛选的资讯由 Batch Writer 直接写入 `news_items` / `collection_observations`，不再写 pending 状态或使用 `_PendingSequencer`。每批事务校验租约和 execution_version；同一 run 的观察以 `run_id + news_item_id` 幂等更新，重试时来源完成顺序变化不会错配。本轮未通过项只保留统计，不保存原始正文，也不修改历史已收录资讯。崩溃时尚未刷出的内存队列随任务重投重新采集，已提交批次保留。
 
-每个步骤处理自己的异常：单条失败不阻塞其他条目，来源失败不阻塞其他来源。错误在该来源或批次确认失败后独立提交，不等最终业务入库。正常数据在内存中处理，最后一次事务提交资讯、快照、精简筛选结果和本轮统计。
-
-开始只登记一条批次记录及配置快照，用于关联及时保存的错误；不是每步保存正常数据。数据库暂时不可用时写结构化应用日志，最终提交前再独立尝试补存错误。日志明确标记未保存，不能把日志当成成功入库。
+PostgreSQL 历史正文查询按当前用户批量执行（不会逐条查询，也不跨用户）；完整正文可回填 Redis 后直接复用，仍须重新做本轮主题筛选；缺失或不完整时才向本机设备发起 `fetch_url`。混合向量模型每个进程复用一份，ONNX 线程默认 1、推理串行；本地 Worker HTTP 槽位默认 4 个。迁移 `20261216_25` 会先把历史 pending 行备份到 `migration_25_*_pending_backup`，再恢复/清理并移除 pending 约束。
 
 ## 运行
 
@@ -855,6 +856,12 @@ result = await events.refresh(UUID(created["event_id"]), run_id=refresh_id)
 ### 正文复用
 
 `fetch_news_content` 的 `content_v2` 默认先查本人 SQL 资讯，按 URL 查询时优先取有正文的最新记录。未命中正文再查本次会话的 Redis 候选和证据快照。均无正文时才尝试授权来源。显式 `refresh=true` 可主动补取，同一调用中断后继续复用已保存的结果。
+
+### 混合向量筛选与本机 URL 正文读取
+
+Workflow 主题筛选使用 BGE-M3 ONNX-int8 同时计算稠密语义向量与稀疏 token 权重向量，分别缓存到 Redis（Key 含模型版本、`dense`/`sparse` 向量类型），按默认 `SEMANTIC_DENSE_WEIGHT=0.6`、`SEMANTIC_SPARSE_WEIGHT=0.4` 归一化融合；权重可通过环境变量或 `.env` 调整，两项都必须大于 0。默认校准阈值为 `0.48`，可在主题设置中调整，排除关键词仍生效；每个主题、小标题分别计分。模型文件放在 `.state/bge-m3/`（`model_quantized.onnx`、`tokenizer.json` 等，可从 Hugging Face `gpahal/bge-m3-onnx-int8` 获取）；缺失时仅回退到旧中文模型加词频稀疏向量。
+
+用户 Workflow 的网页正文读取不再查询其他用户的缓存或 PostgreSQL 历史正文：按「当前用户 Redis 缓存（`owner_id + url_hash`，TTL 由 `CRAWL_USER_CONTENT_CACHE_TTL` 控制）→ 在线且已授权 `fetch_url` 的本机 Local Worker → 服务器公开网页回退（`CRAWL_LOCAL_FETCH_FALLBACK`，超时 `CRAWL_LOCAL_FETCH_TIMEOUT`）」顺序获取。Local Worker 启动时自动声明内置 `fetch_url` 公开读取能力，用户须在「信息源」页明确授权；读取前在本机再次校验 URL、DNS、逐跳重定向、超时、响应大小、内容类型和重定向次数，返回标题、URL、正文与元数据。需要登录的站点只会通过用户已授权的本地站点能力使用设备上的 OpenCLI 登录态。通过混合筛选的资讯才进入现有 Batch Writer 和 PostgreSQL 正式表。
 
 ### Agent 执行与恢复
 

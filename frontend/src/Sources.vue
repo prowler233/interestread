@@ -60,7 +60,8 @@ const availableKeys = (d: Device) =>
 const workflowKeys = (d: Device) =>
   availableKeys(d)
     .filter((k) => d.authorized.includes(k))
-    .map((k) => d.source_ids[k]);
+    .map((k) => d.source_ids[k])
+    .filter(Boolean);
 let timer: number;
 onMounted(() => {
   timer = window.setInterval(() => {

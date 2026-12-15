@@ -1,14 +1,14 @@
-"""独立的 pending 资讯批量写入队列（与关键词筛选队列分离）。
+"""通过筛选的资讯批量写入队列（最多 100 条或 3 秒触发一次）。
 
-队列只在内存中：数据库事务提交成功后才算完成；进程崩溃时尚未刷入数据库的
-数据会丢失，需依赖任务重投重新采集。已经提交的批次保留并在重试时 UPSERT。
+只接收筛选通过项，每批独立事务校验执行权。队列只在内存中：崩溃时尚未提交的
+数据会丢失并由任务重投重新采集；已提交批次按 run_id + news_item_id 幂等更新。
 """
 import asyncio
 import logging
 from dataclasses import dataclass, field
 
 from src.db.database import ExecutionLost, guard
-from src.db.save_run_results import save_pending_batch
+from src.db.save_run_results import save_kept_batch
 
 logger = logging.getLogger(__name__)
 
@@ -19,7 +19,7 @@ WRITE_RETRIES = 3
 
 
 class PendingWriteError(RuntimeError):
-    """待处理资讯批量写入失败。"""
+    """入选资讯批量写入失败（保留旧异常名以兼容调用方）。"""
 
 
 @dataclass
@@ -71,7 +71,7 @@ class NewsBatchWriter:
         else:
             await self.abort()
 
-    async def submit(self, position: int, item) -> None:
+    async def submit(self, position: int, item, outcome=None) -> None:
         if self.error is not None:
             raise self.error
         while True:
@@ -79,16 +79,16 @@ class NewsBatchWriter:
                 raise self.error
             if self._task is not None and self._task.done():
                 exception = self._task.exception()
-                self.error = exception or PendingWriteError("待处理资讯写入任务已停止")
+                self.error = exception or PendingWriteError("入选资讯写入任务已停止")
                 raise self.error
             try:
-                await asyncio.wait_for(self.queue.put((int(position), item)), timeout=0.05)
+                await asyncio.wait_for(self.queue.put((int(position), item, outcome)), timeout=0.05)
                 return
             except asyncio.TimeoutError:
                 continue
 
-    async def put(self, position: int, item) -> None:
-        await self.submit(position, item)
+    async def put(self, position: int, item, outcome=None) -> None:
+        await self.submit(position, item, outcome)
 
     push = submit
 
@@ -151,7 +151,7 @@ class NewsBatchWriter:
             try:
                 async with self.sessions.begin() as session:
                     row = await guard(session, self.run_id, self.version)
-                    await save_pending_batch(session, self.run_id, batch, owner_id=row["owner_id"])
+                    await save_kept_batch(session, self.run_id, batch, owner_id=row["owner_id"])
                 self.written_batches += 1
                 self.written_items += len(batch)
                 return
@@ -164,9 +164,9 @@ class NewsBatchWriter:
                 await asyncio.sleep(self.retry_delay * (2 ** attempt))
                 if self.error is not None:
                     raise self.error
-        logger.warning("pending_batch_write_failed run_id=%s error_type=%s",
+        logger.warning("batch_write_failed run_id=%s error_type=%s",
                        self.run_id, type(last).__name__)
-        raise PendingWriteError("待处理资讯批量写入失败") from last
+        raise PendingWriteError("入选资讯批量写入失败") from last
 
     async def _worker(self) -> None:
         loop = asyncio.get_running_loop()

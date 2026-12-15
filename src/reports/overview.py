@@ -10,17 +10,20 @@ from src.db.tables import processing_runs
 
 
 def version(snapshot):
+    semantic = snapshot.get("semantic") or {}
+    suffix = f"{semantic.get('model_version', 'hybrid-v1')}:{semantic.get('dense_weight', 0.6)}:" \
+             f"{semantic.get('sparse_weight', 0.4)}:{semantic.get('default_threshold', 0.48)}"
     if "analysis" in snapshot:
         a = snapshot["analysis"]
         scope = [
-            "agent-bge-small-zh-v1.5-q8-v2",
+            "agent-hybrid-" + suffix,
             snapshot.get("tracking", {}).get("question", a.get("question")),
             a.get("collection"),
             a.get("semantic_v1"),
             a.get("news_search_protocol"),
         ]
     else:
-        scope = ["workflow-bge-small-zh-v1.5-q8-v2", snapshot.get("filter"), snapshot.get("crawl")]
+        scope = ["workflow-hybrid-" + suffix, snapshot.get("filter"), snapshot.get("crawl")]
     return sha256(json.dumps(scope, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 

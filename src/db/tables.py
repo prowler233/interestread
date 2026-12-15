@@ -131,7 +131,7 @@ class NewsItem(Base):
     purged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
     __table_args__ = (
-        CheckConstraint("filter_status IN ('kept','excluded','insufficient','failed','pending')", name='ck_news_filter_status'),
+        CheckConstraint("filter_status IN ('kept','excluded','insufficient','failed')", name='ck_news_filter_status'),
         Index('ix_news_items_last_seen_at', 'last_seen_at'),
         Index('ix_news_items_filter_published', 'filter_status', 'published_at'),
         Index('uq_news_items_owner_normalized_url', 'owner_id', 'normalized_url', unique=True,
@@ -164,10 +164,11 @@ class CollectionObservation(Base):
     ai_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     __table_args__ = (
-        CheckConstraint("filter_status IN ('kept','excluded','insufficient','failed','pending')", name='ck_observation_filter_status'),
+        CheckConstraint("filter_status IN ('kept','excluded','insufficient','failed')", name='ck_observation_filter_status'),
         Index('ix_collection_observations_news_item_id', 'news_item_id'),
         Index('ix_collection_observations_source_id', 'source_id'),
         Index('ix_observations_item_source_time', 'news_item_id', 'source_id', 'observed_at'),
+        Index('ix_collection_observations_run_news', 'run_id', 'news_item_id'),
     )
 
 
@@ -191,7 +192,7 @@ FIELD_COMMENTS = {'news_items': {'id': '用户范围内按规范化 URL 生成 U
                 'source_position': '最近一次观察在来源原始列表中的位置，从 1 开始；不是热度排名。',
                 'source_updated_at': '来源声明的最新非空更新时间；未知为空，不等于本站采集时间。',
                 'version_summary': '来源提供的最新非空版本或更新说明，非本站推断。',
-                'filter_status': '最近一次观察的筛选结果：kept 保留、excluded 排除、insufficient 信息不足、failed 筛选失败、pending 采集中待处理。',
+                'filter_status': '最近一次观察的筛选结果：kept 保留、excluded 排除、insufficient 信息不足、failed 筛选失败。',
                 'filter_reason': '最近一次筛选判断的原因；执行错误的完整原因见 processing_errors。',
                 'tags': '最近一次筛选返回的标签；关键词筛选通常为空。',
                 'ai_summary': '最近一次筛选返回的 AI 摘要；未使用 AI 或未保留时可为空。',
@@ -208,7 +209,7 @@ FIELD_COMMENTS = {'news_items': {'id': '用户范围内按规范化 URL 生成 U
                              'source_item_id': '本次来源提供的原始条目 ID，没有则为空。',
                              'rank': '本次来源内部排名，未知为空；跨来源排名不直接比较。',
                              'source_position': '本次在来源原始列表中的位置，从 1 开始；不是排名。',
-                             'filter_status': '本次筛选结果，和主表的当前结果可以不同；pending 表示已入库待处理，不是正式结果。',
+                             'filter_status': '本次筛选结果，和主表的当前结果可以不同；只保存通过筛选的资讯。',
                              'filter_reason': '本次筛选判断的原因。',
                              'tags': '本次筛选返回的标签。',
                              'ai_summary': '本次筛选返回的 AI 摘要，不是历史正文。'}}

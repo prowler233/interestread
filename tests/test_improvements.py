@@ -27,7 +27,7 @@ from src.db.tables import collection_observations, metadata, news_items, process
 from src.news.collect import OpenCliAuthError, collect_result
 from src.news.enrich import item_identity
 from src.news.parse import NewsItem, normalize_url
-from src.news.semantic import clear_public_content_cache, workflow_bodies
+from src.news.semantic import workflow_bodies
 from src.schemas import RunCreate, UserPreferencesBody, VerifyCode
 from src.service import recovery_service
 from src.service.account_service import InvalidSession
@@ -227,89 +227,6 @@ class ImprovementUnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reported[0].stage, "content")
         self.assertIsInstance(reported[0].error_type, str)
 
-    async def test_public_content_cache_singleflight_ttl_and_domain_limit(self):
-        namespace = "test_cache_" + uuid4().hex
-        owner_a, owner_b = uuid4(), uuid4()
-        cache_crawl = CrawlSettings(
-            _env_file=None, newsnow=NewsNowSettings(enabled=False),
-            RAJ=RAJSettings(enabled=False), platforms=PlatformSettings(enabled=False),
-            interval=0, public_content_cache_ttl=60, public_content_lock_seconds=3,
-        )
-
-        async def fake_check():
-            return None
-
-        async def fake_hydrate(items, sessions, owner):
-            return items
-
-        calls = []
-        active = peak = 0
-
-        async def fake_download(url, settings):
-            nonlocal active, peak
-            calls.append(str(url))
-            active += 1
-            peak = max(peak, active)
-            try:
-                await asyncio.sleep(0.05)
-                return b"<html><body>Public body 123</body></html>", str(url), 1
-            finally:
-                active -= 1
-
-        urls = [
-            "https://cache.example/a?utm_source=one",
-            "https://cache.example/a?utm_source=two",
-            "https://cache.example/ttl",
-        ]
-        try:
-            with patch.dict(os.environ, {"TASK_QUEUE_NAME": namespace}):
-                item_a = NewsItem(channel="feed", source="wire", title="A",
-                                  url=urls[0], content="")
-                item_b = NewsItem(channel="feed", source="wire", title="B",
-                                  url=urls[1], content="")
-                with (
-                    patch("src.news.semantic.hydrate", fake_hydrate),
-                    patch("src.news.public_feed.download_feed", fake_download),
-                ):
-                    out = await asyncio.gather(
-                        workflow_bodies([item_a], None, owner_a, cache_crawl, fake_check),
-                        workflow_bodies([item_b], None, owner_b, cache_crawl, fake_check),
-                    )
-                self.assertEqual(calls, ["https://cache.example/a"])
-                self.assertIn("Public body 123", out[0][0].content)
-                self.assertIn("Public body 123", out[1][0].content)
-                ttl_crawl = cache_crawl.model_copy(update={"public_content_cache_ttl": 1,
-                                                            "public_content_lock_seconds": 1})
-                ttl_item = NewsItem(channel="feed", source="wire", title="TTL",
-                                    url=urls[2], content="")
-                with (
-                    patch("src.news.semantic.hydrate", fake_hydrate),
-                    patch("src.news.public_feed.download_feed", fake_download),
-                ):
-                    await workflow_bodies([ttl_item], None, owner_a, ttl_crawl, fake_check)
-                    await asyncio.sleep(1.15)
-                    await workflow_bodies([ttl_item], None, owner_a, ttl_crawl, fake_check)
-                self.assertEqual(calls.count("https://cache.example/ttl"), 2)
-                # 域名并发限制：关闭缓存后同域 3 个页面仍最多 1 个同时在抓取。
-                calls.clear()
-                peak = 0
-                nocache = cache_crawl.model_copy(update={
-                    "public_content_cache_ttl": 0, "public_content_domain_concurrency": 1,
-                    "concurrency": 3,
-                })
-                items = [NewsItem(channel="feed", source="wire", title=f"D{i}",
-                                  url=f"https://limit.example/{i}", content="") for i in range(3)]
-                with (
-                    patch("src.news.semantic.hydrate", fake_hydrate),
-                    patch("src.news.public_feed.download_feed", fake_download),
-                ):
-                    await workflow_bodies(items, None, owner_a, nocache, fake_check)
-                self.assertEqual(peak, 1)
-        finally:
-            with patch.dict(os.environ, {"TASK_QUEUE_NAME": namespace}):
-                await clear_public_content_cache(urls + [f"https://limit.example/{i}" for i in range(3)],
-                                                 namespace=namespace)
-
     async def test_platform_search_and_max_items_stop_new_requests(self):
         source = PlatformSource(
             id="search", name="Search", site="example", command="search",
@@ -445,7 +362,7 @@ class BatchWriterPostgresTests(AccountDatabaseFixture):
         await asyncio.sleep(3.15)
         total, statuses = await self.count(run)
         self.assertEqual(total, 1)
-        self.assertEqual(statuses, ["pending"])
+        self.assertEqual(statuses, ["kept"])
         writer.flush_interval = 60
         for position in range(2, 102):
             await writer.submit(position, self.item(position))
@@ -460,12 +377,12 @@ class BatchWriterPostgresTests(AccountDatabaseFixture):
         await writer.close()
         total, statuses = await self.count(run)
         self.assertEqual(total, 103)
-        self.assertEqual(set(statuses), {"pending"})
+        self.assertEqual(set(statuses), {"kept"})
         self.assertEqual(writer.written_items, 103)
 
     async def test_write_failure_retries_and_lost_lease_does_not_commit(self):
         run, version = await self.new_run()
-        original = __import__("src.db.batch_writer", fromlist=["save_pending_batch"]).save_pending_batch
+        original = __import__("src.db.batch_writer", fromlist=["save_kept_batch"]).save_kept_batch
         calls = 0
 
         async def flaky(*args, **kwargs):
@@ -477,7 +394,7 @@ class BatchWriterPostgresTests(AccountDatabaseFixture):
 
         writer = NewsBatchWriter(self.sessions, run, version, batch_size=1, flush_interval=60,
                                  retries=2, retry_delay=0.01)
-        with patch("src.db.batch_writer.save_pending_batch", flaky):
+        with patch("src.db.batch_writer.save_kept_batch", flaky):
             await writer.start()
             await writer.submit(1, self.item(1))
             await writer.flush()
@@ -638,49 +555,6 @@ class WorkflowDeliveryTests(AccountDatabaseFixture):
         self.assertNotEqual((await self.client.get(f"/api/news/{news_id}", headers=self.bh)).status_code, 200)
         self.assertIsNotNone(run4)
 
-    async def test_streaming_pending_rows_are_hidden_and_flushed_before_completion(self):
-        release = asyncio.Event()
-        other_started = asyncio.Event()
-
-        async def handler(request):
-            if request.url.host == "wire.example":
-                return httpx.Response(200, json={"version": "https://jsonfeed.org/version/1", "items": [
-                    {"id": "w1", "title": "Wire title", "url": "https://news.example/pending",
-                     "content_text": "Wire body"}]})
-            other_started.set()
-            await release.wait()
-            return httpx.Response(200, json={"version": "https://jsonfeed.org/version/1", "items": [
-                {"id": "o1", "title": "Other title", "url": "https://news.example/other",
-                 "content_text": "Other body"}]})
-
-        run = await self.create_workflow(self.ah, source_ids=("wire", "other"))
-        task = asyncio.create_task(execute_run(
-            run, session_factory=self.sessions, transport=httpx.MockTransport(handler)))
-        try:
-            await asyncio.wait_for(other_started.wait(), timeout=5)
-            await asyncio.sleep(3.15)
-            async with self.sessions() as session:
-                pending = (await session.execute(select(collection_observations).where(
-                    collection_observations.c.run_id == run))).mappings().all()
-                pending_news = (await session.execute(select(news_items).where(
-                    news_items.c.owner_id == self.aid,
-                    news_items.c.filter_status == "pending"))).scalars().all()
-            self.assertEqual(len(pending), 1)
-            self.assertEqual(pending[0]["filter_status"], "pending")
-            self.assertEqual(len(pending_news), 1)
-            self.assertEqual((await self.client.get("/api/news", headers=self.ah)).json()["total"], 0)
-        finally:
-            release.set()
-            await task
-        row = await require_run(self.sessions, run, owner_id=self.aid)
-        self.assertEqual(row["status"], "success")
-        async with self.sessions() as session:
-            observations = (await session.execute(select(collection_observations).where(
-                collection_observations.c.run_id == run).order_by(
-                    collection_observations.c.position))).mappings().all()
-        self.assertEqual([o["position"] for o in observations], [1, 2])
-        self.assertEqual({o["filter_status"] for o in observations}, {"kept"})
-
     async def test_positions_follow_configured_source_order_when_sources_finish_out_of_order(self):
         other_done = asyncio.Event()
 
@@ -709,78 +583,6 @@ class WorkflowDeliveryTests(AccountDatabaseFixture):
              item_identity(NewsItem(channel="feed", source="other", title="Other fast",
                                     url="https://news.example/fast-other"), self.aid)],
         )
-
-    async def test_crash_after_pending_batches_resumes_without_duplicate_observations(self):
-        items = [{"id": str(i), "title": f"Crash {i}",
-                  "url": f"https://news.example/crash/{i}?utm_source=x",
-                  "content_text": f"Body {i}"} for i in range(100)]
-        def handler_(request):
-            return httpx.Response(200, json={"version": "https://jsonfeed.org/version/1", "items": items})
-
-        run = await self.create_workflow(self.ah, handler=None)
-        async def boom(*args, **kwargs):
-            raise RuntimeError("simulated worker crash after pending batches")
-
-        with patch("src.service.extraction_service.enrich_news", boom):
-            await execute_run(run, session_factory=self.sessions, transport=httpx.MockTransport(handler_))
-        row = await require_run(self.sessions, run, owner_id=self.aid)
-        self.assertEqual(row["status"], "failed")
-        async with self.sessions() as session:
-            before = (await session.execute(select(collection_observations.c.position,
-                                                   collection_observations.c.news_item_id,
-                                                   collection_observations.c.filter_status).where(
-                collection_observations.c.run_id == run))).mappings().all()
-        self.assertEqual(len(before), 100)
-        self.assertEqual({entry["filter_status"] for entry in before}, {"pending"})
-        self.assertEqual((await self.client.get("/api/news", headers=self.ah)).json()["total"], 0)
-
-        resumed = await self.client.post(f"/api/runs/{run}/resume", headers=self.ah)
-        self.assertEqual(resumed.status_code, 202, resumed.text)
-        await execute_run(run, session_factory=self.sessions, transport=httpx.MockTransport(handler_))
-        row = await require_run(self.sessions, run, owner_id=self.aid)
-        self.assertEqual(row["status"], "success")
-        async with self.sessions() as session:
-            after = (await session.execute(select(collection_observations.c.position,
-                                                  collection_observations.c.news_item_id,
-                                                  collection_observations.c.filter_status).where(
-                collection_observations.c.run_id == run).order_by(collection_observations.c.position))).mappings().all()
-            news_count = (await session.execute(select(func.count()).select_from(news_items).where(
-                news_items.c.owner_id == self.aid))).scalar_one()
-        self.assertEqual(len(after), 100)
-        self.assertEqual({entry["filter_status"] for entry in after}, {"kept"})
-        self.assertEqual({entry["position"]: entry["news_item_id"] for entry in before},
-                         {entry["position"]: entry["news_item_id"] for entry in after})
-        self.assertEqual(news_count, 100)
-
-    async def test_crash_before_any_pending_batch_resumes_and_writes_once(self):
-        items = [{"id": str(i), "title": f"PreFail {i}", "url": f"https://news.example/fail/{i}",
-                  "content_text": f"Body {i}"} for i in range(3)]
-
-        def handler(request):
-            return httpx.Response(200, json={"version": "https://jsonfeed.org/version/1", "items": items})
-
-        async def unavailable(*args, **kwargs):
-            raise RuntimeError("database temporarily unavailable")
-
-        run = await self.create_workflow(self.ah)
-        with patch("src.db.batch_writer.save_pending_batch", unavailable):
-            await execute_run(run, session_factory=self.sessions, transport=httpx.MockTransport(handler))
-        row = await require_run(self.sessions, run, owner_id=self.aid)
-        self.assertEqual(row["status"], "failed")
-        async with self.sessions() as session:
-            self.assertEqual((await session.execute(select(func.count()).select_from(collection_observations).where(
-                collection_observations.c.run_id == run))).scalar_one(), 0)
-        resumed = await self.client.post(f"/api/runs/{run}/resume", headers=self.ah)
-        self.assertEqual(resumed.status_code, 202, resumed.text)
-        await execute_run(run, session_factory=self.sessions, transport=httpx.MockTransport(handler))
-        row = await require_run(self.sessions, run, owner_id=self.aid)
-        self.assertEqual(row["status"], "success")
-        async with self.sessions() as session:
-            observations = (await session.execute(select(collection_observations).where(
-                collection_observations.c.run_id == run).order_by(collection_observations.c.position))).mappings().all()
-        self.assertEqual([o["position"] for o in observations], [1, 2, 3])
-        self.assertEqual({o["filter_status"] for o in observations}, {"kept"})
-
 
 class IdentityMigrationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

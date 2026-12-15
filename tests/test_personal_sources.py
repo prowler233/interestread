@@ -50,9 +50,34 @@ class PersonalSourceTests(AccountDatabaseFixture):
             self.assertEqual((await self.client.post("/api/me/feeds", headers=self.a, json=data)).status_code, 422)
         self.assertFalse((await self.settings_for(self.b))["feeds"])
         self.assertEqual((await self.create(self.b, sid)).status_code, 422)
-        with patch("src.news.public_feed.download_feed", return_value=(rss, data["url"], 1)) as pull:
-            run = await self.pipeline(await self.create(self.a, sid))
-            pull.assert_awaited_once()
+        device = (await self.client.post("/api/me/devices", headers=self.a, json={"name": "电脑"})).json()
+        auth = self.headers(device["token"])
+        await self.client.post("/api/device/exchange", headers=auth, json={
+            "capabilities": ["http_collect"], "login_status": {"http_collect": "public"}})
+        self.assertEqual((await self.client.put("/api/me/devices/" + device["id"], headers=self.a,
+                         json={"authorized": ["http_collect"]})).status_code, 204)
+        with patch("src.news.public_feed.download_feed",
+                   side_effect=AssertionError("个人 Feed 应由本机 Worker 采集")):
+            task = asyncio.create_task(self.pipeline(await self.create(self.a, sid)))
+            try:
+                job = None
+                for _ in range(60):
+                    exchange = await self.client.post("/api/device/exchange", headers=auth, json={})
+                    job = exchange.json()
+                    if job:
+                        break
+                    await asyncio.sleep(0.05)
+                self.assertEqual(job["capability"], "http_collect")
+                await self.client.post("/api/device/exchange", headers=auth, json={
+                    "job_id": job["job_id"], "claim": job["claim"], "ok": True,
+                    "run_id": job["run_id"], "execution_version": job["execution_version"],
+                    "items": [{"title": "One", "url": "https://example.org/one", "content": "One body"}],
+                })
+                run = await asyncio.wait_for(task, 8)
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await asyncio.gather(task, return_exceptions=True)
             self.assertEqual(run["status"], "success", run)
         path = "/api/me/feeds/" + sid[9:]
         self.assertEqual((await self.client.delete(path, headers=self.b)).status_code, 404)
@@ -121,7 +146,7 @@ class PersonalSourceTests(AccountDatabaseFixture):
             self.assertEqual(job["capability"], "zhihu hot")
             self.assertEqual((await exchange({})).json(), {})
             body = {"job_id": job["job_id"], "claim": job["claim"], "ok": True,
-                    "items": [{"title": "事件", "url": "https://example.org/a"}]}
+                    "items": [{"title": "事件", "url": "https://example.org/a", "content": "事件正文"}]}
             self.assertEqual((await exchange(dict(body, claim=str(uuid4())))).json(), {})
             self.assertTrue((await exchange(body)).json()["accepted"])
             self.assertEqual((await exchange(body)).json(), {})

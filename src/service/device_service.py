@@ -9,14 +9,51 @@ from datetime import timedelta
 from uuid import UUID, uuid4
 
 from sqlalchemy import delete, insert, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 
-from config.crawl_settings import CrawlSettings
-from src.db.database import guard, now
+from config.crawl_settings import CrawlSettings, NewsNowSource, RAJSource
+from src.db.database import ExecutionLost, guard, now
 from src.db.tables import device_jobs as jobs, processing_runs as runs, user_devices as devices, users
+from src.news.parse import normalize_url
 from src.service.account_service import token_digest
-from src.service.personal_source_service import device_source, prune, usable_keys
+from src.service.personal_source_service import (
+    BUILTIN_FETCH_URL, BUILTIN_HTTP_COLLECT, BUILTIN_CAPABILITIES,
+    device_source, is_platform_capability, prune, usable_keys,
+)
+from src.schemas import LocalItem
 
 _execution = ContextVar("local_collection")
+
+
+class LocalFetchUnavailable(RuntimeError):
+    """当前用户没有在线且已授权的本地 URL 读取设备。"""
+
+
+class LocalFetchFailed(RuntimeError):
+    """本地 URL 读取设备返回失败或超时。"""
+
+
+class LocalCollectionUnavailable(ValueError):
+    """没有可用于非 AI 采集的本机设备或采集能力。"""
+
+
+class LocalCollectionFailed(ValueError):
+    """本机设备未完成采集、超时或明确失败。"""
+
+
+def has_local_execution():
+    return _execution.get(None) is not None
+
+
+def _authorized_jobs(device):
+    """可领取的设备任务能力；旧版只授权 fetch_url 的设备也可执行本机 HTTP 采集。"""
+    usable = usable_keys(device)
+    allowed = usable.intersection(device["authorized"])
+    if BUILTIN_FETCH_URL in allowed:
+        allowed.add(BUILTIN_HTTP_COLLECT)
+    if BUILTIN_HTTP_COLLECT in allowed:
+        allowed.add(BUILTIN_FETCH_URL)
+    return allowed
 
 
 @contextmanager
@@ -47,7 +84,7 @@ async def set_caps(session, device, found, granted):
         capabilities=list(dict.fromkeys(found)), authorized=granted))
     await session.execute(delete(jobs).where(jobs.c.device_id == uid, jobs.c.capability.not_in(usable_keys(device).intersection(granted))))
     await prune(session, device["user_id"], f"device-{uid.hex}-",
-                {device_source(device, key).id for key in granted})
+                {device_source(device, key).id for key in granted if is_platform_capability(key)})
 
 
 async def authorize(sessions, owner, uid, keys):
@@ -86,27 +123,55 @@ async def exchange(sessions, token, body):
             runs.c.owner_id == device["user_id"], runs.c.status == "running",
             jobs.c.version == runs.c.execution_version, runs.c.lease_expires_at > now(),
             jobs.c.expires_at > now(), jobs.c.result.is_(None),
-            jobs.c.capability.in_(usable_keys(device).intersection(device["authorized"]))).with_for_update(skip_locked=True)
+            jobs.c.capability.in_(_authorized_jobs(device))).with_for_update(skip_locked=True)
         if body.job_id:
             valid = valid.where(jobs.c.id == body.job_id, jobs.c.claim == body.claim)
         else:
             valid = valid.where(jobs.c.claim.is_(None)).order_by(jobs.c.expires_at)
+            if body.claim_scope == "builtin":
+                valid = valid.where(jobs.c.capability.in_(BUILTIN_CAPABILITIES))
+            elif body.claim_scope == "platform":
+                valid = valid.where(jobs.c.capability.not_in(BUILTIN_CAPABILITIES))
         row = (await session.execute(valid.limit(1))).mappings().one_or_none()
         if not row:
             return {}
         crawl = CrawlSettings.load()
-        if not crawl.enabled or not crawl.platforms.enabled:
+        if not crawl.enabled or (row["capability"] not in BUILTIN_CAPABILITIES and not crawl.platforms.enabled):
             return {}
         if body.job_id:
-            result = {"ok": body.ok, "data": [item.model_dump(mode="json") for item in body.items[:row["item_limit"]]]}
+            if body.run_id is not None and body.run_id != row["run_id"]:
+                return {}
+            if body.execution_version is not None and body.execution_version != row["version"]:
+                return {}
+            items = body.items[:row["item_limit"]]
+            if row["capability"] == BUILTIN_FETCH_URL:
+                target = normalize_url(row["query"])
+                if body.url is not None and normalize_url(str(body.url)) != target:
+                    return {}
+                if body.ok:
+                    if len(items) != 1:
+                        return {}
+                    item = items[0]
+                    if normalize_url(str(item.url)) != target:
+                        return {}
+                    if not item.title.strip() or not item.content.strip():
+                        return {}
+            result = {"ok": body.ok, "data": [item.model_dump(mode="json") for item in items]}
+            if body.error_type:
+                result["error_type"] = body.error_type[:80]
             if len(json.dumps(result, ensure_ascii=False).encode()) > crawl.max_response_bytes:
-                result = {"ok": False, "data": []}
+                result = {"ok": False, "data": [], "error_type": "ResponseTooLarge"}
             await session.execute(update(jobs).where(jobs.c.id == row["id"]).values(result=result))
             return {"accepted": True}
         claim = uuid4()
         await session.execute(update(jobs).where(jobs.c.id == row["id"]).values(claim=claim))
-        return {"job_id": row["id"], "claim": claim, "capability": row["capability"],
-                "query": row["query"], "limit": row["item_limit"]}
+        response = {"job_id": row["id"], "claim": claim, "capability": row["capability"],
+                    "query": row["query"], "limit": row["item_limit"],
+                    "run_id": row["run_id"], "execution_version": row["version"],
+                    "authorized": sorted(_authorized_jobs(device))}
+        if row["capability"] == BUILTIN_FETCH_URL:
+            response["url"] = row["query"]
+        return response
 
 
 async def request_local(settings, source):
@@ -145,3 +210,182 @@ async def request_local(settings, source):
                 raise ValueError("设备未及时返回或授权已撤回")
             if result.result is not None:
                 return json.dumps(result.result).encode()
+
+
+def _validate_fetched_page(result, target):
+    from src.schemas import LocalItem
+    if not result or result.get("ok") is not True:
+        raise LocalFetchFailed((result or {}).get("error_type") or "本地设备读取失败")
+    data = result.get("data") or []
+    if len(data) != 1:
+        raise LocalFetchFailed("本地设备返回的正文格式无效")
+    try:
+        item = LocalItem.model_validate(data[0])
+    except ValueError:
+        raise LocalFetchFailed("本地设备返回的正文格式无效") from None
+    if normalize_url(str(item.url)) != normalize_url(target):
+        raise LocalFetchFailed("本地设备返回了不同 URL 的内容")
+    if not item.content.strip() or not item.title.strip():
+        raise LocalFetchFailed("本地设备未返回可用正文")
+    return item.model_dump(mode="json")
+
+
+async def request_local_url(settings, url, *, timeout=None):
+    """为当前用户创建/复用本机 URL 读取任务并等待结果；不跨用户、不设分布式锁。"""
+    context = _execution.get(None)
+    if context is None:
+        raise LocalFetchUnavailable("缺少本地执行上下文")
+    sessions, run_id, version, _operation = context
+    normalized = normalize_url(str(url))
+    key = hashlib.sha256(json.dumps(["fetch_url", normalized]).encode()).hexdigest()
+    wait_seconds = float(timeout if timeout is not None else getattr(settings, "local_fetch_timeout", 15.0))
+    wait_seconds = max(1.0, min(wait_seconds, 120.0))
+    async with sessions.begin() as session:
+        run = await guard(session, run_id, version)
+        owner = run["owner_id"]
+        if owner is None:
+            raise LocalFetchUnavailable("系统任务没有可用的个人本机设备")
+        rows = (await session.execute(select(devices).where(devices.c.user_id == owner)
+            .order_by(devices.c.seen_at.desc().nullslast()))).mappings().all()
+        candidates = [device for device in rows
+                      if BUILTIN_FETCH_URL in usable_keys(device)
+                      and BUILTIN_FETCH_URL in _authorized_jobs(device)]
+        if not candidates:
+            raise LocalFetchUnavailable("当前用户没有在线且已授权的本机 URL 读取设备")
+        device = candidates[0]
+        row = (await session.execute(select(jobs).where(jobs.c.run_id == run_id, jobs.c.key == key)
+            .with_for_update())).mappings().one_or_none()
+        if row and row["result"] is not None and row["version"] == version:
+            if row["result"].get("ok"):
+                return _validate_fetched_page(row["result"], normalized)
+            raise LocalFetchFailed(row["result"].get("error_type") or "本地设备读取失败")
+        if (row and row["version"] == version and row["result"] is None
+                and row["expires_at"] > now() and row["device_id"] == device["id"]):
+            job_id = row["id"]
+        else:
+            if row:
+                await session.execute(delete(jobs).where(jobs.c.id == row["id"]))
+            job_id = uuid4()
+            inserted = await session.scalar(pg_insert(jobs).values(
+                id=job_id, device_id=device["id"], run_id=run_id, key=key, version=version,
+                capability=BUILTIN_FETCH_URL, query=normalized, item_limit=1,
+                expires_at=now() + timedelta(seconds=wait_seconds)
+            ).on_conflict_do_nothing(index_elements=[jobs.c.run_id, jobs.c.key]).returning(jobs.c.id))
+            if inserted is None:
+                existing = (await session.execute(select(jobs.c.id, jobs.c.device_id).where(
+                    jobs.c.run_id == run_id, jobs.c.key == key))).mappings().one()
+                job_id = existing["id"]
+                device = {"id": existing["device_id"]}
+    while True:
+        await asyncio.sleep(0.25)
+        async with sessions() as session:
+            run = (await session.execute(select(runs.c.status, runs.c.execution_version,
+                runs.c.lease_expires_at).where(runs.c.id == run_id))).mappings().one_or_none()
+            if (not run or run["status"] != "running" or run["execution_version"] != version
+                    or run["lease_expires_at"] <= now()):
+                raise ExecutionLost("任务已取消或执行权已失效")
+            result = (await session.execute(select(jobs.c.result, jobs.c.expires_at).where(
+                jobs.c.id == job_id, jobs.c.device_id == device["id"]))).mappings().one_or_none()
+            if result is None:
+                raise LocalFetchFailed("设备授权已撤回或任务已被移除")
+            if result["result"] is not None:
+                return _validate_fetched_page(result["result"], normalized)
+            if result["expires_at"] <= now():
+                raise LocalFetchFailed("本地设备未及时返回")
+
+
+def _http_collect_descriptor(settings, source):
+    if isinstance(source, NewsNowSource):
+        return {
+            "kind": "newsnow", "source": source.model_dump(mode="json"),
+            "url": str(settings.newsnow.api_url), "params": {"id": source.id},
+            "headers": dict(settings.newsnow.headers), "limit": source.limit,
+        }
+    if isinstance(source, RAJSource):
+        return {"kind": "feed", "source": source.model_dump(mode="json"),
+                "url": str(source.url), "limit": source.limit}
+    raise ValueError("来源不是普通 HTTP 采集来源")
+
+
+def _validate_http_collect_result(result):
+    if not result or result.get("ok") is not True:
+        error_type = (result or {}).get("error_type") or "本机来源采集失败"
+        raise LocalCollectionFailed(f"本机设备采集失败：{error_type}")
+    data = result.get("data") or []
+    if not isinstance(data, list) or len(data) > 100:
+        raise LocalCollectionFailed("本机设备返回的来源数据格式无效")
+    try:
+        return [LocalItem.model_validate(item) for item in data]
+    except ValueError:
+        raise LocalCollectionFailed("本机设备返回的来源数据格式无效") from None
+
+
+async def request_local_http_collect(settings, source, *, timeout=None):
+    """把 NewsNow/RSS/Atom 来源下发到当前用户设备；离线或未授权明确失败，不回退服务器。"""
+    context = _execution.get(None)
+    if context is None:
+        raise LocalCollectionUnavailable("缺少本地执行上下文")
+    sessions, run_id, version, _operation = context
+    descriptor = _http_collect_descriptor(settings, source)
+    descriptor_text = json.dumps(descriptor, ensure_ascii=False, sort_keys=True)
+    key = hashlib.sha256(json.dumps(["http_collect", descriptor_text],
+                                    ensure_ascii=False).encode()).hexdigest()
+    wait_seconds = float(timeout if timeout is not None else getattr(settings, "local_collect_timeout", 30.0))
+    wait_seconds = max(1.0, min(wait_seconds, 300.0))
+    async with sessions.begin() as session:
+        run = await guard(session, run_id, version)
+        owner = run["owner_id"]
+        if owner is None:
+            raise LocalCollectionUnavailable("系统任务没有可用的个人本机设备")
+        rows = (await session.execute(select(devices).where(devices.c.user_id == owner)
+            .order_by(devices.c.seen_at.desc().nullslast()))).mappings().all()
+        if not rows:
+            raise LocalCollectionUnavailable("当前用户没有已绑定的本机设备，请启动并同步 Local Worker 后重试")
+        usable_devices = [device for device in rows if BUILTIN_HTTP_COLLECT in _authorized_jobs(device)]
+        if not usable_devices:
+            if any(usable_keys(device) for device in rows):
+                raise LocalCollectionUnavailable("本机设备未授权非 AI 采集能力，请先在信息源页授权 fetch_url 或 http_collect")
+            if any(set(device["capabilities"] or []).intersection(BUILTIN_CAPABILITIES) for device in rows):
+                raise LocalCollectionUnavailable("用户设备离线，无法执行本机非 AI 采集，请启动 Local Worker 后重试")
+            if not any(usable_keys(device) for device in rows):
+                raise LocalCollectionUnavailable("当前本机设备未同步 HTTP 采集能力，请更新并重启 Local Worker")
+            raise LocalCollectionUnavailable("当前本机设备不支持非 AI 采集，请更新 Local Worker")
+        device = usable_devices[0]
+        row = (await session.execute(select(jobs).where(jobs.c.run_id == run_id, jobs.c.key == key)
+            .with_for_update())).mappings().one_or_none()
+        if row and row["result"] is not None and row["version"] == version:
+            return _validate_http_collect_result(row["result"])
+        if (row and row["version"] == version and row["result"] is None
+                and row["expires_at"] > now() and row["device_id"] == device["id"]):
+            job_id = row["id"]
+        else:
+            if row:
+                await session.execute(delete(jobs).where(jobs.c.id == row["id"]))
+            job_id = uuid4()
+            inserted = await session.scalar(pg_insert(jobs).values(
+                id=job_id, device_id=device["id"], run_id=run_id, key=key, version=version,
+                capability=BUILTIN_HTTP_COLLECT, query=descriptor_text,
+                item_limit=min(int(source.limit), 100),
+                expires_at=now() + timedelta(seconds=wait_seconds),
+            ).on_conflict_do_nothing(index_elements=[jobs.c.run_id, jobs.c.key]).returning(jobs.c.id))
+            if inserted is None:
+                existing = (await session.execute(select(jobs.c.id, jobs.c.device_id).where(
+                    jobs.c.run_id == run_id, jobs.c.key == key))).mappings().one()
+                job_id = existing["id"]
+                device = {"id": existing["device_id"]}
+    while True:
+        await asyncio.sleep(0.25)
+        async with sessions() as session:
+            run = (await session.execute(select(runs.c.status, runs.c.execution_version,
+                runs.c.lease_expires_at).where(runs.c.id == run_id))).mappings().one_or_none()
+            if (not run or run["status"] != "running" or run["execution_version"] != version
+                    or run["lease_expires_at"] <= now()):
+                raise ExecutionLost("任务已取消或执行权已失效")
+            result = (await session.execute(select(jobs.c.result, jobs.c.expires_at).where(
+                jobs.c.id == job_id, jobs.c.device_id == device["id"]))).mappings().one_or_none()
+            if result is None:
+                raise LocalCollectionFailed("设备授权已撤回或任务已被移除")
+            if result["result"] is not None:
+                return _validate_http_collect_result(result["result"])
+            if result["expires_at"] <= now():
+                raise LocalCollectionFailed("等待用户设备离线或采集超时，未回退服务器抓取")

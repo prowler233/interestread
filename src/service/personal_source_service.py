@@ -13,6 +13,14 @@ from src.db.tables import user_devices, user_feeds, user_preferences, users
 from src.news.parse import ParseStats, parse_source
 from src.news.public_feed import download_feed
 
+BUILTIN_FETCH_URL = "fetch_url"
+BUILTIN_HTTP_COLLECT = "http_collect"
+BUILTIN_CAPABILITIES = (BUILTIN_FETCH_URL, BUILTIN_HTTP_COLLECT)
+
+
+def is_platform_capability(capability):
+    return capability not in BUILTIN_CAPABILITIES and " " in capability
+
 
 def usable_keys(device):
     """掉线、旧客户端和过期状态均不能继续放行，保留用户原授权以便重新登录。"""
@@ -48,7 +56,7 @@ def merge_directory(crawl, personal):
     feeds, devices = personal
     added = [RAJSource(id="feed-usr-" + row["id"].hex, name=row["name"], url=row["url"]) for row in feeds]
     platforms = [device_source(device, key) for device in devices for valid in [usable_keys(device)]
-                 for key in device["authorized"] if key in valid]
+                 for key in device["authorized"] if key in valid and is_platform_capability(key)]
     merged = crawl.model_copy(update={
         "RAJ": crawl.RAJ.model_copy(update={"feeds": [*crawl.RAJ.feeds, *added]}),
         "platforms": crawl.platforms.model_copy(update={"sources": platforms, "web_read_hosts": []})})

@@ -131,7 +131,7 @@ async def load_run(sessions, run_id):
         if run["collected_at"] is not None:
             sources = [CollectionSourceResult.model_validate(source) for source in run["source_results"]]
             collection = CollectionResult(
-                items=await load_kept_news(session, run_id),
+                items=await load_kept_news(session, run_id, run["owner_id"]),
                 failures=[CollectionFailure.model_validate(failure) for failure in run["source_failures"]],
                 empty_source_ids=[source.source_id for source in sources if source.status == "empty"],
                 source_results=sources,

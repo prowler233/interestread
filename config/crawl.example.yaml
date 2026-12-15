@@ -11,6 +11,11 @@ user_agent: InteretRead/0.1    # 公共请求标识，可被来源专属请求�
 public_content_cache_ttl: 3600 # 公开网页正文 Redis 缓存秒数，0 表示关闭缓存。
 public_content_lock_seconds: 15 # 跨进程抓取同一公开 URL 的等待上限（秒）。
 public_content_domain_concurrency: 2 # 同一公开域名的并发抓取上限。
+user_content_cache_ttl: 3600   # 按用户隔离的本机 URL 正文缓存秒数。
+local_fetch_timeout: 15        # 等待本机 Local Worker 读取 URL 的超时秒数。
+local_fetch_fallback: false    # 兼容旧快照字段；用户任务不再回退服务器抓取。
+local_collect_timeout: 30      # 等待本机 Worker 返回 NewsNow/RSS/Atom 来源采集结果的超时秒数。
+history_min_content_chars: 1   # PostgreSQL 历史正文可直接复用的最少字符数，可按站点调高避免复用摘要。
 
 # 预留给后续来源检测流程。
 checks:

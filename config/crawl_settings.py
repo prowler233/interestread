@@ -161,6 +161,16 @@ class CrawlSettings(BaseSettings):
                                                description="公开网页跨用户抓取锁等待上限。")
     public_content_domain_concurrency: int = Field(default=2, ge=1, le=16,
                                                    description="同一公开域名的并发抓取上限。")
+    user_content_cache_ttl: int = Field(default=3600, ge=0, le=604800,
+                                        description="按用户隔离的网页正文缓存秒数。")
+    local_fetch_timeout: float = Field(default=15.0, ge=1, le=120,
+                                       description="等待本机 Worker 读取 URL 的超时秒数。")
+    local_collect_timeout: float = Field(default=30.0, ge=1, le=300,
+                                         description="等待用户电脑返回 HTTP/Feed 来源采集结果的超时秒数。")
+    history_min_content_chars: int = Field(default=1, ge=1, le=100000,
+                                           description="PostgreSQL 历史正文可直接复用的最少字符数。")
+    local_fetch_fallback: bool = Field(default=False,
+                                       description="兼容旧快照的字段；用户任务不再回退服务器抓取。")
 
     @classmethod
     def settings_customise_sources(

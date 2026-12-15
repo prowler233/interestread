@@ -6,6 +6,7 @@ import json
 import logging
 import re
 from collections import Counter
+from datetime import datetime
 from src.tracing import log_event
 from typing import Literal
 
@@ -16,7 +17,7 @@ from config.crawl_settings import CrawlSettings, NewsNowSource, RAJSource
 from src.db.failures import ProcessingError
 from src.news.parse import (
     Channel, NewsItem, OpenCliAuthError, OpenCliError, ParseStats, SourceError,
-    normalize_url, parse_source,
+    _published_at, normalize_url, parse_source,
 )
 
 
@@ -134,25 +135,56 @@ async def read_platform_detail(settings, source, url):
     return items[0]
 
 
-async def fetch_source(client, settings, source, opencli_lock) -> tuple[bytes, str | None, int]:
-    """返回来源响应正文、可获取时的实际响应地址，以及请求尝试次数。"""
+def _news_from_local_items(source, local_items):
+    """把本机 Worker 已解析的有界条目还原成服务器 NewsItem。"""
+    channel = {"newsnow": "newsnow", "RAJ": "feed", "platforms": "opencli"}[source.adapter]
+    result = []
+    for value in local_items:
+        try:
+            published = _published_at(value.published_at) if value.published_at else None
+            updated = _published_at(value.source_updated_at) if value.source_updated_at else None
+            observed = datetime.fromisoformat(value.observed_at) if value.observed_at else None
+            result.append(NewsItem(
+                channel=channel, source=source.id, title=value.title, url=value.url,
+                source_item_id=value.source_item_id, source_excerpt=value.source_excerpt,
+                content=value.content, author=value.author or None, published_at=published,
+                rank=value.rank, source_position=value.source_position,
+                source_updated_at=updated, version_summary=value.version_summary,
+                observed_at=observed,
+            ))
+        except (TypeError, ValueError) as exc:
+            raise SourceError("本机设备返回的来源条目无效") from exc
+    return result
+
+
+async def fetch_source(client, settings, source, opencli_lock, *, local_collection=False) -> tuple[bytes | None, str | None, int, list | None]:
+    """返回来源响应正文或本机已解析条目、实际响应地址和请求尝试次数。"""
     if isinstance(source, NewsNowSource):
-        return await _download(client, settings, str(settings.newsnow.api_url),
-                               params={"id": source.id}, headers=settings.newsnow.headers)
+        if local_collection:
+            from src.service.device_service import request_local_http_collect
+            return None, None, 1, await request_local_http_collect(settings, source)
+        body, base, attempts = await _download(client, settings, str(settings.newsnow.api_url),
+                                               params={"id": source.id}, headers=settings.newsnow.headers)
+        return body, base, attempts, None
     if isinstance(source, RAJSource):
+        if local_collection:
+            from src.service.device_service import request_local_http_collect
+            return None, None, 1, await request_local_http_collect(settings, source)
         if source.id.startswith("feed-usr-"):
             from src.news.public_feed import download_feed
-            return await download_feed(source.url, settings)
-        return await _download(client, settings, str(source.url))
+            body, base, attempts = await download_feed(source.url, settings)
+            return body, base, attempts, None
+        body, base, attempts = await _download(client, settings, str(source.url))
+        return body, base, attempts, None
 
     # 多个 OpenCLI 来源可能共用同一个浏览器会话。
     async with opencli_lock:
         if source.id.startswith("device-"):
             from src.service.device_service import request_local
-            return await request_local(settings, source), None, 1
+            return await request_local(settings, source), None, 1, None
         for attempt in range(1, settings.retries + 2):
             try:
-                return await _opencli(settings, source), None, attempt
+                return await _opencli(settings, source), None, attempt, None
             except Exception as exc:
                 if not isinstance(exc, TimeoutError) or attempt > settings.retries:
                     raise FetchFailed(exc, attempt) from exc
@@ -278,7 +310,7 @@ failure_reason = _failure_reason
 
 
 async def _collect_source(client, settings, source, opencli_lock, on_error=None, *,
-                          coordinator=None, emit=None) -> _CollectedSource:
+                          coordinator=None, emit=None, local_collection=False) -> _CollectedSource:
     attempts = 1
     stage = "fetch"
     channel = {"newsnow": "newsnow", "RAJ": "feed", "platforms": "opencli"}[source.adapter]
@@ -287,9 +319,15 @@ async def _collect_source(client, settings, source, opencli_lock, on_error=None,
     failure = None
     max_items_limited = 0
     try:
-        body, base_url, attempts = await fetch_source(client, settings, source, opencli_lock)
+        body, base_url, attempts, local_items = await fetch_source(
+            client, settings, source, opencli_lock, local_collection=local_collection)
         stage = "parse"
-        items = parse_source(source, body, base_url, stats=stats)
+        if local_items is not None:
+            items = _news_from_local_items(source, local_items)
+            stats.raw_count = len(items)
+            stats.examined_count = len(items)
+        else:
+            items = parse_source(source, body, base_url, stats=stats)
     except Exception as exc:
         if isinstance(exc, FetchFailed):
             attempts = exc.attempts
@@ -345,7 +383,7 @@ async def _collect_source(client, settings, source, opencli_lock, on_error=None,
 
 
 async def _collect_search_source(client, settings, source, lock, queries, on_error, *,
-                                 coordinator=None, emit=None):
+                                 coordinator=None, emit=None, local_collection=False):
     if not queries:
         summary = CollectionSourceResult(source_id=source.id, channel="opencli", status="failed",
             raw_count=None, valid_count=0, skipped_count=0, skip_reasons={}, raw_unknown_count=1)
@@ -368,7 +406,8 @@ async def _collect_search_source(client, settings, source, lock, queries, on_err
             if on_error:
                 await on_error(error.model_copy(update={"key": f"query:{number}:{error.key}"}))
         result = await _collect_source(client, settings,
-            source.model_copy(update={"query": query}), lock, report)
+            source.model_copy(update={"query": query}), lock, report,
+            local_collection=local_collection)
         results.append(result)
         candidates = []
         for item in result.items:
@@ -415,7 +454,7 @@ async def _collect_search_source(client, settings, source, lock, queries, on_err
 
 async def collect_result(settings: CrawlSettings | None = None, *, transport=None, on_error=None,
                          search_queries=None, on_source=None, on_items=None,
-                         max_items: int | None = None) -> CollectionResult:
+                         max_items: int | None = None, local_collection=False) -> CollectionResult:
     """返回本轮可用资讯、最终失败及无可用条目的来源。"""
     settings = settings or CrawlSettings.load()
     sources = [source for source in settings.iter_sources() if source.enabled]
@@ -449,10 +488,11 @@ async def collect_result(settings: CrawlSettings | None = None, *, transport=Non
                 if queries is not None and source.id in queries:
                     results[index] = await _collect_search_source(
                         client, settings, source, opencli_lock, queries[source.id], on_error,
-                        coordinator=coordinator, emit=emit)
+                        coordinator=coordinator, emit=emit, local_collection=local_collection)
                 else:
                     results[index] = await _collect_source(client, settings, source, opencli_lock, on_error,
-                                                          coordinator=coordinator, emit=emit)
+                                                          coordinator=coordinator, emit=emit,
+                                                          local_collection=local_collection)
                 if on_source is not None:
                     await on_source(index, source, results[index].items)
 

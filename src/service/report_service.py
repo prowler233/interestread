@@ -235,7 +235,7 @@ async def workflow_report(sessions,run,prior):
     from sqlalchemy import select
     from src.db.tables import collection_observations as obs, news_items as news
     o,n = obs.c,news.c
-    query = select(o.position,o.source_id,o.ai_summary,n.id,n.title,n.url).select_from(
+    query = select(o.position,o.source_id,o.ai_summary,o.tags,n.id,n.title,n.url).select_from(
         obs.join(news,n.id==o.news_item_id)).where(o.run_id==run["id"],n.owner_id==run["owner_id"],
                                               o.filter_status=="kept").order_by(o.position)
     async with sessions() as session:
@@ -252,7 +252,11 @@ async def workflow_report(sessions,run,prior):
         for section in topic["sections"]:
             found = {}
             for row in rows:
-                if section["id"]=="all" or section["id"] in matches[row["position"]-1]:
+                label = f"{topic['title']} / {section['title']}"
+                tagged = label in (row["tags"] or [])
+                legacy = (row["position"] - 1 < len(matches)
+                          and section["id"] in matches[row["position"] - 1])
+                if section["id"]=="all" or tagged or legacy:
                     found[str(row["id"])] = row
             included.update(found)
             sections.append(f'<h3>{escape(section["title"])} · {len(found)}</h3>')

@@ -37,7 +37,8 @@ class KeywordSettings(BaseModel):
 
     name: Label = "Workflow"
     topics: list[Topic] = Field(default_factory=list, max_length=30)
-    threshold: float = Field(default=0.5, ge=0, le=1)
+    # 混合向量（稠密 0.6 + 稀疏 0.4）校准后的默认阈值。
+    threshold: float = Field(default=0.48, ge=0, le=1)
 
     @field_validator("exclude")
     @classmethod
@@ -60,7 +61,7 @@ class KeywordSettings(BaseModel):
     @model_serializer(mode="wrap")
     def serialize(self, handler):
         data = handler(self)
-        if not self.topics and self.name == "Workflow" and self.threshold == 0.5:
+        if not self.topics and self.name == "Workflow" and self.threshold == 0.48:
             for key in ("name", "topics", "threshold"):
                 data.pop(key, None)
         return data

@@ -4,17 +4,19 @@ import asyncio
 import json
 import logging
 import re
-import secrets
+import threading
+from collections import Counter
+from dataclasses import dataclass
 from functools import lru_cache
 from html import unescape
-from urllib.parse import parse_qsl
-from weakref import WeakKeyDictionary
+from pathlib import Path
 
 import numpy as np
 from redis import Redis, RedisError
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from config.api_settings import QueueSettings
+from config.semantic_settings import SemanticSettings
 from src.db import news_archive as archive
 from src.db.failures import ProcessingError
 from src.db.tables import news_items
@@ -22,6 +24,7 @@ from src.news.parse import SourceError, _html_text, normalize_url
 from src.tracing import log_event
 
 logger = logging.getLogger(__name__)
+_INFERENCE_LOCK = threading.Lock()
 
 
 def clean(value):
@@ -45,38 +48,163 @@ def chunks(text):
     return parts
 
 
+@dataclass(frozen=True)
+class ModelBundle:
+    tokenizer: object
+    session: object
+    input_names: tuple[str, ...]
+    output_names: tuple[str, ...]
+    version: str
+    kind: str
+
+
 @lru_cache
-def model():
+def model_bundle():
+    """优先加载 BGE-M3 多语言多向量 ONNX；文件缺失时保留中文旧模型回退。"""
     import onnxruntime as ort
     from tokenizers import Tokenizer
 
-    path = archive.ROOT / ".state/bge"
-    tokenizer = Tokenizer.from_file(str(path / "tokenizer.json"))
+    config = SemanticSettings()
+    model_path, tokenizer_path = Path(config.model_path), Path(config.tokenizer_path)
+    if model_path.exists() and tokenizer_path.exists():
+        version, kind = config.model_version, "bge-m3"
+    else:
+        base = archive.ROOT / ".state/bge"
+        model_path, tokenizer_path = base / "model.onnx", base / "tokenizer.json"
+        version, kind = "bge-small-zh-v1.5-q8-v2", "legacy"
+    tokenizer = Tokenizer.from_file(str(tokenizer_path))
     tokenizer.enable_truncation(max_length=512)
     tokenizer.enable_padding()
     options = ort.SessionOptions()
-    options.intra_op_num_threads = 2
-    return tokenizer, ort.InferenceSession(
-        str(path / "model.onnx"), options, providers=["CPUExecutionProvider"]
+    # 每个 Celery 执行进程只保留一份模型；推理串行并使用有界 ONNX 线程。
+    options.intra_op_num_threads = int(config.onnx_threads)
+    options.inter_op_num_threads = 1
+    options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    session = ort.InferenceSession(str(model_path), options, providers=["CPUExecutionProvider"])
+    return ModelBundle(
+        tokenizer=tokenizer, session=session,
+        input_names=tuple(item.name for item in session.get_inputs()),
+        output_names=tuple(item.name for item in session.get_outputs()),
+        version=version, kind=kind,
     )
 
 
-def encode(texts):
-    tokenizer, network = model()
-    encoded = tokenizer.encode_batch(texts)
-    inputs = {
-        key: np.asarray([getattr(e, attr) for e in encoded], dtype=np.int64)
-        for key, attr in (
-            ("input_ids", "ids"),
-            ("attention_mask", "attention_mask"),
-            ("token_type_ids", "type_ids"),
-        )
+def model():
+    """兼容旧调用：返回 tokenizer 与 ONNX session。"""
+    bundle = model_bundle()
+    return bundle.tokenizer, bundle.session
+
+
+def _run(texts):
+    bundle = model_bundle()
+    encoded = bundle.tokenizer.encode_batch(texts)
+    arrays = {
+        "input_ids": np.asarray([item.ids for item in encoded], dtype=np.int64),
+        "attention_mask": np.asarray([item.attention_mask for item in encoded], dtype=np.int64),
+        "token_type_ids": np.asarray([item.type_ids for item in encoded], dtype=np.int64),
     }
-    values = network.run(None, inputs)[0][:, 0, :].copy()
+    inputs = {name: arrays[name] for name in bundle.input_names if name in arrays}
+    with _INFERENCE_LOCK:
+        return bundle, encoded, bundle.session.run(None, inputs)
+
+
+def _vector_outputs(bundle, outputs):
+    named = {name.lower(): (name, value) for name, value in zip(bundle.output_names, outputs)}
+    dense = next((value for name, value in named.values() if "dense" in name.lower()), None)
+    sparse = next((value for name, value in named.values() if "sparse" in name.lower()), None)
+    if dense is None:
+        arrays = [value for value in outputs if len(np.shape(value)) == 2]
+        dense = max(arrays, key=lambda value: np.shape(value)[-1]) if arrays else None
+    if sparse is None:
+        sparse = next((value for value in outputs
+                       if len(np.shape(value)) == 3 and np.shape(value)[-1] == 1), None)
+    if sparse is not None and len(np.shape(sparse)) == 3:
+        sparse = np.squeeze(sparse, axis=-1)
+    return dense, sparse
+
+
+def encode_dense(texts):
+    if not texts:
+        return np.zeros((0, 1024), dtype=np.float32)
+    bundle, _, outputs = _run(texts)
+    if bundle.kind == "bge-m3":
+        dense, _ = _vector_outputs(bundle, outputs)
+        values = np.asarray(dense, dtype=np.float32)
+    else:
+        values = outputs[0][:, 0, :].copy()
     return values / np.maximum(np.linalg.norm(values, axis=1, keepdims=True), 1e-9)
 
 
-def cached(client, prefix, values, compute, dump, load):
+def encode(texts):
+    """稠密向量编码；保留旧名称以兼容既有缓存和调用。"""
+    return encode_dense(texts)
+
+
+_SPARSE_TOKEN = re.compile(r"[A-Za-z0-9_]+|[\u3400-\u9fff]")
+
+
+def _lexical_sparse(texts):
+    """无稀疏输出时使用可复现的词频稀疏向量（仅作为旧模型回退）。"""
+    result = []
+    for text in texts:
+        tokens = [token.casefold() for token in _SPARSE_TOKEN.findall(text or "")]
+        cjk = "".join(token for token in tokens if len(token) == 1 and "\u3400" <= token <= "\u9fff")
+        grams = [cjk[i:i + 2] for i in range(max(0, len(cjk) - 1))]
+        counts = Counter([*(f"w:{t}" for t in tokens), *(f"g:{g}" for g in grams)])
+        result.append({key: float(1 + __import__("math").log(count)) for key, count in counts.items()})
+    return result
+
+
+def encode_sparse(texts):
+    """稀疏词权重向量：BGE-M3 使用模型 token 权重，旧模型回退到词频向量。"""
+    if not texts:
+        return []
+    bundle, encoded, outputs = _run(texts)
+    if bundle.kind == "bge-m3":
+        _, sparse = _vector_outputs(bundle, outputs)
+        if sparse is not None:
+            tokenizer = bundle.tokenizer
+            unused = {
+                tokenizer.token_to_id(token) for token in
+                ("<s>", "</s>", "<pad>", "<unk>", "<mask>")
+            }
+            unused.discard(None)
+            result = []
+            for encoding, weights in zip(encoded, sparse, strict=True):
+                row = {}
+                for token_id, weight in zip(encoding.ids, np.asarray(weights).tolist()):
+                    if token_id in unused or weight <= 0:
+                        continue
+                    key = str(int(token_id))
+                    row[key] = max(row.get(key, 0.0), float(weight))
+                result.append(row)
+            return result
+    return _lexical_sparse(texts)
+
+
+def sparse_cosine(left, right):
+    """稀疏词权重向量的 L2 余弦相似度，归一化到 [0, 1]。"""
+    if not left or not right:
+        return 0.0
+    dot = sum(weight * right.get(key, 0.0) for key, weight in left.items())
+    if dot <= 0:
+        return 0.0
+    left_norm = sum(weight * weight for weight in left.values()) ** 0.5
+    right_norm = sum(weight * weight for weight in right.values()) ** 0.5
+    return max(0.0, min(1.0, dot / max(left_norm * right_norm, 1e-9)))
+
+
+def fuse_scores(dense_score, sparse_score, dense_weight=None, sparse_weight=None):
+    """归一化稠密/稀疏分数后按配置权重融合，默认稠密 0.6、稀疏 0.4。"""
+    config = SemanticSettings()
+    dense = config.dense_weight if dense_weight is None else float(dense_weight)
+    sparse = config.sparse_weight if sparse_weight is None else float(sparse_weight)
+    if dense <= 0 or sparse <= 0:
+        raise ValueError("稠密与稀疏权重都必须大于 0，两种向量必须共同参与评分")
+    return (dense * float(dense_score) + sparse * float(sparse_score)) / (dense + sparse)
+
+
+def cached(client, prefix, values, compute, dump, load, ttl=86400):
     values = list(dict.fromkeys(values))
     result = {}
     for start in range(0, len(values), 16):
@@ -96,7 +224,7 @@ def cached(client, prefix, values, compute, dump, load):
             with client.pipeline(transaction=False) as pipe:
                 for v, data in zip(missing, compute(missing), strict=True):
                     result[v] = data
-                    pipe.setex(keys[v], 86400, dump(data))
+                    pipe.setex(keys[v], ttl, dump(data))
                 try:
                     pipe.execute()
                 except RedisError:
@@ -104,9 +232,16 @@ def cached(client, prefix, values, compute, dump, load):
     return result
 
 
-def rank(items, owner, run_id, groups, threshold, excludes=(), *, require_body=False, details=False):
+def rank(items, owner, run_id, groups, threshold, excludes=(), *, require_body=False, details=False,
+         topic_groups=None, dense_weight=None, sparse_weight=None):
     cfg = QueueSettings()
-    prefix = f"{cfg.queue_name}:bge-small-zh-v1.5:q8:2:{owner}:"
+    semantic = SemanticSettings()
+    bundle = model_bundle()
+    dense_weight = semantic.dense_weight if dense_weight is None else float(dense_weight)
+    sparse_weight = semantic.sparse_weight if sparse_weight is None else float(sparse_weight)
+    if dense_weight <= 0 or sparse_weight <= 0:
+        raise ValueError("稠密与稀疏权重都必须大于 0，两种向量必须共同参与评分")
+    prefix = f"{cfg.queue_name}:semantic:{bundle.version}:{owner}:"
     words = list(dict.fromkeys(w for terms in groups.values() for w in terms))
     bodies = [clean(i.content) for i in items]
     texts = [
@@ -120,24 +255,59 @@ def rank(items, owner, run_id, groups, threshold, excludes=(), *, require_body=F
             lambda batch: [chunks(t) for t in batch],
             json.dumps,
             json.loads,
+            ttl=semantic.vector_cache_ttl,
         )
-        vectors = cached(
+        vector_values = words + [p for t in texts for p in parts[t]]
+        dense_vectors = cached(
             client,
-            prefix + "vectors:",
-            words + [p for t in texts for p in parts[t]],
-            encode,
+            prefix + "dense:vectors:",
+            vector_values,
+            encode_dense,
             lambda a: a.tobytes(),
             lambda b: np.frombuffer(b, np.float32),
+            ttl=semantic.vector_cache_ttl,
         )
-    keywords = np.stack([vectors[w] for w in words])
-    query = archive.digest(json.dumps([groups, threshold, excludes], ensure_ascii=False))
+        sparse_vectors = cached(
+            client,
+            prefix + "sparse:vectors:",
+            vector_values,
+            encode_sparse,
+            json.dumps,
+            json.loads,
+            ttl=semantic.vector_cache_ttl,
+        )
+    keyword_dense = np.stack([dense_vectors[w] for w in words]).astype(np.float32)
+    keyword_sparse = [sparse_vectors[w] for w in words]
+    weight_total = dense_weight + sparse_weight
+    query = archive.digest(json.dumps([
+        groups, topic_groups or {}, threshold, excludes,
+        round(dense_weight, 6), round(sparse_weight, 6), bundle.version,
+    ], ensure_ascii=False))
     records, results, seen = [], [], set()
     detail_rows = []
     for item, body, text in zip(items, bodies, texts):
         blocks = parts[text]
-        scores = np.stack([vectors[p] for p in blocks]) @ keywords.T
-        maxima = dict(zip(words, scores.max(axis=0).tolist()))
+        block_dense = np.stack([dense_vectors[p] for p in blocks]).astype(np.float32)
+        # 余弦相似度 [-1,1] 线性归一化到 [0,1]，再与 [0,1] 的稀疏余弦加权融合。
+        dense_matrix = np.clip((block_dense @ keyword_dense.T + 1.0) / 2.0, 0.0, 1.0)
+        sparse_matrix = np.asarray([
+            [sparse_cosine(keyword_sparse[index], sparse_vectors[p]) for index in range(len(words))]
+            for p in blocks
+        ], dtype=np.float32)
+        fused_matrix = (dense_weight * dense_matrix + sparse_weight * sparse_matrix) / weight_total
+        dense_max = dict(zip(words, dense_matrix.max(axis=0).tolist()))
+        sparse_max = dict(zip(words, sparse_matrix.max(axis=0).tolist()))
+        maxima = dict(zip(words, fused_matrix.max(axis=0).tolist()))
         matches = {key: max(maxima[w] for w in terms) for key, terms in groups.items()}
+        dense_matches = {key: max(dense_max[w] for w in terms) for key, terms in groups.items()}
+        sparse_matches = {key: max(sparse_max[w] for w in terms) for key, terms in groups.items()}
+        topic_scores, topic_dense, topic_sparse = {}, {}, {}
+        for topic_key, section_keys in (topic_groups or {}).items():
+            present = [key for key in section_keys if key in matches]
+            if present:
+                topic_scores[topic_key] = max(matches[key] for key in present)
+                topic_dense[topic_key] = max(dense_matches[key] for key in present)
+                topic_sparse[topic_key] = max(sparse_matches[key] for key in present)
         tags = [key for key, v in matches.items() if v >= threshold]
         exclude_hit = any(x.casefold() in (item.title + " " + text).casefold() for x in excludes)
         matched_tags = list(tags)
@@ -151,7 +321,7 @@ def rank(items, owner, run_id, groups, threshold, excludes=(), *, require_body=F
             tags = []
         if tags:
             seen.update((url, key))
-        best = int(scores.max(axis=1).argmax())
+        best = int(fused_matrix.max(axis=1).argmax())
         records.append(
             dict(
                 owner=str(owner),
@@ -162,8 +332,14 @@ def rank(items, owner, run_id, groups, threshold, excludes=(), *, require_body=F
                 result=json.dumps(
                     dict(
                         scores=matches,
-                        tags=tags,
+                        dense_scores=dense_matches,
+                        sparse_scores=sparse_matches,
+                        topic_scores=topic_scores,
+                        dense_weight=dense_weight,
+                        sparse_weight=sparse_weight,
+                        model_version=bundle.version,
                         threshold=threshold,
+                        tags=tags,
                         block=best,
                         duplicate=duplicate,
                         keywords=groups,
@@ -178,7 +354,7 @@ def rank(items, owner, run_id, groups, threshold, excludes=(), *, require_body=F
                 item.model_copy(update={"content": body, "source_excerpt": clean(item.source_excerpt)}),
                 tags,
                 blocks[best],
-                float(scores.max()),
+                float(fused_matrix.max()),
             )
         )
         detail_rows.append({
@@ -190,6 +366,14 @@ def rank(items, owner, run_id, groups, threshold, excludes=(), *, require_body=F
             "exclude_hit": exclude_hit,
             "missing_body": missing_body,
             "score": max(matches.values()) if matches else 0.0,
+            "dense_scores": dense_matches,
+            "sparse_scores": sparse_matches,
+            "topic_scores": topic_scores,
+            "topic_dense_scores": topic_dense,
+            "topic_sparse_scores": topic_sparse,
+            "dense_weight": dense_weight,
+            "sparse_weight": sparse_weight,
+            "model_version": bundle.version,
         })
     archive.save(records)
     if not details:
@@ -228,82 +412,56 @@ async def candidates(store, items, query):
     items = await hydrate(items, store.sessions, store.owner_id)
     if not query or query == store.snapshot["question"]:
         query = store.snapshot.get("match_question") or store.snapshot["question"]
-    ranked = await asyncio.to_thread(rank, items, store.owner_id, store.run_id, {"agent": [query]}, 0.5)
+    ranked = await asyncio.to_thread(
+        rank, items, store.owner_id, store.run_id, {"agent": [query]},
+        SemanticSettings().default_threshold,
+    )
     kept = sorted((r for r in ranked if r[1]), key=lambda r: r[3], reverse=True)
     return [r[0] for r in kept], {str(r[0].url): r[2] for r in kept}
 
 
-PUBLIC_CACHE_DEFAULT_TTL = 3600
-PUBLIC_LOCK_DEFAULT_SECONDS = 15.0
-PUBLIC_DOMAIN_CONCURRENCY_DEFAULT = 2
-_SECRET_QUERY_KEYS = frozenset({
-    "token", "key", "api_key", "apikey", "access_token", "password",
-    "signature", "auth", "secret",
-})
-_PUBLIC_LOCAL_LOCKS = WeakKeyDictionary()
-_PUBLIC_DOMAIN_SEMAPHORES = WeakKeyDictionary()
-
-
-def public_content_cache_key(normalized_url: str, *, namespace: str | None = None) -> str:
-    prefix = namespace or QueueSettings().queue_name
-    return f"{prefix}:public_content:{archive.digest(normalized_url)}"
-
-
-class PublicContentCache:
-    """公开网页正文 Redis 缓存与分布式抓取锁；不可用时自动降级。"""
+class UserContentCache:
+    """按用户隔离的网页正文缓存；Key 为 owner_id + 规范化 URL 哈希。"""
 
     def __init__(self, *, namespace: str | None = None):
         settings = QueueSettings()
         self.namespace = namespace or settings.queue_name
         self._redis_url = settings.redis_url.get_secret_value()
         self._client = None
-        self.unavailable = False
 
     def _client_obj(self):
         if self._client is None:
             self._client = Redis.from_url(self._redis_url, socket_timeout=2, socket_connect_timeout=2)
         return self._client
 
-    async def get(self, key):
+    def key(self, owner, normalized_url):
+        return f"{self.namespace}:user_content:{owner}:{archive.digest(normalized_url)}"
+
+    async def get(self, owner, normalized_url):
+        key = self.key(owner, normalized_url)
         try:
-            value = await asyncio.to_thread(self._client_obj().get, key)
-            if isinstance(value, bytes):
-                value = value.decode("utf-8")
-            return value
-        except (RedisError, OSError, ValueError):
-            self.unavailable = True
+            raw = await asyncio.to_thread(self._client_obj().get, key)
+            if raw is None:
+                return None
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8")
+            value = json.loads(raw)
+            return value if isinstance(value, dict) and value.get("content") else None
+        except (RedisError, OSError, ValueError, TypeError):
             return None
 
-    async def set(self, key, value, ttl):
-        try:
-            await asyncio.to_thread(self._client_obj().set, key, value, ex=max(1, int(ttl)))
-            return True
-        except (RedisError, OSError, ValueError):
-            self.unavailable = True
+    async def set(self, owner, normalized_url, page, ttl):
+        if int(ttl) <= 0:
             return False
-
-    async def delete(self, key):
+        key = self.key(owner, normalized_url)
         try:
-            await asyncio.to_thread(self._client_obj().delete, key)
+            await asyncio.to_thread(
+                self._client_obj().set, key, json.dumps(page, ensure_ascii=False),
+                ex=max(1, int(ttl)),
+            )
             return True
-        except (RedisError, OSError, ValueError):
-            self.unavailable = True
+        except (RedisError, OSError, ValueError, TypeError):
             return False
-
-    async def acquire(self, key, token, milliseconds):
-        try:
-            return bool(await asyncio.to_thread(
-                self._client_obj().set, key, token, nx=True, px=max(1, int(milliseconds))))
-        except (RedisError, OSError, ValueError):
-            self.unavailable = True
-            return None
-
-    async def release(self, key, token):
-        script = "if redis.call('get',KEYS[1]) == ARGV[1] then return redis.call('del',KEYS[1]) else return 0 end"
-        try:
-            await asyncio.to_thread(self._client_obj().eval, script, 1, key, token)
-        except (RedisError, OSError, ValueError):
-            self.unavailable = True
 
     async def close(self):
         if self._client is not None:
@@ -314,135 +472,80 @@ class PublicContentCache:
             self._client = None
 
 
-async def clear_public_content_cache(urls, *, namespace: str | None = None):
-    cache = PublicContentCache(namespace=namespace)
+async def clear_user_content_cache(owner, urls, *, namespace: str | None = None):
+    cache = UserContentCache(namespace=namespace)
     try:
         for url in urls:
-            key = public_content_cache_key(normalize_url(str(url)), namespace=cache.namespace)
-            await cache.delete(key)
-            await cache.delete(key + ":lock")
+            key = cache.key(owner, normalize_url(str(url)))
+            try:
+                await asyncio.to_thread(cache._client_obj().delete, key)
+            except (RedisError, OSError, ValueError):
+                pass
     finally:
         await cache.close()
 
 
-def _local_lock(loop, key):
-    locks = _PUBLIC_LOCAL_LOCKS.setdefault(loop, {})
-    return locks.setdefault(key, asyncio.Lock())
+def _apply_page(item, page):
+    if not page or not page.get("content"):
+        return item
+    updates = {"content": str(page["content"])}
+    for field in ("title", "author", "source_excerpt"):
+        if page.get(field):
+            updates[field] = str(page[field])
+    if page.get("published_at"):
+        from src.news.parse import _published_at
+        published = _published_at(page["published_at"])
+        if published is not None:
+            updates["published_at"] = published
+    return item.model_copy(update=updates)
 
 
-def _domain_semaphore(loop, host, limit):
-    table = _PUBLIC_DOMAIN_SEMAPHORES.setdefault(loop, {})
-    semaphore = table.get(host)
-    if semaphore is None:
-        semaphore = asyncio.Semaphore(max(1, int(limit)))
-        table[host] = semaphore
-    return semaphore
-
-
-def _cache_eligible(url) -> bool:
-    if getattr(url, "username", None) or getattr(url, "password", None):
-        return False
-    port = getattr(url, "port", None)
-    if port is not None and port not in (80, 443):
-        return False
-    try:
-        from urllib.parse import urlsplit
-        query = urlsplit(str(url)).query
-        if any(key.casefold() in _SECRET_QUERY_KEYS for key, _ in parse_qsl(query, keep_blank_values=True)):
-            return False
-    except ValueError:
-        return False
-    return True
-
-
-async def _download_public_text(normalized, url, crawl, download_feed):
-    host = (getattr(url, "host", None) or "").lower()
-    limit = int(getattr(crawl, "public_content_domain_concurrency", PUBLIC_DOMAIN_CONCURRENCY_DEFAULT) or 1)
-    semaphore = _domain_semaphore(asyncio.get_running_loop(), host, limit)
-    async with semaphore:
-        data, _, _ = await download_feed(normalized, crawl)
+async def _server_public_page(url, crawl):
+    from src.news.public_feed import download_feed
+    normalized = normalize_url(str(url))
+    data, _, _ = await download_feed(normalized, crawl)
     if b"\x00" in data:
         raise SourceError("页面包含二进制内容，无法提取正文")
     text = _html_text(data.decode("utf-8", "replace"))
     if not text.strip():
         raise SourceError("页面未返回可用正文")
-    return text
+    return {"title": "", "url": normalized, "content": text,
+            "author": "", "source_excerpt": text[:2000], "published_at": ""}
 
 
-async def fetch_public_page(url, crawl, download_feed, *, cache=None, namespace=None):
-    """校验公开地址后按规范化 URL 复用公开正文，并发时只发起一次抓取。"""
-    from src.service.content_service import public_url
-    if not hasattr(url, "host"):
-        from pydantic import HttpUrl, TypeAdapter
-        url = TypeAdapter(HttpUrl).validate_python(str(url))
-    public_url(url)
-    normalized = normalize_url(str(url))
-    ttl = int(getattr(crawl, "public_content_cache_ttl", PUBLIC_CACHE_DEFAULT_TTL) or 0)
-    lock_seconds = float(getattr(crawl, "public_content_lock_seconds", PUBLIC_LOCK_DEFAULT_SECONDS) or 15)
-    own_cache = False
-    if ttl > 0 and cache is None:
-        try:
-            cache = PublicContentCache(namespace=namespace)
-            own_cache = True
-        except Exception:
-            cache = None
-    try:
-        if ttl <= 0 or not _cache_eligible(url) or cache is None:
-            return await _download_public_text(normalized, url, crawl, download_feed)
-        key = public_content_cache_key(normalized, namespace=cache.namespace)
-        loop = asyncio.get_running_loop()
-        async with _local_lock(loop, key):
-            cached = await cache.get(key)
-            if cached is not None:
-                return cached
-            lock_key = key + ":lock"
-            token = secrets.token_hex(16)
-            acquired = await cache.acquire(lock_key, token, max(1, int(lock_seconds * 1000)))
-            if acquired:
-                try:
-                    cached = await cache.get(key)
-                    if cached is not None:
-                        return cached
-                    text = await _download_public_text(normalized, url, crawl, download_feed)
-                    await cache.set(key, text, ttl)
-                    return text
-                finally:
-                    await cache.release(lock_key, token)
-            if acquired is None:
-                return await _download_public_text(normalized, url, crawl, download_feed)
-            # 另一个进程正在抓取同一公开 URL：等待其写入缓存，超时后回落独立抓取。
-            deadline = loop.time() + lock_seconds
-            while loop.time() < deadline:
-                await asyncio.sleep(0.05)
-                cached = await cache.get(key)
-                if cached is not None:
-                    return cached
-            return await _download_public_text(normalized, url, crawl, download_feed)
-    finally:
-        if own_cache and cache is not None:
-            await cache.close()
+async def workflow_bodies(items, sessions, owner, crawl, check, on_error=None, *,
+                          allow_server_fallback=None, history_min_chars=None):
+    """正文顺序：本轮 URL 去重 → 个人 Redis → 当前用户 PostgreSQL 历史 → 本机 Worker。
 
-
-async def workflow_bodies(items, sessions, owner, crawl, check, on_error=None):
-    """先批量查库/归档/公开缓存；同一批内每个规范化 URL 最多补取一次，并上报失败。"""
+    用户任务不回退服务器抓取；仅旧的非流式兼容路径可显式允许服务器回退。
+    """
     from src.db.database import ExecutionLost
     from src.news.collect import failure_reason, read_platform_detail
-    from src.news.public_feed import download_feed
+    from src.service import device_service
     from src.service.content_service import public_url
 
-    items = await hydrate(items, sessions, owner)
+    if allow_server_fallback is None:
+        allow_server_fallback = owner is None
+    min_chars = int(history_min_chars if history_min_chars is not None
+                    else getattr(crawl, "history_min_content_chars", 1) or 1)
+    min_chars = max(1, min_chars)
+    ttl = int(getattr(crawl, "user_content_cache_ttl", 3600) or 3600)
     sources = {s.id: s for s in crawl.iter_sources() if s.enabled}
     bodies = {}
     pending = {}
+    seen = set()
     for index, item in enumerate(items):
         key = normalize_url(str(item.url))
         if item.content.strip():
-            bodies[key] = item.content
+            bodies[key] = {"content": item.content, "title": item.title}
         else:
-            pending.setdefault(key, []).append((index, item))
-    semaphore = asyncio.Semaphore(crawl.concurrency)
+            if key not in seen:
+                seen.add(key)
+                pending[key] = []
+            pending[key].append((index, item))
+    semaphore = asyncio.Semaphore(max(1, int(getattr(crawl, "concurrency", 3) or 3)))
     try:
-        cache = PublicContentCache()
+        cache = UserContentCache()
     except Exception:
         cache = None
 
@@ -453,39 +556,110 @@ async def workflow_bodies(items, sessions, owner, crawl, check, on_error=None):
             return source, detail
         return None, None
 
-    async def fetch(key, group):
-        async with semaphore:
-            try:
-                await check()
-            except ExecutionLost:
-                raise
-            representative = next((item for _, item in group if detail_source(item)[0] is not None), group[0][1])
-            url = representative.url
-            source, detail = detail_source(representative)
-            try:
-                public_url(url)
-                if source is not None and detail is not None:
-                    # 授权详情可能包含登录态/私人内容，绝不读取或写入跨用户公开缓存。
-                    bodies[key] = (await read_platform_detail(crawl, source, str(url))).content
-                else:
-                    bodies[key] = await fetch_public_page(url, crawl, download_feed, cache=cache)
-            except ExecutionLost:
-                raise
-            except Exception as exc:
-                reason = failure_reason(exc)
-                log_event(logger, logging.WARNING, "content_fetch_failed",
-                          source_id=representative.source, error_type=type(exc).__name__)
-                if on_error is not None:
-                    await on_error(ProcessingError(
-                        stage="content", source_id=representative.source,
-                        item_positions=[index + 1 for index, _ in group],
-                        error_type=type(exc).__name__, reason=reason, key=f"content:{key}"))
+    def page_for_history(key, representative, row):
+        page = {
+            "title": representative.title, "url": key, "content": row["content"],
+            "author": row["author"] or "", "source_excerpt": row["source_excerpt"] or "",
+            "published_at": row["published_at"].isoformat() if row["published_at"] else "",
+        }
+        return page
 
     try:
+        # 1. 本轮 Set 去重后的缓存查询：Redis 先查，未命中再批量查当前用户 PG 历史。
+        async def cached_lookup(key):
+            if cache is None:
+                return
+            async with semaphore:
+                try:
+                    page = await cache.get(owner, key)
+                except Exception:
+                    page = None
+                if page is not None:
+                    bodies[key] = page
+
+        async with asyncio.TaskGroup() as group:
+            for key in pending:
+                group.create_task(cached_lookup(key))
+
+        misses = [key for key in pending if key not in bodies]
+        if misses and sessions is not None:
+            async with sessions() as session:
+                conditions = [
+                    news_items.c.normalized_url.in_(misses),
+                    news_items.c.content != "", news_items.c.purged_at.is_(None),
+                    news_items.c.filter_status == "kept",
+                    func.length(func.btrim(news_items.c.content)) >= min_chars,
+                ]
+                conditions.append(news_items.c.owner_id.is_(None) if owner is None
+                                  else news_items.c.owner_id == owner)
+                rows = (await session.execute(select(
+                    news_items.c.normalized_url, news_items.c.content, news_items.c.author,
+                    news_items.c.source_excerpt, news_items.c.published_at,
+                ).where(*conditions))).mappings().all()
+            for row in rows:
+                key = row["normalized_url"]
+                if key not in pending:
+                    continue
+                page = page_for_history(key, pending[key][0][1], row)
+                bodies[key] = page
+                if cache is not None:
+                    await cache.set(owner, key, page, ttl)
+
+        # 2. Redis 和 PG 历史都不完整/缺失时，再由当前用户的本机设备读取。
+        async def fetch(key, group_entries):
+            async with semaphore:
+                try:
+                    await check()
+                except ExecutionLost:
+                    raise
+                representative = next((item for _, item in group_entries
+                                       if detail_source(item)[0] is not None), group_entries[0][1])
+                url = representative.url
+                source, detail = detail_source(representative)
+                last_failure = None
+                try:
+                    public_url(url)
+                    page = None
+                    if source is not None and detail is not None:
+                        item = await read_platform_detail(crawl, source, str(url))
+                        page = {"title": item.title, "url": str(url), "content": item.content,
+                                "author": item.author or "", "source_excerpt": item.source_excerpt,
+                                "published_at": item.published_at.isoformat() if item.published_at else ""}
+                    elif owner is not None and device_service.has_local_execution():
+                        try:
+                            page = await device_service.request_local_url(
+                                crawl, str(url), timeout=getattr(crawl, "local_fetch_timeout", 15.0))
+                        except (device_service.LocalFetchUnavailable,
+                                device_service.LocalFetchFailed) as exc:
+                            last_failure = exc
+                    if page is None and allow_server_fallback:
+                        try:
+                            page = await _server_public_page(url, crawl)
+                        except Exception as exc:
+                            last_failure = exc
+                    if page is None:
+                        raise last_failure or SourceError("用户设备离线或未授权本机 URL 读取能力")
+                    if cache is not None:
+                        await cache.set(owner, key, page, ttl)
+                    bodies[key] = page
+                except ExecutionLost:
+                    raise
+                except Exception as exc:
+                    reason = failure_reason(exc)
+                    log_event(logger, logging.WARNING, "content_fetch_failed",
+                              source_id=representative.source, error_type=type(exc).__name__,
+                              reason=reason)
+                    if on_error is not None:
+                        await on_error(ProcessingError(
+                            stage="content", source_id=representative.source,
+                            item_positions=[index + 1 for index, _ in group_entries],
+                            error_type=type(exc).__name__, reason=reason, key=f"content:{key}"))
+
         async with asyncio.TaskGroup() as group:
             for key, entries in pending.items():
-                group.create_task(fetch(key, entries))
+                if key not in bodies:
+                    group.create_task(fetch(key, entries))
     finally:
         if cache is not None:
             await cache.close()
-    return [i.model_copy(update={"content": bodies.get(normalize_url(str(i.url)), "")}) for i in items]
+    return [_apply_page(i, bodies.get(normalize_url(str(i.url)))) for i in items]

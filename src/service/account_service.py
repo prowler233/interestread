@@ -191,10 +191,11 @@ class InvalidSourceSelection(ValueError):
 async def save_preferences(sessions, user_id: UUID, preferences: UserPreferencesBody):
     selected = {key for key in preferences.source_ids or [] if key.startswith("device-")}
     if selected:
-        from src.service.personal_source_service import directory, usable_keys, device_source
+        from src.service.personal_source_service import directory, usable_keys, device_source, is_platform_capability
         previous = await get_preferences(sessions, user_id)
         _, devices = await directory(sessions, user_id)
-        allowed = {device_source(d, key).id for d in devices for key in usable_keys(d).intersection(d["authorized"])}
+        allowed = {device_source(d, key).id for d in devices for key in usable_keys(d).intersection(d["authorized"])
+                   if is_platform_capability(key)}
         if selected - set(previous.source_ids or []) - allowed:
             raise InvalidSourceSelection
     values = preferences.model_dump(mode="json", exclude_none=True)

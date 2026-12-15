@@ -1,4 +1,4 @@
-"""入库：采集中分批写入 pending，本轮结束时原子写入最终状态。
+"""入库：仅通过筛选的资讯由批量写入器最终写入；旧兼容流程在结束时写入结果。
 
 写入前校验 worker 执行权；正常排除的资讯保留观察结果，但不计为执行异常。
 错误明细由 db/failures.py 独立保存。"""
@@ -6,7 +6,7 @@ import hashlib
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import case, delete, func, insert, select, update
+from sqlalchemy import case, func, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -124,31 +124,54 @@ async def _upsert_observations(session: AsyncSession, observations) -> None:
     ), observations)
 
 
-async def save_pending_batch(session: AsyncSession, run_id: UUID, entries, *,
-                             owner_id: UUID | None = None, collected_at: datetime | None = None) -> None:
-    """分批写入待处理资讯和观察，重复批次可幂等更新。调用方负责事务与执行权校验。"""
-    entries = sorted(((int(position), item) for position, item in entries), key=lambda row: row[0])
-    if not entries:
+async def save_kept_batch(session: AsyncSession, run_id: UUID, entries, *,
+                          owner_id: UUID | None = None) -> None:
+    """只写入通过筛选的资讯；观察以 run_id + news_item_id 幂等更新。
+
+    position 仅作为本轮展示顺序。重试或采集顺序变化时，同一 run 的同一资讯复用
+    原有观察行，不因位置变化插入错误记录或重复观察。
+    """
+    normalized = []
+    for entry in entries:
+        if len(entry) == 2:
+            position, item = entry
+            outcome = None
+        else:
+            position, item, outcome = entry
+        normalized.append((int(position), item, outcome))
+    if not normalized:
         return
-    if len({position for position, _ in entries}) != len(entries):
-        raise ValueError("待处理观察位置重复")
     if owner_id is None:
         owner_id = (await session.execute(select(processing_runs.c.owner_id).where(
             processing_runs.c.id == run_id))).scalar_one()
-    stamp = collected_at or now()
+    existing_rows = (await session.execute(select(
+        collection_observations.c.news_item_id,
+        func.min(collection_observations.c.position).label("position"),
+    ).where(collection_observations.c.run_id == run_id).group_by(
+        collection_observations.c.news_item_id))).mappings().all()
+    positions = {row["news_item_id"]: int(row["position"]) for row in existing_rows}
+    max_position = int(await session.scalar(select(func.max(collection_observations.c.position)).where(
+        collection_observations.c.run_id == run_id)) or 0)
     identities = {}
-    observations = []
-    for position, item in entries:
-        if position < 1:
-            raise ValueError("观察位置必须从 1 开始")
+    observations = {}
+    for _hint, item, outcome in normalized:
         item_id = item_identity(item, owner_id)
-        values = _news_values(item, item_id, owner_id, run_id, stamp, status="pending",
-                              reason="采集中，待处理", tags=[], summary=None)
+        status = getattr(outcome, "status", "kept")
+        reason = getattr(outcome, "reason", "符合筛选规则") or "符合筛选规则"
+        tags = list(getattr(outcome, "tags", []) or [])
+        summary = getattr(outcome, "summary", None)
+        values = _news_values(item, item_id, owner_id, run_id, now(), status="kept",
+                              reason=reason, tags=tags, summary=summary)
         _merge_identity(identities, item_id, values)
-        observations.append(_observation_values(item, run_id, position, item_id, None,
-                                                status="pending", reason="采集中，待处理", tags=[], summary=None))
+        if item_id not in positions:
+            max_position += 1
+            positions[item_id] = max_position
+        observations[item_id] = _observation_values(
+            item, run_id, positions[item_id], item_id, outcome,
+            status="kept", reason=reason, tags=tags, summary=summary,
+        )
     await _upsert_news_items(session, identities)
-    await _upsert_observations(session, observations)
+    await _upsert_observations(session, list(observations.values()))
 
 
 async def save_collected_news(session: AsyncSession, run_id: UUID, collected_at: datetime,
@@ -199,10 +222,26 @@ async def finish_run(sessions, run_id, version, result, originals):
             ).returning(processing_runs.c.id))
         if claimed.scalar_one_or_none() is None:
             raise ExecutionLost("该批次已提交，禁止覆盖原结果")
-        # 流式 pending 观察也必须落到最终状态，不能把正常排除项留在 pending。
-        await save_collected_news(session, run_id, collected_at, collection.items, originals, result.outcomes)
-        await session.execute(delete(collection_observations).where(
-            collection_observations.c.run_id == run_id,
-            collection_observations.c.filter_status == "pending"))
+        # 旧系统/兼容流程的最终写入；新用户流程由 save_kept_batch 流式完成。
+        await save_collected_news(session, run_id, collected_at, collection.items, originals,
+                                  result.outcomes, kept_only="sections" in result.summary)
+        await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
+            status=result.status, finished_at=now(), summary=result.summary))
+
+
+async def finish_streamed_run(sessions, run_id, version, result):
+    """流式 Batch Writer 已提交全部入选资讯后，只提交任务最终元数据与报告摘要。"""
+    async with sessions.begin() as session:
+        await guard(session, run_id, version)
+        collection = result.collection
+        collected_at = now()
+        claimed = await session.execute(update(processing_runs).where(
+            processing_runs.c.id == run_id, processing_runs.c.collected_at.is_(None)).values(
+                collected_at=collected_at,
+                source_results=[source.model_dump(mode="json") for source in collection.source_results],
+                source_failures=[],
+            ).returning(processing_runs.c.id))
+        if claimed.scalar_one_or_none() is None:
+            raise ExecutionLost("该批次已提交，禁止覆盖原结果")
         await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
             status=result.status, finished_at=now(), summary=result.summary))

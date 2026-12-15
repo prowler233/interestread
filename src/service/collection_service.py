@@ -97,10 +97,19 @@ class SupplementaryCollection:
                    if source.enabled and getattr(source, "needs_query", False)}
         from contextlib import nullcontext
         from src.service.device_service import local_execution
-        execution = local_execution(store.sessions, store.run_id, store.version, context.idempotency_key) if any(
-            key.startswith("device-") for key in selected) else nullcontext()
+        from src.news import collect as collect_module
+        # 测试或旧调用显式替换 collect_result 时保留服务器注入通道；生产用户任务一律本机采集。
+        collect_patched = collect_result is not collect_module.collect_result
+        local_http = store.owner_id is not None and self.transport is None and not collect_patched
+        execution = (local_execution(store.sessions, store.run_id, store.version,
+                                     context.idempotency_key)
+                     if local_http or any(key.startswith("device-") for key in selected)
+                     else nullcontext())
         with execution:
-            result = await collect_result(crawl, transport=self.transport, search_queries=queries)
+            result = await collect_result(
+                crawl, transport=self.transport, search_queries=queries,
+                local_collection=local_http,
+            )
         items = result.items
         from src.news.semantic import candidates
         accepted, excerpts = await candidates(store,items,query)

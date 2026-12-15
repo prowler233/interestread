@@ -205,7 +205,7 @@ export type Workflow = {
 };
 export function workflow(value?: Workflow): Workflow {
   return Object.assign(
-    { name: "Workflow", threshold: 0.5, topics: [], include: [], exclude: [] },
+    { name: "Workflow", threshold: 0.48, topics: [], include: [], exclude: [] },
     value ? JSON.parse(JSON.stringify(value)) : {},
   );
 }

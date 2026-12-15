@@ -16,8 +16,8 @@ class NewsNotFound(LookupError):
     """请求的资讯不存在。"""
 
 
-async def load_kept_news(session: AsyncSession, run_id: UUID) -> list[NewsItem]:
-    rows = (await session.execute(select(
+async def load_kept_news(session: AsyncSession, run_id: UUID, owner_id=None) -> list[NewsItem]:
+    query = select(
         collection_observations, news_items.c.title, news_items.c.url,
         news_items.c.content, news_items.c.source_excerpt, news_items.c.author,
         news_items.c.published_at, news_items.c.source_updated_at, news_items.c.version_summary,
@@ -25,7 +25,10 @@ async def load_kept_news(session: AsyncSession, run_id: UUID) -> list[NewsItem]:
     ).join(news_items).where(
         collection_observations.c.run_id == run_id,
         collection_observations.c.filter_status == "kept",
-    ).order_by(collection_observations.c.position))).mappings()
+    )
+    if owner_id is not None:
+        query = query.where(news_items.c.owner_id == owner_id)
+    rows = (await session.execute(query.order_by(collection_observations.c.position))).mappings()
     return [NewsItem.model_validate(row) for row in rows]
 
 
