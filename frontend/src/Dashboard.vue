@@ -27,6 +27,7 @@ import {
 } from "./api";
 import Modal from "./Modal.vue";
 import Pager from "./Pager.vue";
+import BulkSelect from "./BulkSelect.vue";
 
 type Run = {
   task_title?: string;
@@ -154,20 +155,29 @@ const hasSearch = computed(
     settings.value?.server.llm.search.enabled &&
     configured(settings.value.server.llm.search.provider, "search"),
 );
-const chosen = computed(
+const runSources = ref<string[]>([]);
+const sourceSearch = ref("");
+const executable = computed(
   () =>
     settings.value?.sources.filter(
-      (s) =>
-        s.enabled &&
-        s.authorized &&
-        !s.unavailable_reason &&
-        settings.value?.effective.source_ids.includes(s.id),
+      (s) => s.enabled && s.authorized && !s.unavailable_reason,
     ) ?? [],
 );
-const unavailable = computed(
-  () =>
-    (settings.value?.effective.source_ids.length ?? 0) - chosen.value.length,
+const shownSources = computed(() =>
+  executable.value.filter((s) =>
+    s.name.toLowerCase().includes(sourceSearch.value.trim().toLowerCase()),
+  ),
 );
+const chosen = computed(() =>
+  executable.value.filter((s) => runSources.value.includes(s.id)),
+);
+const unavailable = computed(() => {
+  const available = new Set(executable.value.map((s) => s.id));
+  return (
+    settings.value?.effective.source_ids.filter((id) => !available.has(id))
+      .length ?? 0
+  );
+});
 const limited = computed(
   () =>
     usage.value &&
@@ -188,6 +198,10 @@ async function newTask() {
   try {
     await loadSettings();
     selectedTopics.value = [];
+    sourceSearch.value = "";
+    runSources.value = executable.value
+      .filter((s) => settings.value?.effective.source_ids.includes(s.id))
+      .map((s) => s.id);
     maxItems.value = 200;
     creating.value = true;
   } finally {
@@ -546,20 +560,52 @@ onUnmounted(() => clearInterval(timer));
           <strong>本次采集 · {{ chosen.length }} 个来源</strong
           ><a href="#sources">管理信息源 →</a>
         </div>
-        <p v-if="!chosen.length" class="alert">请先选择可用的信息源。</p>
-        <details v-else>
-          <summary>
+        <template v-if="executable.length">
+          <div class="topic-head">
+            <input
+              type="search"
+              aria-label="搜索本次来源"
+              placeholder="搜索本次来源"
+              v-model="sourceSearch"
+            />
+            <BulkSelect
+              scope="本次显示的来源"
+              :items="shownSources.map((s) => s.id)"
+              :selected="runSources"
+              :busy="busy"
+              @change="runSources = $event"
+            />
+          </div>
+          <div class="topic-picker source-picker">
+            <label
+              v-for="s in shownSources"
+              :key="s.id"
+              class="topic-option"
+              :class="{ selected: runSources.includes(s.id) }"
+            >
+              <input
+                type="checkbox"
+                v-model="runSources"
+                :value="s.id"
+                :disabled="busy"
+              />
+              <span>{{ s.name }}</span>
+            </label>
+          </div>
+          <p v-if="!shownSources.length">没有匹配的来源</p>
+          <p>
             {{
-              chosen
-                .slice(0, 3)
-                .map((s) => s.name)
-                .join("、")
-            }}{{ chosen.length > 3 ? " 等 · 展开查看" : "" }}
-          </summary>
-          <p>{{ chosen.map((s) => s.name).join("、") }}</p>
-        </details>
-        <p v-if="unavailable > 0">
-          {{ unavailable }} 项暂不可用，本次将跳过。可在信息源查看设备状态。
+              chosen.length
+                ? "本次选择不更改默认信息源。"
+                : "请至少选择一个来源。"
+            }}
+          </p>
+        </template>
+        <p v-else class="alert">
+          当前没有可执行的来源。请检查<a href="#devices">设备连接与授权</a>。
+        </p>
+        <p v-if="unavailable">
+          {{ unavailable }} 个默认来源暂不可用，本次跳过。
         </p>
         <div v-if="!topics.length" class="alert">
           尚未配置 Workflow 主题。请先到
@@ -571,7 +617,11 @@ onUnmounted(() => clearInterval(timer));
             <strong>选择本次执行的主题 · 可多选</strong>
             <a href="#preferences" @click="creating = false">管理主题 →</a>
           </div>
-          <div class="topic-picker" role="group" aria-label="选择 Workflow 主题">
+          <div
+            class="topic-picker"
+            role="group"
+            aria-label="选择 Workflow 主题"
+          >
             <label
               v-for="t in topics"
               :key="t.id"
@@ -609,7 +659,8 @@ onUnmounted(() => clearInterval(timer));
             </option>
           </select>
           <small
-            >按规范化 URL 去重后的有效资讯计算。达到上限后不再发起新的来源或搜索请求，已发出请求正常结束；各来源自身
+            >按规范化 URL
+            去重后的有效资讯计算。达到上限后不再发起新的来源或搜索请求，已发出请求正常结束；各来源自身
             limit 仍然生效。</small
           >
         </label>
@@ -633,13 +684,15 @@ onUnmounted(() => clearInterval(timer));
         <template v-if="selected.summary.diagnostics.funnel.sources">
           <dt>来源状态</dt>
           <dd>
-            成功 {{ selected.summary.diagnostics.funnel.sources.success }} · 无数据
-            {{ selected.summary.diagnostics.funnel.sources.empty }} · 失败
+            成功 {{ selected.summary.diagnostics.funnel.sources.success }} ·
+            无数据 {{ selected.summary.diagnostics.funnel.sources.empty }} ·
+            失败
             {{ selected.summary.diagnostics.funnel.sources.failed }}
-            <template
-              v-if="selected.summary.diagnostics.funnel.sources.skipped"
+            <template v-if="selected.summary.diagnostics.funnel.sources.skipped"
               >· 未执行
-              {{ selected.summary.diagnostics.funnel.sources.skipped }}</template
+              {{
+                selected.summary.diagnostics.funnel.sources.skipped
+              }}</template
             >
           </dd>
         </template>
@@ -653,9 +706,11 @@ onUnmounted(() => clearInterval(timer));
         <template v-if="selected.summary.diagnostics.funnel.limit">
           <dt>采集上限</dt>
           <dd>
-            任务上限 {{ selected.summary.diagnostics.funnel.limit.max_items ?? "不限" }}
+            任务上限
+            {{ selected.summary.diagnostics.funnel.limit.max_items ?? "不限" }}
             · 全局截断
-            {{ selected.summary.diagnostics.funnel.limit.global_dropped }} · 来源截断
+            {{ selected.summary.diagnostics.funnel.limit.global_dropped }} ·
+            来源截断
             {{ selected.summary.diagnostics.funnel.limit.source_dropped }}
           </dd>
         </template>
@@ -671,7 +726,8 @@ onUnmounted(() => clearInterval(timer));
           <dt>URL / 内容去重</dt>
           <dd>
             搜索重复
-            {{ selected.summary.diagnostics.funnel.duplicate.search }} · 语义重复
+            {{ selected.summary.diagnostics.funnel.duplicate.search }} ·
+            语义重复
             {{ selected.summary.diagnostics.funnel.duplicate.semantic }}
           </dd>
         </template>
@@ -684,18 +740,20 @@ onUnmounted(() => clearInterval(timer));
           </dd>
         </template>
         <template
-          v-if="
-            selected.summary.diagnostics.funnel.semantic?.considered
-          "
+          v-if="selected.summary.diagnostics.funnel.semantic?.considered"
         >
           <dt>语义筛选</dt>
           <dd>
-            保留 {{ selected.summary.diagnostics.funnel.semantic.kept }} · 未达阈值
+            保留 {{ selected.summary.diagnostics.funnel.semantic.kept }} ·
+            未达阈值
             {{ selected.summary.diagnostics.funnel.semantic.below_threshold }} ·
             排除词
-            {{ selected.summary.diagnostics.funnel.semantic.excluded_by_keyword }}
+            {{
+              selected.summary.diagnostics.funnel.semantic.excluded_by_keyword
+            }}
             · 无正文
-            {{ selected.summary.diagnostics.funnel.semantic.missing_body }} · 重复
+            {{ selected.summary.diagnostics.funnel.semantic.missing_body }} ·
+            重复
             {{ selected.summary.diagnostics.funnel.semantic.duplicate }}
           </dd>
         </template>
@@ -757,14 +815,16 @@ onUnmounted(() => clearInterval(timer));
         ['success', 'partial'].includes(selected.status)
       "
       title="Workflow 报告"
-      class="workflow-preview" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"
+      class="workflow-preview"
+      sandbox="allow-popups allow-popups-to-escape-sandbox"
+      referrerpolicy="no-referrer"
       :src="'/api/runs/' + selected.run_id + '/report/preview'"
     ></iframe>
     <small>任务 ID</small><code>{{ selected.run_id }}</code>
     <small>Trace ID</small><code>{{ selected.trace_id }}</code>
     <div v-for="e in errors" :key="e.occurred_at" class="alert">
-      {{ date(e.occurred_at) }} · {{ stageLabel(e.stage) }} ·
-      {{ e.error_type }}<br />{{ e.reason }}
+      {{ date(e.occurred_at) }} · {{ stageLabel(e.stage) }} · {{ e.error_type
+      }}<br />{{ e.reason }}
     </div>
     <button
       v-if="['queued', 'running'].includes(selected.status)"
@@ -828,6 +888,15 @@ onUnmounted(() => clearInterval(timer));
   max-height: 280px;
   overflow: auto;
   padding: 2px;
+}
+.source-picker {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 175px), 1fr));
+  max-height: 190px;
+  overflow-wrap: anywhere;
+}
+.topic-head input[type="search"] {
+  flex: 1;
+  min-width: 0;
 }
 .topic-option {
   display: flex;

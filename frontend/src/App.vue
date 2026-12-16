@@ -4,6 +4,7 @@ import {
   LayoutDashboard,
   Newspaper,
   Rss,
+  Monitor,
   Orbit,
   SlidersHorizontal,
   KeyRound,
@@ -31,6 +32,7 @@ import Dashboard from "./Dashboard.vue";
 import Investigation from "./Investigation.vue";
 import Library from "./Library.vue";
 import Sources from "./Sources.vue";
+import Devices from "./Devices.vue";
 import Account from "./Account.vue";
 import Admin from "./Admin.vue";
 
@@ -39,6 +41,7 @@ const nav = [
   ["news", "资讯库", Newspaper],
   ["events", "事件追踪", Orbit],
   ["sources", "信息源", Rss],
+  ["devices", "设备与授权", Monitor],
   ["preferences", "个人设置", SlidersHorizontal],
   ["keys", "API 密钥", KeyRound],
   ["security", "账户安全", ShieldCheck],
@@ -157,6 +160,7 @@ onMounted(start);
         <button class="soft" @click="loadSettings">重新加载</button>
       </div>
       <Sources v-else-if="tab[0] === 'sources'" />
+      <Devices v-else-if="tab[0] === 'devices'" />
       <Dashboard v-else-if="tab[0] === 'tasks'" />
       <Library
         v-else-if="tab[0] === 'news' || tab[0] === 'events'"

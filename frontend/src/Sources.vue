@@ -1,16 +1,12 @@
 <script setup lang="ts">
 import { computed, ref, onMounted, onUnmounted } from "vue";
-import { api, settings, loadSettings, notify, type Settings } from "./api";
+import { api, settings, loadSettings, notify } from "./api";
 import BulkSelect from "./BulkSelect.vue";
 
 const channels = [
   ["newsnow", "NewsNow", "拉取所选平台的榜单，新账户默认选择知乎热榜。"],
   ["feed", "Feed", "拉取 RSS、Atom 或 JSON Feed。添加后会先验证地址和内容。"],
-  [
-    "opencli",
-    "OpenCLI",
-    "从已授权的本机能力中选择。搜索使用个人设置中的包含关键词。",
-  ],
+  ["opencli", "OpenCLI", "选择已授权的平台搜索和榜单。"],
 ] as const;
 const ids = ref([...(settings.value?.effective.source_ids ?? [])]);
 const available = computed(
@@ -20,56 +16,74 @@ const available = computed(
     ) ?? [],
 );
 const availableIds = computed(() => new Set(available.value.map((s) => s.id)));
+// 可保存个人偏好与设备当前能否执行分开判断。
+const choices = computed(
+  () =>
+    settings.value?.sources.filter(
+      (s) =>
+        s.enabled &&
+        (availableIds.value.has(s.id) ||
+          (s.channel !== "opencli" &&
+            s.unavailable_reason === "local_http_required")),
+    ) ?? [],
+);
 const group = (channel: string) =>
-  available.value.filter((s) => s.channel === channel);
-const listedSources = (channel: string) =>
-  settings.value?.sources.filter((s) => s.channel === channel && s.enabled) ??
-  [];
-const missing = computed(() => {
-  const listed = new Set(available.value.map((s) => s.id));
-  for (const d of settings.value?.devices ?? [])
-    for (const id of Object.values(d.source_ids ?? {})) listed.add(id);
-  return ids.value.filter((id) => !listed.has(id));
+  choices.value.filter((s) => s.channel === channel);
+const savedIds = computed(
+  () => new Set(settings.value?.effective.source_ids ?? []),
+);
+const search = ref("");
+const unavailable = computed(() => {
+  const listed = new Set(choices.value.map((s) => s.id));
+  const options = new Map<
+    string,
+    { id: string; name: string; reason: string }
+  >();
+  const addOption = (id: string, name: string, reason: string) => {
+    if (!listed.has(id)) options.set(id, { id, name, reason });
+  };
+  for (const s of settings.value?.sources ?? []) {
+    if (s.channel !== "opencli" || savedIds.value.has(s.id))
+      addOption(s.id, s.name, s.enabled ? "未授权" : "来源已停用");
+  }
+  for (const d of settings.value?.devices ?? []) {
+    for (const [key, id] of Object.entries(d.source_ids)) {
+      const reason = !settings.value?.server.platforms_enabled
+        ? "服务已关闭"
+        : !d.seen_at || Date.now() - Date.parse(d.seen_at) > 120000
+          ? "设备离线"
+          : !d.authorized.includes(key)
+            ? "未授权"
+            : d.login_status[key] === "not_logged_in"
+              ? "未登录"
+              : "状态待确认";
+      addOption(id, key, d.name + " · " + d.id.slice(0, 6) + " · " + reason);
+    }
+  }
+  for (const id of new Set([...savedIds.value, ...ids.value])) {
+    if (!options.has(id))
+      addOption(
+        id,
+        id.replace(/^device-[a-f0-9]{32}-/, ""),
+        "已不在来源目录中",
+      );
+  }
+  return [...options.values()].sort(
+    (a, b) =>
+      Number(savedIds.value.has(b.id)) - Number(savedIds.value.has(a.id)),
+  );
 });
+const matches = computed(() =>
+  unavailable.value.filter((s) =>
+    (s.name + " " + s.reason)
+      .toLowerCase()
+      .includes(search.value.trim().toLowerCase()),
+  ),
+);
 const personal = (id: string) => settings.value?.feeds.find((f) => f.id === id);
 const busy = ref(false),
   name = ref(""),
-  url = ref(""),
-  device = ref(""),
-  token = ref(""),
-  filters = ref<Record<string, string>>({});
-type Device = Settings["devices"][number];
-function matches(d: Device) {
-  const term = filters.value[d.id]?.trim().toLowerCase() ?? "";
-  return d.capabilities.filter((key) => key.toLowerCase().includes(term));
-}
-const origin = location.origin;
-const stateLabels: Record<string, string> = {
-  connected: "OpenCLI 已连接 · 浏览器已连接",
-  disconnected: "OpenCLI 已连接 · 浏览器未连接",
-  missing: "未安装 OpenCLI",
-  logged_in: "已登录",
-  public: "公开读取",
-  not_logged_in: "未登录",
-  unknown: "登录状态未知",
-  error: "检测失败",
-};
-function stateOf(d: Device, key: string) {
-  if (!d.checked_at) return "待检测";
-  if (!d.seen_at || Date.now() - Date.parse(d.seen_at) > 120000)
-    return "设备离线";
-  if (Date.now() - Date.parse(d.checked_at) > 240000) return "检测已过期";
-  if (d.source_ids[key] && !settings.value?.server.platforms_enabled)
-    return "服务已关闭";
-  return stateLabels[d.login_status?.[key] ?? "unknown"];
-}
-const availableKeys = (d: Device) =>
-  matches(d).filter((k) => d.usable?.includes(k));
-const workflowKeys = (d: Device) =>
-  availableKeys(d)
-    .filter((k) => d.authorized.includes(k))
-    .map((k) => d.source_ids[k])
-    .filter(Boolean);
+  url = ref("");
 let timer: number;
 onMounted(() => {
   let polling = false;
@@ -88,8 +102,8 @@ onMounted(() => {
 onUnmounted(() => clearInterval(timer));
 const dirty = computed(
   () =>
-    JSON.stringify(ids.value) !==
-    JSON.stringify(settings.value?.effective.source_ids),
+    ids.value.length !== savedIds.value.size ||
+    ids.value.some((id) => !savedIds.value.has(id)),
 );
 async function act(fn: () => Promise<void>) {
   if (busy.value) return;
@@ -103,7 +117,7 @@ async function act(fn: () => Promise<void>) {
 }
 const saving = ref(false);
 const valid = computed(() => {
-  const allowed = availableIds.value;
+  const allowed = new Set(choices.value.map((s) => s.id));
   const saved = new Set(settings.value?.effective.source_ids);
   return ids.value.every((id) => id && (allowed.has(id) || saved.has(id)));
 });
@@ -127,75 +141,24 @@ function add() {
       name: name.value,
       url: url.value,
     });
-    if (
-      settings.value?.devices.some((d) =>
-        d.usable.some(
-          (k) =>
-            ["fetch_url", "http_collect"].includes(k) &&
-            d.authorized.includes(k),
-        ),
-      )
-    )
-      ids.value.push(feed.id);
+    ids.value.push(feed.id);
     name.value = url.value = "";
-    notify("Feed 验证通过，授权本机采集后可用于 Workflow");
+    notify("Feed 验证通过，保存后加入 Workflow");
   });
 }
-function bind() {
+function remove(id: string) {
+  if (!window.confirm("确认删除该个人 Feed？")) return;
   return act(async () => {
-    token.value = (
-      await api<{ token: string }>("/me/devices", "POST", {
-        name: device.value,
-      })
-    ).token;
-    device.value = "";
+    await api("/me/feeds/" + id.slice(9), "DELETE");
+    ids.value = ids.value.filter((key) => key !== id);
   });
-}
-function remove(id: string, isDevice = false) {
-  if (
-    !window.confirm(
-      isDevice
-        ? "解绑后该设备令牌及所有授权立即失效。确认解绑？"
-        : "确认删除该个人 Feed？",
-    )
-  )
-    return;
-  return act(async () => {
-    await api(
-      isDevice ? "/me/devices/" + id : "/me/feeds/" + id.slice(9),
-      "DELETE",
-    );
-    if (isDevice) token.value = "";
-    ids.value = ids.value.filter((key) =>
-      isDevice
-        ? !key.startsWith("device-" + id.replaceAll("-", "") + "-")
-        : key !== id,
-    );
-  });
-}
-function authorize(d: Device, authorized: string[]) {
-  return act(async () => {
-    await api("/me/devices/" + d.id, "PUT", { authorized });
-    const prefix = "device-" + d.id.replaceAll("-", "") + "-";
-    const removed = new Set(
-      d.authorized
-        .filter((key) => !authorized.includes(key))
-        .map((key) => prefix + key.replace(" ", ".")),
-    );
-    ids.value = ids.value.filter((id) => !removed.has(id));
-  });
-}
-function toggleCapability(d: Device, key: string) {
-  return authorize(
-    d,
-    d.authorized.includes(key)
-      ? d.authorized.filter((k) => k !== key)
-      : [...d.authorized, key],
-  );
 }
 </script>
 <template>
-  <h2 class="heading">信息源</h2>
+  <div class="row heading">
+    <h2>信息源</h2>
+    <a href="#devices">设备与授权</a>
+  </div>
   <div class="row bar source-bar">
     <strong>Workflow · 已选 {{ ids.length }}</strong>
     <BulkSelect
@@ -228,9 +191,12 @@ function toggleCapability(d: Device, key: string) {
         >
       </h3>
       <BulkSelect
-        v-if="channel !== 'opencli'"
         :scope="title"
-        :items="group(channel).map((s) => s.id)"
+        :items="
+          group(channel)
+            .filter((s) => availableIds.has(s.id))
+            .map((s) => s.id)
+        "
         :selected="ids"
         :busy="busy"
         @change="ids = $event"
@@ -255,148 +221,28 @@ function toggleCapability(d: Device, key: string) {
       <button :disabled="busy || !name || !url">验证并添加</button>
       <small>请勿填写带访问密钥的地址。</small>
     </form>
-    <template v-if="channel === 'opencli'">
-      <form class="row" @submit.prevent="bind">
-        <input
-          v-model.trim="device"
-          aria-label="设备名称"
-          placeholder="设备名称"
-          required
-          maxlength="64"
-        />
-        <button :disabled="busy || !device || !!token">绑定设备</button>
-      </form>
-      <p>
-        同机运行 <code>./start</code> 会自动检测当前环境的 OpenCLI。
-        在启动终端输入设备令牌后自动同步，授权所需能力。每 90 秒检查登录状态，每
-        10 分钟更新目录。
-      </p>
-      <p>
-        仅当设备与服务分开运行时，在安装了 OpenCLI 的设备上执行
-        <code>uv run python -m src.local_worker {{ origin }}</code
-        >。
-      </p>
-      <div v-if="token" class="secret">
-        设备令牌仅显示一次，请妥善保存。<code>{{ token }}</code>
-        <button class="soft" @click="token = ''">关闭</button>
-      </div>
-      <details v-for="d in settings?.devices" :key="d.id">
-        <summary>
-          {{ d.name }} ·
-          {{
-            d.seen_at && Date.now() - Date.parse(d.seen_at) > 120000
-              ? "设备离线"
-              : (stateLabels[d.bridge ?? ""] ?? "等待连接检测")
-          }}
-          · 已授权 {{ d.authorized.length }} / {{ d.capabilities.length }} ·
-          {{
-            d.seen_at
-              ? "最近连接 " + new Date(d.seen_at).toLocaleString()
-              : "等待连接"
-          }}
-        </summary>
-        <div class="row">
-          <input
-            v-model="filters[d.id]"
-            placeholder="搜索平台或命令"
-            aria-label="筛选能力"
-          />
-          <BulkSelect
-            :scope="d.name"
-            :items="availableKeys(d)"
-            :selected="d.authorized"
-            :busy="busy"
-            grant
-            :filtered="!!filters[d.id]?.trim()"
-            @change="authorize(d, $event)"
-          />
-          <button class="soft" :disabled="busy" @click="remove(d.id, true)">
-            解绑设备
-          </button>
-        </div>
-        <p>
-          授权立即生效，允许 Agent 使用。勾选 Workflow
-          后需保存选择。未登录请在本机浏览器登录，等待状态同步。灰色项目暂不可执行。
-        </p>
-        <p v-if="!matches(d).length">
-          {{ d.capabilities.length ? "没有匹配的能力" : "等待设备同步能力" }}
-        </p>
-        <div class="row">
-          <span
-            >当前筛选可用 {{ availableKeys(d).length }} /
-            {{ matches(d).length }}</span
-          >
-          <BulkSelect
-            :scope="d.name + ' Workflow'"
-            :items="workflowKeys(d)"
-            :selected="ids"
-            :busy="busy"
-            @change="ids = $event"
-          />
-        </div>
-        <div class="caps" v-if="matches(d).length">
-          <div class="cap head">
-            <span>平台与命令</span><span>状态</span><span>授权</span
-            ><span>Workflow</span>
-          </div>
-          <div
-            class="cap"
-            v-for="key in matches(d)"
-            :key="key"
-            :class="{ locked: !d.usable?.includes(key) }"
-          >
-            <span>{{ key }}</span>
-            <span>{{ stateOf(d, key) }}</span>
-            <input
-              type="checkbox"
-              :aria-label="key + ' 授权'"
-              :disabled="busy || !d.usable?.includes(key)"
-              :checked="d.authorized.includes(key)"
-              @click.prevent="toggleCapability(d, key)"
-            />
-            <input
-              type="checkbox"
-              v-if="d.source_ids[key]"
-              :aria-label="key + ' Workflow'"
-              :disabled="
-                busy || !d.usable?.includes(key) || !d.authorized.includes(key)
-              "
-              v-model="ids"
-              :value="d.source_ids?.[key]"
-            />
-            <button
-              v-if="!d.usable?.includes(key) && d.authorized.includes(key)"
-              class="link revoke"
-              :disabled="busy"
-              @click="toggleCapability(d, key)"
-            >
-              撤销已有授权
-            </button>
-            <button
-              v-if="
-                !d.usable?.includes(key) && ids.includes(d.source_ids?.[key])
-              "
-              class="link revoke"
-              :disabled="busy"
-              @click="ids = ids.filter((id) => id !== d.source_ids[key])"
-            >
-              移出 Workflow
-            </button>
-          </div>
-        </div>
-      </details>
-      <p v-if="!settings?.devices.length">
-        尚未绑定设备。绑定后在这里统一管理平台授权和采集选择。
-      </p>
-    </template>
-    <div class="choices" v-if="channel !== 'opencli'">
-      <div v-for="s in listedSources(channel)" :key="s.id">
+    <p
+      v-if="
+        group(channel).some(
+          (s) => s.unavailable_reason === 'local_http_required',
+        )
+      "
+    >
+      可先勾选并保存。执行采集前请连接已授权设备。
+    </p>
+    <p v-if="!group(channel).length">
+      暂无可选来源。<a v-if="channel === 'opencli'" href="#devices"
+        >查看设备与授权</a
+      >
+    </p>
+    <div class="choices">
+      <div v-for="s in group(channel)" :key="s.id">
         <label
           ><input
             type="checkbox"
             v-model="ids"
             :value="s.id"
-            :disabled="busy || !s.authorized || !!s.unavailable_reason"
+            :disabled="busy || saving"
           />{{ s.name }}</label
         >
         <template v-if="personal(s.id)">
@@ -407,21 +253,36 @@ function toggleCapability(d: Device, key: string) {
         </template>
       </div>
     </div>
-    <p
-      v-if="
-        listedSources(channel).some(
-          (s) => s.unavailable_reason === 'local_http_required',
-        )
-      "
-    >
-      请连接本机设备并授权 http_collect 或 fetch_url。
-    </p>
   </section>
-  <section v-if="missing.length" class="card">
-    <h3>暂不可用，可取消选择</h3>
-    <label v-for="id in missing" :key="id"
-      ><input type="checkbox" v-model="ids" :value="id" />{{ id }}</label
-    >
+  <section v-if="unavailable.length" class="card channel">
+    <div class="row">
+      <h3>暂不可用，可取消选择</h3>
+      <input
+        v-model="search"
+        type="search"
+        placeholder="搜索来源或设备"
+        aria-label="搜索暂不可用来源"
+      />
+    </div>
+    <p>
+      已保存的选项可取消或重新勾选，保存后生效。暂不可用的来源不会参与采集。
+    </p>
+    <div class="choices unavailable">
+      <label v-for="s in matches" :key="s.id">
+        <input
+          type="checkbox"
+          v-model="ids"
+          :value="s.id"
+          :disabled="
+            busy || saving || (!savedIds.has(s.id) && !ids.includes(s.id))
+          "
+        />
+        <span
+          >{{ s.name }}<small>{{ s.reason }}</small></span
+        >
+      </label>
+    </div>
+    <p v-if="!matches.length">没有匹配的来源</p>
   </section>
 </template>
 <style scoped>
@@ -477,44 +338,14 @@ section > label input {
   flex: none;
   accent-color: #177663;
 }
-.caps {
-  max-height: 410px;
+.unavailable {
+  max-height: 420px;
   overflow: auto;
 }
-.cap {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) 96px 48px 80px;
-  align-items: center;
-  padding: 10px 4px;
-  border-bottom: 1px solid #e6e9ef;
-  font-size: 14px;
-}
-.cap input {
-  justify-self: center;
-}
-.cap span:nth-child(n + 3) {
-  text-align: center;
-}
-.cap.locked {
-  color: #717988;
-  background: #f4f5f8;
-}
-.cap.head {
-  font-weight: 600;
-  background: #f5f6fb;
-  position: sticky;
-  top: 0;
-  z-index: 1;
-}
-.revoke {
-  grid-column: 1/-1;
-  justify-self: start;
-}
-@media (max-width: 580px) {
-  .cap {
-    grid-template-columns: minmax(0, 1fr) 66px 34px 58px;
-    font-size: 12px;
-  }
+.choices label:has(:disabled) {
+  cursor: not-allowed;
+  color: var(--muted);
+  background: #f6f7fb;
 }
 @media (max-width: 680px) {
   .source-bar.bar {
@@ -529,10 +360,6 @@ section > label input {
     flex: 0 0 auto;
   }
 }
-summary {
-  cursor: pointer;
-  padding: 12px 0;
-}
 .row {
   flex-wrap: wrap;
   gap: 8px;
@@ -544,11 +371,6 @@ summary {
 .fields {
   align-items: end;
 }
-.secret {
-  padding: 14px;
-  background: #fff5db;
-}
-.secret code,
 small {
   display: block;
   margin: 6px 0;
