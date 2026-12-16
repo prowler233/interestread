@@ -3,7 +3,7 @@ import asyncio
 import json
 import logging
 from uuid import UUID
-from time import monotonic
+from time import monotonic, perf_counter
 
 from celery import Celery
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -16,10 +16,12 @@ from src.service.extraction_service import run_pipeline
 from src.service.run_service import (RunInProgress, fail_unclaimed, get_run_execution,
     next_dispatch, record_dispatch, reconcile_runs, lock_dispatcher)
 from src.service.dispatch_service import DispatchAdmission
-from src.tracing import current_span_id, log_event, span, trace, trace_headers
+from src.tracing import current_span_id, log_event, log_exception_once, span, trace, trace_headers
+from src.logging_setup import configure_logging
 
 
 logger = logging.getLogger(__name__)
+configure_logging("worker")
 queue_settings = QueueSettings()
 celery_app = Celery("interetread", broker=queue_settings.redis_url.get_secret_value())
 celery_app.conf.update(
@@ -39,6 +41,7 @@ async def execute_run(run_id, *, session_factory=None, transport=None, ai_client
 
 
 async def _execute_run(run_id, session_factory, transport, ai_client, hooks, current, staged):
+    started = perf_counter()
     engine = None
     if session_factory is None:
         engine = create_async_engine(DatabaseSettings().sqlalchemy_url(), hide_parameters=True)
@@ -72,7 +75,14 @@ async def _execute_run(run_id, session_factory, transport, ai_client, hooks, cur
             current.set_attribute("error.type", type(exc).__name__)
             await fail_unclaimed(session_factory, run_id, type(exc).__name__,
                                  expected_version=row["execution_version"])
-            log_event(logger, logging.ERROR, "worker_run_failed", run_id=run_id, error_type=type(exc).__name__)
+            elapsed = round((perf_counter() - started) * 1000, 3)
+            if not log_exception_once(
+                logger, "worker_run_failed", exc, run_id=run_id, stage="worker",
+                request_target=f"run:{run_id}", duration_ms=elapsed, retry_count=0,
+                context={"component": "worker", "task": "execute_run"},
+            ):
+                log_event(logger, logging.ERROR, "worker_run_failed", run_id=run_id,
+                          error_type=type(exc).__name__, duration_ms=elapsed)
     finally:
         if engine is not None:
             await engine.dispose()
@@ -105,6 +115,11 @@ async def dispatch_one(sessions, publish, redispatch_seconds=None, *, settings=N
         except Exception as exc:
             # 异常消息可能包含凭据，因此只保存异常类型。
             failure = type(exc).__name__
+            log_exception_once(
+                logger, "outbox_publish_failed", exc, run_id=run_id,
+                level=logging.WARNING, stage="dispatch", request_target="outbox.publish",
+                retry_count=0, context={"component": "dispatcher"},
+            )
         await record_dispatch(session, run_id, timestamp=now(),
             redispatch_seconds=redispatch_seconds if redispatch_seconds is not None else settings.redispatch_seconds,
             redispatch_max_seconds=settings.redispatch_max_seconds, failure=failure)
@@ -178,7 +193,13 @@ async def serve():
                         pass
                 continue
             except Exception as exc:
-                log_event(logger, logging.ERROR, "task_dispatch_failed", error_type=type(exc).__name__)
+                if not log_exception_once(
+                    logger, "task_dispatch_failed", exc, stage="dispatch",
+                    request_target="outbox.reconcile", retry_count=0,
+                    context={"component": "dispatcher"},
+                ):
+                    log_event(logger, logging.ERROR, "task_dispatch_failed",
+                              error_type=type(exc).__name__)
             await asyncio.sleep(settings.poll_interval)
     finally:
         retention.cancel()
@@ -188,7 +209,7 @@ async def serve():
         await engine.dispose()
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
+    configure_logging("worker", stream=True)
     try:
         asyncio.run(serve())
     except KeyboardInterrupt:

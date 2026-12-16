@@ -5,13 +5,14 @@
 """
 import asyncio
 import logging
+from time import perf_counter
 from dataclasses import dataclass, field
 
 from sqlalchemy import update
 
 from src.db.database import ExecutionLost, guard
 from src.db.tables import processing_runs
-from src.tracing import span
+from src.tracing import log_exception_once, span
 from src.db.save_run_results import save_kept_batch
 
 logger = logging.getLogger(__name__)
@@ -152,6 +153,7 @@ class NewsBatchWriter:
 
     async def _flush_with_retry(self, batch) -> None:
         last = None
+        started = perf_counter()
         for attempt in range(self.retries + 1):
             try:
                 with span("workflow.batch_write") as write_span:
@@ -176,8 +178,12 @@ class NewsBatchWriter:
                 await asyncio.sleep(self.retry_delay * (2 ** attempt))
                 if self.error is not None:
                     raise self.error
-        logger.warning("batch_write_failed run_id=%s error_type=%s",
-                       self.run_id, type(last).__name__)
+        log_exception_once(
+            logger, "batch_write_failed", last, run_id=self.run_id, level=logging.WARNING,
+            stage="store", request_target=f"run:{self.run_id}", retry_count=self.retries,
+            duration_ms=round((perf_counter() - started) * 1000, 3),
+            context={"component": "batch_writer", "items": len(batch)},
+        )
         raise PendingWriteError("入选资讯批量写入失败") from last
 
     async def _worker(self) -> None:

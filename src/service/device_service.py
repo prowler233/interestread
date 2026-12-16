@@ -13,7 +13,10 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from config.crawl_settings import CrawlSettings, NewsNowSource, RAJSource
 from src.db.database import ExecutionLost, guard, now
-from src.db.tables import device_jobs as jobs, processing_runs as runs, user_devices as devices, users
+from src.db.tables import (
+    device_jobs as jobs, device_pairings as pairings, processing_runs as runs,
+    user_devices as devices, user_preferences, users,
+)
 from src.news.parse import normalize_url
 from src.service.account_service import token_digest
 from src.service.personal_source_service import (
@@ -23,6 +26,7 @@ from src.service.personal_source_service import (
 from src.schemas import LocalItem
 from src.db.tables import task_outbox
 from src.service.workflow_stage_service import current_stage, wake_workflow
+from src.tracing import current_traceparent, span, traceparent_for
 
 _execution = ContextVar("local_collection")
 
@@ -41,6 +45,17 @@ class LocalCollectionUnavailable(ValueError):
 
 class LocalCollectionFailed(ValueError):
     """本机设备未完成采集、超时或明确失败。"""
+
+
+class PairingError(ValueError):
+    """设备配对请求无效、过期或已使用。"""
+
+
+class PairingPending(PairingError):
+    """设备配对请求尚未通过已登录网页确认。"""
+
+
+PAIRING_TTL = timedelta(minutes=10)
 
 
 def has_local_execution():
@@ -77,6 +92,168 @@ async def bind(sessions, owner, name):
         await session.execute(insert(devices).values(id=uid, user_id=owner, name=name,
             digest=token_digest(token), capabilities=[], authorized=[]))
     return {"id": uid, "token": token}
+
+
+async def pair_start(sessions, client_id, name):
+    """创建一次性配对请求；审批只接受已有网页会话，密钥不进入 URL 请求行。"""
+    uid, secret = uuid4(), secrets.token_urlsafe(32)
+    stamp = now()
+    async with sessions.begin() as session:
+        await session.execute(delete(pairings).where(
+            pairings.c.expires_at < stamp - timedelta(days=1)))
+        await session.execute(insert(pairings).values(
+            id=uid, secret_hash=token_digest(secret), client_id=client_id, name=name,
+            created_at=stamp, expires_at=stamp + PAIRING_TTL))
+    return {"request_id": str(uid), "secret": secret,
+            "expires_at": (stamp + PAIRING_TTL).isoformat()}
+
+
+async def pair_approve(sessions, owner, request_id, secret):
+    """使用当前登录账户确认配对，同一账户重复确认保持幂等。"""
+    async with sessions.begin() as session:
+        row = (await session.execute(select(pairings).where(
+            pairings.c.id == request_id).with_for_update())).mappings().one_or_none()
+        if (not row or not secrets.compare_digest(row["secret_hash"], token_digest(secret))):
+            raise PairingError("配对请求无效")
+        if row["expires_at"] <= now():
+            raise PairingError("配对请求已过期，请重启本机客户端")
+        if row["claimed_at"] is not None:
+            raise PairingError("配对请求已使用")
+        if row["approved_by"] not in (None, owner):
+            raise PairingError("配对请求属于其他账户")
+        if row["approved_by"] is None:
+            await session.execute(update(pairings).where(pairings.c.id == request_id).values(
+                approved_by=owner, approved_at=now()))
+    return {"ok": True}
+
+
+async def _remap_preferences(session, owner, keeper_id, duplicate_ids):
+    """把待删除设备的来源选择迁移到保留设备，保留其余偏好和顺序。"""
+    row = (await session.execute(select(user_preferences).where(
+        user_preferences.c.user_id == owner).with_for_update())).mappings().one_or_none()
+    if not row:
+        return
+    values = dict(row["preferences"] or {})
+    selected = values.get("source_ids")
+    if not isinstance(selected, list):
+        return
+    changed = False
+    remapped = []
+    for sid in selected:
+        if not isinstance(sid, str):
+            continue
+        for duplicate_id in duplicate_ids:
+            prefix = f"device-{duplicate_id.hex}-"
+            if sid.startswith(prefix):
+                sid = f"device-{keeper_id.hex}-" + sid[len(prefix):]
+                changed = True
+                break
+        if sid not in remapped:
+            remapped.append(sid)
+    if changed or remapped != selected:
+        values["source_ids"] = remapped
+        await session.execute(update(user_preferences).where(
+            user_preferences.c.user_id == owner).values(
+                preferences=values, updated_at=now()))
+
+
+async def _merge_device_rows(session, owner, keeper, duplicates):
+    """合并同账户重复设备记录：保留设备主键、任务、能力和有效来源选择。"""
+    if not duplicates:
+        return keeper
+    keeper_id = keeper["id"]
+    duplicate_ids = [row["id"] for row in duplicates]
+    all_rows = [*duplicates, keeper]
+    capabilities = list(dict.fromkeys(
+        key for row in all_rows for key in (row["capabilities"] or [])))
+    authorized = list(dict.fromkeys(
+        key for row in all_rows for key in (row["authorized"] or [])))
+    statuses = {}
+    for row in all_rows:
+        statuses.update(row["login_status"] or {})
+    seen = [row["seen_at"] for row in all_rows if row.get("seen_at")]
+    checked = [row["checked_at"] for row in all_rows if row.get("checked_at")]
+    alias = jobs.alias()
+    for duplicate_id in duplicate_ids:
+        await session.execute(delete(jobs).where(
+            jobs.c.device_id == duplicate_id,
+            select(alias.c.id).where(
+                alias.c.device_id == keeper_id, alias.c.run_id == jobs.c.run_id,
+                alias.c.key == jobs.c.key).exists()))
+        await session.execute(update(jobs).where(
+            jobs.c.device_id == duplicate_id).values(device_id=keeper_id))
+    await _remap_preferences(session, owner, keeper_id, duplicate_ids)
+    await session.execute(delete(devices).where(devices.c.id.in_(duplicate_ids)))
+    await session.execute(update(devices).where(devices.c.id == keeper_id).values(
+        capabilities=capabilities, authorized=authorized, login_status=statuses,
+        seen_at=max(seen) if seen else None, checked_at=max(checked) if checked else None))
+    return dict(keeper, capabilities=capabilities, authorized=authorized,
+                login_status=statuses, seen_at=max(seen) if seen else None,
+                checked_at=max(checked) if checked else None)
+
+
+async def _claim_device(session, owner, client_id, name):
+    """按持久客户端身份复用设备；首次接入可安全接管同名历史手动设备。"""
+    by_client = (await session.execute(select(devices).where(
+        devices.c.user_id == owner, devices.c.client_id == client_id)
+        .with_for_update())).mappings().all()
+    keeper = dict(by_client[0]) if by_client else None
+    duplicates = [dict(row) for row in by_client[1:]]
+    if keeper is not None:
+        legacy = (await session.execute(select(devices).where(
+            devices.c.user_id == owner, devices.c.client_id.is_(None),
+            devices.c.name == name, devices.c.id != keeper["id"])
+            .order_by(devices.c.seen_at.desc().nullslast())
+            .with_for_update())).mappings().all()
+        duplicates.extend(dict(row) for row in legacy)
+    else:
+        legacy = (await session.execute(select(devices).where(
+            devices.c.user_id == owner, devices.c.client_id.is_(None),
+            devices.c.name == name)
+            .order_by(devices.c.seen_at.desc().nullslast(),
+                      devices.c.checked_at.desc().nullslast())
+            .with_for_update())).mappings().all()
+        if legacy:
+            keeper = dict(legacy[0])
+            duplicates.extend(dict(row) for row in legacy[1:])
+    token = secrets.token_urlsafe(36)
+    if keeper is None:
+        uid = uuid4()
+        await session.execute(insert(devices).values(
+            id=uid, user_id=owner, client_id=client_id, name=name,
+            digest=token_digest(token), capabilities=[], authorized=[]))
+        return {"id": uid, "name": name, "token": token}
+    if duplicates:
+        keeper = await _merge_device_rows(session, owner, keeper, duplicates)
+    await session.execute(update(devices).where(devices.c.id == keeper["id"]).values(
+        client_id=client_id, name=name or keeper["name"],
+        digest=token_digest(token), seen_at=now()))
+    return {"id": keeper["id"], "name": name or keeper["name"], "token": token}
+
+
+async def pair_claim(sessions, request_id, secret):
+    """取得已审批配对的一次性设备凭证；同 client_id 重连复用同一设备主键。"""
+    async with sessions.begin() as session:
+        row = (await session.execute(select(pairings).where(
+            pairings.c.id == request_id).with_for_update())).mappings().one_or_none()
+        if (not row or not secrets.compare_digest(row["secret_hash"], token_digest(secret))):
+            raise PairingError("配对请求无效")
+        if row["expires_at"] <= now():
+            raise PairingError("配对请求已过期，请重启本机客户端")
+        if row["claimed_at"] is not None:
+            raise PairingError("配对请求已使用")
+        if row["approved_by"] is None:
+            raise PairingPending("等待浏览器确认")
+        owner = row["approved_by"]
+        active = await session.scalar(select(users.c.id).where(
+            users.c.id == owner, users.c.disabled_at.is_(None)).with_for_update())
+        if active is None:
+            raise PairingError("账户不可用")
+        claimed = await _claim_device(session, owner, row["client_id"], row["name"])
+        await session.execute(update(pairings).where(pairings.c.id == request_id).values(
+            claimed_at=now()))
+    return {"device_id": str(claimed["id"]), "token": claimed["token"],
+            "name": claimed["name"]}
 
 
 async def set_caps(session, device, found, granted):
@@ -131,7 +308,9 @@ async def exchange(sessions, token, body):
             await session.execute(update(devices).where(devices.c.id == uid).values(
                 login_status=statuses, checked_at=stamp, seen_at=stamp))
             device = dict(device, login_status=statuses, checked_at=stamp, seen_at=stamp, capabilities=found)
-            await set_caps(session, device, found, device["authorized"])
+            # 经网页登录配对的设备由本机登录态决定可用能力，凭据恢复后无需再次手动授权。
+            granted = list(found) if device.get("client_id") else device["authorized"]
+            await set_caps(session, device, found, granted)
             return {}
         generation = select(task_outbox.c.workflow["generation"].as_integer()).where(
             task_outbox.c.run_id == runs.c.id).correlate(runs).scalar_subquery()
@@ -185,18 +364,22 @@ async def exchange(sessions, token, body):
                 result["error_type"] = body.error_type[:80]
             if len(json.dumps(result, ensure_ascii=False).encode()) > crawl.max_response_bytes:
                 result = {"ok": False, "data": [], "error_type": "ResponseTooLarge"}
-            await session.execute(update(jobs).where(jobs.c.id == row["id"]).values(result=result))
-            await wake_workflow(session, row["run_id"])
+            with span("device.result", run_id=row["run_id"],
+                      headers={"traceparent": body.traceparent} if body.traceparent else None):
+                await session.execute(update(jobs).where(jobs.c.id == row["id"]).values(result=result))
+                await wake_workflow(session, row["run_id"])
             return {"accepted": True}
-        claim = uuid4()
-        await session.execute(update(jobs).where(jobs.c.id == row["id"]).values(claim=claim))
-        response = {"job_id": row["id"], "claim": claim, "capability": row["capability"],
-                    "query": row["query"], "limit": row["item_limit"],
-                    "run_id": row["run_id"], "execution_version": row["version"],
-                    "authorized": sorted(authorized_jobs(device))}
-        if row["capability"] == BUILTIN_FETCH_URL:
-            response["url"] = row["query"]
-        return response
+        with span("device.claim", run_id=row["run_id"]):
+            claim = uuid4()
+            await session.execute(update(jobs).where(jobs.c.id == row["id"]).values(claim=claim))
+            response = {"job_id": row["id"], "claim": claim, "capability": row["capability"],
+                        "query": row["query"], "limit": row["item_limit"],
+                        "run_id": row["run_id"], "execution_version": row["version"],
+                        "authorized": sorted(authorized_jobs(device))}
+            response["traceparent"] = current_traceparent() or traceparent_for(row["run_id"])
+            if row["capability"] == BUILTIN_FETCH_URL:
+                response["url"] = row["query"]
+            return response
 
 
 async def request_local(settings, source):

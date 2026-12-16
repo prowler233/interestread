@@ -1,5 +1,6 @@
 """设置归属、实际生效值及开发期从当前配置初始化账户。"""
 import asyncio
+from datetime import timedelta
 from uuid import uuid4
 
 from sqlalchemy.dialects.postgresql import insert
@@ -41,29 +42,74 @@ LOCATIONS = [
 
 def build_user_settings(preferences, owner_id, personal=None):
     crawl, filter_settings = CrawlSettings.load(), FilterSystemSettings.load()
-    from src.service.personal_source_service import merge_directory
+    from src.service.personal_source_service import (
+        merge_directory, device_source, is_platform_capability, usable_keys,
+    )
     static = crawl.platforms.sources if personal is not None else []
-    crawl = merge_directory(crawl, personal)
+    feeds, devices = personal if personal is not None else ([], [])
+    merged = merge_directory(crawl, personal)
     defaults = neutral_preferences()
-    personal = preferences.model_dump(mode="json", exclude_none=True)
+    saved = preferences.model_dump(mode="json", exclude_none=True)
     effective = resolve_preferences(preferences)
-    allowed_ids = {source.id for source in authorized_crawl(crawl, owner_id).iter_sources() if source.enabled}
+    allowed_ids = {source.id for source in authorized_crawl(merged, owner_id).iter_sources() if source.enabled}
     selected = set(effective.source_ids or [])
     channels = {"newsnow": "newsnow", "RAJ": "feed", "platforms": "opencli"}
-    sources = [SettingsSource(id=source.id, name=source.name, channel=channels[source.adapter], enabled=source.enabled,
-        authorized=source.adapter != "platforms" or source.id.startswith("device-"), selected=source.id in selected,
-        unavailable_reason=("device_authorization_required" if source.adapter == "platforms" and not source.id.startswith("device-") else
-                            "disabled_by_server" if source.id not in allowed_ids else None))
-        for source in [*crawl.iter_sources(), *(s.model_copy(update={"enabled": False}) for s in static)]]
-    origins = {field: "user_preferences" if field in personal else "application_default"
+    # 统一展示目录：设备能力即使离线、未登录或未授权也保留在来源列表，由 available 控制置灰。
+    device_meta = {}
+    for device in devices:
+        for key in device["capabilities"] or []:
+            if is_platform_capability(key):
+                device_meta[device_source(device, key).id] = (device, key)
+    sources = []
+    for source in [*merged.iter_sources(), *(s.model_copy(update={"enabled": False}) for s in static)]:
+        if source.id in device_meta:
+            continue
+        authorized = source.adapter != "platforms" or source.id.startswith("device-")
+        reason = ("device_authorization_required"
+                  if source.adapter == "platforms" and not source.id.startswith("device-")
+                  else "disabled_by_server" if source.id not in allowed_ids else None)
+        sources.append(SettingsSource(
+            id=source.id, name=source.name, channel=channels[source.adapter],
+            enabled=source.enabled, authorized=authorized, selected=source.id in selected,
+            unavailable_reason=reason,
+            available=bool(source.enabled and authorized and reason is None),
+        ))
+    stamp = now()
+    for sid, (device, key) in device_meta.items():
+        authorized = key in (device["authorized"] or [])
+        status = device["login_status"].get(key, "unknown")
+        if not merged.enabled or not merged.platforms.enabled:
+            reason = "disabled_by_server"
+        elif not authorized:
+            reason = "not_authorized"
+        elif key in usable_keys(device):
+            reason = None
+        elif not device["seen_at"] or device["seen_at"] < stamp - timedelta(minutes=2):
+            reason = "device_offline"
+        elif status == "not_logged_in":
+            reason = "not_logged_in"
+        elif status == "error":
+            reason = "login_error"
+        elif status == "unknown":
+            reason = "login_unknown"
+        else:
+            reason = "status_stale"
+        enabled = bool(merged.enabled and merged.platforms.enabled)
+        sources.append(SettingsSource(
+            id=sid, name=key, channel="opencli", enabled=enabled,
+            authorized=authorized, selected=sid in selected,
+            unavailable_reason=reason,
+            available=bool(enabled and authorized and reason is None),
+        ))
+    origins = {field: "user_preferences" if field in saved else "application_default"
                for field in ("default_task_type", "source_ids", "keyword", "notification_email")}
     from src.service.llm_service import model_catalog
     from config.api_settings import RetentionSettings
     agent = load_agent_settings()
     return UserSettingsRead(preferences=preferences, defaults=defaults, effective=effective, origins=origins,
         sources=sources, locations=LOCATIONS, server={
-            "retention": RetentionSettings().model_dump(), "platforms_enabled": crawl.platforms.enabled,
-            "collection": crawl.model_dump(include={"enabled", "timeout", "retries", "concurrency", "interval"}),
+            "retention": RetentionSettings().model_dump(), "platforms_enabled": merged.platforms.enabled,
+            "collection": merged.model_dump(include={"enabled", "timeout", "retries", "concurrency", "interval"}),
             "search_limits": {"max_terms": filter_settings.search_max_terms, "max_chars": filter_settings.search_max_chars},
             "agent_limits": agent.effective_limits(), "llm": {**model_catalog(), "default_provider": agent.ai.provider}})
 
@@ -83,6 +129,7 @@ async def get_user_settings(sessions, owner_id):
                 if source.channel != "opencli" and not source.unavailable_reason:
                     source.authorized = False
                     source.unavailable_reason = "local_http_required"
+                    source.available = False
         result.devices = [dict(row, bridge=row["login_status"].get("_bridge"),
                                login_status={k: row["login_status"].get(k, "unknown") for k in row["capabilities"]},
                                usable=sorted(k for k in usable_keys(row)

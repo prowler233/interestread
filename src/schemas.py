@@ -215,6 +215,8 @@ class DeviceExchange(BaseModel):
     url: HttpUrl | None = None
     error_type: str | None = Field(default=None, max_length=80)
     claim_scope: Literal["builtin", "platform"] | None = None
+    traceparent: str | None = Field(default=None, max_length=128,
+        pattern=r"^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$")
 
     @model_validator(mode="after")
     def valid_exchange(self):
@@ -231,6 +233,19 @@ class SettingsSource(BaseModel):
     authorized: bool
     selected: bool
     unavailable_reason: str | None = None
+    available: bool = True
+
+
+class DevicePairStart(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    client_id: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
+    name: str = Field(min_length=1, max_length=64)
+
+
+class DevicePairCode(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    request_id: UUID
+    secret: str = Field(min_length=16, max_length=256)
 
 
 class UserSettingsRead(BaseModel):

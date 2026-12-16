@@ -34,6 +34,7 @@ export type Settings = {
     enabled: boolean;
     authorized: boolean;
     unavailable_reason: string | null;
+    available?: boolean;
   }[];
   server: {
     retention: {

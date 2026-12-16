@@ -1,7 +1,9 @@
 """FastAPI 启动入口。初始化数据库，注册路由、健康检查和通用异常处理。"""
 import asyncio
 import logging
-from src.tracing import log_event
+import time
+from src.tracing import log_event, log_exception, redact
+from src.logging_setup import configure_logging
 from pathlib import Path
 from contextlib import asynccontextmanager
 
@@ -20,11 +22,13 @@ from src.db.database import initialize_database
 from src.router import account_router, router
 
 logger = logging.getLogger(__name__)
+configure_logging("api")
 
 
 def create_app(*, session_factory=None, api_settings=None):
     @asynccontextmanager
     async def lifespan(app):
+        configure_logging("api")
         app.state.api_settings = api_settings or APISettings()
         engine = None
         if session_factory is None:
@@ -44,6 +48,12 @@ def create_app(*, session_factory=None, api_settings=None):
                   description="按 task_type 选择固定采集流程或 Agent 调查分析，查询任务、资讯、历史及分析追踪。")
     app.include_router(router)
     app.include_router(account_router)
+
+    @app.middleware("http")
+    async def request_timing(request: Request, call_next):
+        request.state.started_at = time.perf_counter()
+        return await call_next(request)
+
     web = Path(__file__).resolve().parents[1] / "frontend" / "dist"
     app.mount("/assets", StaticFiles(directory=web / "assets", check_dir=False), name="assets")
 
@@ -75,8 +85,21 @@ def create_app(*, session_factory=None, api_settings=None):
 
     @app.exception_handler(SQLAlchemyError)
     async def unavailable_database(request, exc):
-        log_event(logger, logging.ERROR, "api_database_error", error_type=type(exc).__name__)
+        elapsed = round((time.perf_counter() - getattr(request.state, "started_at", time.perf_counter())) * 1000, 3)
+        log_exception(logger, "api_database_error", exc,
+                      request_target=redact(f"{request.method} {request.url}"),
+                      duration_ms=elapsed, retry_count=0,
+                      context={"component": "api", "path": request.url.path})
         return JSONResponse(status_code=503, content={"detail": "数据库暂不可用，请稍后重试"})
+
+    @app.exception_handler(Exception)
+    async def unhandled_error(request, exc):
+        elapsed = round((time.perf_counter() - getattr(request.state, "started_at", time.perf_counter())) * 1000, 3)
+        log_exception(logger, "api_unhandled_error", exc,
+                      request_target=redact(f"{request.method} {request.url}"),
+                      duration_ms=elapsed, retry_count=0,
+                      context={"component": "api", "path": request.url.path})
+        return JSONResponse(status_code=500, content={"detail": "服务内部错误，请稍后重试"})
 
     @app.get("/health/live", tags=["健康检查"])
     async def live():

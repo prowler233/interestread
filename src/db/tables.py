@@ -436,11 +436,24 @@ user_feeds = Table("user_feeds", metadata,
 user_devices = Table("user_devices", metadata,
     Column("id", Uuid, primary_key=True),
     Column("user_id", Uuid, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True),
+    Column("client_id", Text),
     Column("name", Text, nullable=False), Column("digest", Text, unique=True, nullable=False),
     Column("capabilities", JSONB, nullable=False), Column("authorized", JSONB, nullable=False),
     Column("login_status", JSONB, nullable=False, server_default="{}"),
     Column("checked_at", DateTime(timezone=True)),
-    Column("seen_at", DateTime(timezone=True)))
+    Column("seen_at", DateTime(timezone=True)),
+    UniqueConstraint("user_id", "client_id", name="uq_user_devices_user_client"))
+
+device_pairings = Table("device_pairings", metadata,
+    Column("id", Uuid, primary_key=True),
+    Column("secret_hash", Text, nullable=False),
+    Column("client_id", Text, nullable=False),
+    Column("name", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("expires_at", DateTime(timezone=True), nullable=False, index=True),
+    Column("approved_by", Uuid, ForeignKey("users.id", ondelete="CASCADE")),
+    Column("approved_at", DateTime(timezone=True)),
+    Column("claimed_at", DateTime(timezone=True)))
 
 device_jobs = Table("device_jobs", metadata,
     Column("id", Uuid, primary_key=True),

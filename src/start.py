@@ -1,6 +1,5 @@
 """WSL/Linux 开发环境统一入口。只管理本次创建的进程。"""
 import argparse
-import getpass
 import os
 from pathlib import Path
 import shutil
@@ -106,18 +105,7 @@ def start_local_worker(launch, url):
         print("检测到本机 OpenCLI，正在读取只读能力目录。", flush=True)
     else:
         print("未找到 OpenCLI，仍启动 Local Worker 执行普通网页和 RSS 采集。", flush=True)
-    local = launch("Local Worker", "src.local_worker", url, "--token-stdin", stdin=subprocess.PIPE)
-    try:
-        with local.stdin as pipe:
-            if sys.stdin.isatty():
-                # 令牌经匿名管道传递，前台进程负责恢复终端回显。
-                token = getpass.getpass("请输入信息源页的设备令牌（回车跳过本机采集）：").strip()
-                if token:
-                    pipe.write((token + "\n").encode())
-            else:
-                print("当前没有交互终端，仅检测本机能力。", flush=True)
-    except (EOFError, BrokenPipeError):
-        print("本机设备连接已跳过。", flush=True)
+    launch("Local Worker", "src.local_worker", url)
 
 
 def main():

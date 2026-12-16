@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { onMounted, onUnmounted, ref } from "vue";
 import type { useWorkflowProgress } from "./workflowProgress";
 const phases: Record<string, string> = {
   waiting_device: "等待本机设备回传",
@@ -8,16 +9,34 @@ const phases: Record<string, string> = {
   filter: "正在筛选",
   store: "正在写入和汇总",
 };
-defineProps<{ active: ReturnType<typeof useWorkflowProgress>["value"] }>();
+const props = defineProps<{
+  active: ReturnType<typeof useWorkflowProgress>["value"];
+}>();
+const now = ref(Date.now());
+let timer: number;
+onMounted(() => {
+  timer = window.setInterval(() => (now.value = Date.now()), 1000);
+});
+onUnmounted(() => clearInterval(timer));
+function elapsed(started: string | null | undefined) {
+  if (!started) return "—";
+  const seconds = Math.max(0, Math.floor((now.value - Date.parse(started)) / 1000));
+  if (seconds < 60) return seconds + " 秒";
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return minutes + " 分 " + (seconds % 60) + " 秒";
+  return (
+    Math.floor(minutes / 60) + " 时 " + (minutes % 60) + " 分"
+  );
+}
 </script>
 
 <template>
-  <section v-for="(p, id) in active" :key="id" class="card live-workflow">
+  <section v-for="(p, id) in props.active" :key="id" class="card live-workflow">
     <div class="row">
       <strong>Workflow · {{ String(id).slice(0, 8) }}</strong>
       <small>{{
         p.status === "queued" ? "等待执行" : phases[p.phase ?? "collect"]
-      }}</small>
+      }} · 已用时 {{ elapsed(p.started_at) }}</small>
     </div>
     <div
       v-if="p.sources_total && (p.sources_done ?? 0) < p.sources_total"
@@ -46,6 +65,9 @@ defineProps<{ active: ReturnType<typeof useWorkflowProgress>["value"] }>();
       >
       <span
         >已入库 <b>{{ p.stored }}</b></span
+      >
+      <span
+        >失败 <b>{{ p.failed ?? 0 }}</b></span
       >
     </div>
   </section>

@@ -11,7 +11,9 @@ type Progress = {
   missing?: number;
   filtered?: number;
   kept?: number;
+  failed?: number;
   stored: number;
+  started_at?: string | null;
 };
 type Snapshot = { active: Record<string, Progress>; finished: string | null };
 

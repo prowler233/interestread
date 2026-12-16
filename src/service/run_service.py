@@ -73,14 +73,17 @@ async def workflow_progress(sessions, owner_id):
     scope = (r.owner_id == owner_id, r.config_snapshot["execution"]["task_type"].astext == "workflow")
     async with sessions() as session:
         rows = (await session.execute(select(
-            r.id, r.status, r.execution_version, r.summary["progress"], stored
+            r.id, r.status, r.execution_version, r.started_at,
+            r.summary["progress"], stored
         ).where(*scope, r.status.in_(("queued", "running"))).order_by(r.id))).all()
         finished = await session.scalar(select(func.max(r.finished_at)).where(*scope))
     active = {}
-    for uid, status, version, counters, total in rows:
+    for uid, status, version, started_at, counters, total in rows:
         if not counters or counters.get("version") != version:
             counters = {}
-        active[str(uid)] = dict(counters, stored=total, status=status)
+        active[str(uid)] = dict(counters, stored=total, status=status,
+                                failed=counters.get("failed", 0),
+                                started_at=started_at.isoformat() if started_at else None)
     return {"active": active, "finished": finished.isoformat() if finished else None}
 
 

@@ -6,9 +6,10 @@ from contextlib import nullcontext
 import json
 import logging
 import re
+from time import perf_counter
 from collections import Counter
 from datetime import datetime
-from src.tracing import log_event
+from src.tracing import log_event, log_exception_once, redact
 from typing import Literal
 
 import httpx
@@ -313,6 +314,7 @@ failure_reason = _failure_reason
 
 async def _collect_source(client, settings, source, opencli_lock, on_error=None, *,
                           coordinator=None, emit=None, local_collection=False) -> _CollectedSource:
+    started = perf_counter()
     attempts = 1
     stage = "fetch"
     channel = {"newsnow": "newsnow", "RAJ": "feed", "platforms": "opencli"}[source.adapter]
@@ -339,8 +341,24 @@ async def _collect_source(client, settings, source, opencli_lock, on_error=None,
         else:
             error = exc
         reason = _failure_reason(error)
-        log_event(logger, logging.WARNING, "source_failed", source_id=source.id, stage=stage,
-                  attempts=attempts, error_type=type(error).__name__)
+        target = (redact(str(source.url)) if isinstance(source, RAJSource)
+                  else f"newsnow:{source.id}" if isinstance(source, NewsNowSource)
+                  else f"opencli:{source.site} {source.command}")
+        elapsed = round((perf_counter() - started) * 1000, 3)
+        context = {"component": "collector", "source_id": source.id, "channel": channel,
+                   "attempts": attempts}
+        # 本地设备已完整记录根因；服务端仅保留来源失败摘要，避免同一异常重复刷屏。
+        remote_failure = type(error).__name__ in (
+            "LocalCollectionFailed", "LocalCollectionUnavailable",
+            "LocalFetchFailed", "LocalFetchUnavailable")
+        if remote_failure or not log_exception_once(
+            logger, "source_failed", error, level=logging.WARNING, stage=stage,
+            request_target=target, duration_ms=elapsed,
+            retry_count=max(0, attempts - 1), context=context,
+        ):
+            log_event(logger, logging.WARNING, "source_failed", source_id=source.id,
+                      stage=stage, attempts=attempts, error_type=type(error).__name__,
+                      request_target=target, duration_ms=elapsed, context=context)
         failure = CollectionFailure(
             source_id=source.id, channel=channel, stage=stage, attempts=attempts,
             error_type=type(error).__name__, reason=reason,

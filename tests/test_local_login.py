@@ -29,3 +29,26 @@ class LocalLoginTests(unittest.IsolatedAsyncioTestCase):
                     await local_worker.execute(None, ["a search"], {"capability": "a search"})
                 self.assertEqual(run.await_count, 1)
                 self.assertEqual(run.await_args.args[1:3], ("auth", "status"))
+
+    async def test_local_http_collect_retries_timeout_with_bounded_attempt_timeout(self):
+        from config.crawl_settings import CrawlSettings, RAJSource
+        source = RAJSource(id="wire", name="Wire", url="https://wire.example/feed")
+        descriptor = {"kind": "feed", "source": source.model_dump(mode="json"),
+                      "url": str(source.url), "limit": source.limit}
+        settings = CrawlSettings.model_construct(
+            timeout=20, retries=1, max_response_bytes=100_000,
+            user_agent="test", local_collect_timeout=10)
+        rss = (b"<rss version='2.0'><channel><title>t</title><item>"
+               b"<title>One</title><link>https://wire.example/one</link>"
+               b"</item></channel></rss>")
+        calls = []
+        async def flaky(url, **kwargs):
+            calls.append(kwargs["timeout"])
+            if len(calls) == 1:
+                raise TimeoutError()
+            return rss, url, "application/rss+xml"
+        with patch.object(local_worker, "fetch_http_resource", side_effect=flaky):
+            items = await local_worker.collect_http_source(settings, descriptor)
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all(0 < timeout <= settings.timeout for timeout in calls))
+        self.assertEqual(items[0]["title"], "One")

@@ -4,7 +4,6 @@ import {
   LayoutDashboard,
   Newspaper,
   Rss,
-  Monitor,
   Orbit,
   SlidersHorizontal,
   KeyRound,
@@ -32,7 +31,6 @@ import Dashboard from "./Dashboard.vue";
 import Investigation from "./Investigation.vue";
 import Library from "./Library.vue";
 import Sources from "./Sources.vue";
-import Devices from "./Devices.vue";
 import Account from "./Account.vue";
 import Admin from "./Admin.vue";
 
@@ -41,7 +39,6 @@ const nav = [
   ["news", "资讯库", Newspaper],
   ["events", "事件追踪", Orbit],
   ["sources", "信息源", Rss],
-  ["devices", "设备与授权", Monitor],
   ["preferences", "个人设置", SlidersHorizontal],
   ["keys", "API 密钥", KeyRound],
   ["security", "账户安全", ShieldCheck],
@@ -54,6 +51,7 @@ const hash = ref(location.hash.slice(1).split("/")[0]),
   menu = ref(false),
   ready = ref(false);
 const tab = computed(() => nav.find((x) => x[0] === hash.value) ?? nav[0]);
+const pairing = ref(false);
 window.addEventListener("hashchange", () => {
   investigation.value = investigationId();
   hash.value = location.hash.slice(1).split("/")[0];
@@ -64,12 +62,37 @@ async function start() {
   await session();
   ready.value = true;
 }
+async function approvePairing() {
+  const matched = /^#device-pair\/([0-9a-f-]{36})\/([A-Za-z0-9_-]+)$/.exec(
+    location.hash,
+  );
+  if (!matched || pairing.value || !user.value) return;
+  pairing.value = true;
+  try {
+    await api("/device/pair/approve", "POST", {
+      request_id: matched[1],
+      secret: matched[2],
+    });
+    history.replaceState(null, "", "#sources");
+    hash.value = "sources";
+    notify("本机客户端已连接，浏览器与 OpenCLI 状态会自动同步");
+  } catch (error) {
+    notify(
+      error instanceof Error ? error.message : "本机客户端连接确认失败",
+      true,
+    );
+  } finally {
+    pairing.value = false;
+  }
+}
 watch(user, async (identity) => {
-  if (identity)
+  if (identity) {
+    await approvePairing();
     await Promise.all([
       loadSecurity(),
       adminPage ? Promise.resolve() : loadSettings(),
     ]);
+  }
 });
 async function logout() {
   await api("/auth/logout", "POST");
@@ -160,7 +183,6 @@ onMounted(start);
         <button class="soft" @click="loadSettings">重新加载</button>
       </div>
       <Sources v-else-if="tab[0] === 'sources'" />
-      <Devices v-else-if="tab[0] === 'devices'" />
       <Dashboard v-else-if="tab[0] === 'tasks'" />
       <Library
         v-else-if="tab[0] === 'news' || tab[0] === 'events'"

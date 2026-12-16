@@ -31,7 +31,10 @@ from src.schemas import (
     ErrorRead, FilterStatus, NewsRead, ObservationRead, Page, PipelineResult, RunAccepted,
     RunCreate, RunRead, RunStatus, AccountCredentials, SessionRead, UserPreferencesBody, UserRead, UserSettingsRead,
 )
-from src.schemas import NamedSource, FeedBody, DeviceGrants, DeviceExchange
+from src.schemas import (
+    NamedSource, FeedBody, DeviceGrants, DeviceExchange,
+    DevicePairStart, DevicePairCode,
+)
 from src.service import device_service, personal_source_service
 from src.service import account_service, limit_service, admin_service, recovery_service
 from src.schemas import Registration, RegistrationEmail, BindEmail, VerifyCode, RecoveryRequest, RecoverPassword, RegistrationSwitch, UserLimits
@@ -309,6 +312,36 @@ async def grant_device(request: Request, uid: UUID, body: DeviceGrants, identity
 async def remove_device(request: Request, uid: UUID, identity: CurrentSession):
     if not await personal_source_service.remove(request.app.state.sessions, identity.user.id, uid, device=True):
         raise HTTPException(404, "设备不存在")
+
+
+@account_router.post("/device/pair/start", status_code=201)
+async def device_pair_start(request: Request, body: DevicePairStart):
+    await limit_service.check_rate(
+        "device-pair-start", request.client.host if request.client else "unknown", 60, 600)
+    return await device_service.pair_start(
+        request.app.state.sessions, body.client_id, body.name)
+
+
+@account_router.post("/device/pair/approve")
+async def device_pair_approve(request: Request, body: DevicePairCode, identity: CurrentSession):
+    try:
+        return await device_service.pair_approve(
+            request.app.state.sessions, identity.user.id, body.request_id, body.secret)
+    except device_service.PairingError as exc:
+        raise HTTPException(400, str(exc)) from None
+
+
+@account_router.post("/device/pair/claim")
+async def device_pair_claim(request: Request, body: DevicePairCode):
+    await limit_service.check_rate(
+        "device-pair-claim", request.client.host if request.client else "unknown", 900, 600)
+    try:
+        return await device_service.pair_claim(
+            request.app.state.sessions, body.request_id, body.secret)
+    except device_service.PairingPending:
+        raise HTTPException(425, "等待浏览器确认") from None
+    except device_service.PairingError as exc:
+        raise HTTPException(400, str(exc)) from None
 
 
 @account_router.post("/device/exchange")

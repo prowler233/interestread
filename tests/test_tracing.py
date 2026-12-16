@@ -10,7 +10,9 @@ from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
-from src.tracing import RunIds, current_span_id, log_event, span, trace_headers, trace_id
+from src.tracing import (
+    RunIds, current_span_id, log_event, log_exception, span, trace_headers, trace_id,
+)
 
 
 class TracingTests(unittest.TestCase):
@@ -60,11 +62,43 @@ class TracingTests(unittest.TestCase):
         self.assertNotEqual(retry.context.span_id, worker.context.span_id)
         self.assertNotEqual(unrelated.context.trace_id, root.context.trace_id)
         self.assertEqual(tool.status.status_code.name, "ERROR")
-        self.assertEqual(dict(tool.attributes), {"error.type": "ValueError"})
+        attributes = dict(tool.attributes)
+        self.assertEqual(attributes["error.type"], "ValueError")
+        self.assertIn("duration_ms", attributes)
+        self.assertEqual([event.name for event in tool.events], ["exception"])
+        self.assertEqual(dict(tool.events[0].attributes), {"exception.type": "ValueError"})
         for item in exported.get_finished_spans():
-            self.assertFalse(item.events)
-            self.assertFalse(set(item.attributes) - {"error.type"})
+            self.assertFalse(set(item.attributes) - {"error.type", "duration_ms"})
         self.assertNotIn("private-content", tool.to_json() + worker.to_json())
+
+    def test_structured_exception_fields_and_sensitive_redaction(self):
+        logger = logging.getLogger("test.structured_exception")
+        try:
+            raise ValueError(
+                "password=private-pass token=tok-private Cookie: sid=private-cookie")
+        except ValueError as exc:
+            with self.assertLogs(logger, level="ERROR") as captured:
+                log_exception(
+                    logger, "test_failure", exc,
+                    request_target="https://example.org/feed?token=private-token&page=2",
+                    duration_ms=12.5, retry_count=2,
+                    context={"source_id": "wire", "api_key": "private-key"},
+                )
+        row = json.loads(captured.records[0].msg)
+        for key in ("file", "function", "line", "exception_type", "exception_detail",
+                    "stack", "request_target", "duration_ms", "retry_count", "context"):
+            self.assertIn(key, row)
+        self.assertEqual(row["exception_type"], "ValueError")
+        self.assertEqual(row["function"], "test_structured_exception_fields_and_sensitive_redaction")
+        self.assertEqual(row["duration_ms"], 12.5)
+        self.assertEqual(row["retry_count"], 2)
+        self.assertEqual(row["context"]["source_id"], "wire")
+        self.assertEqual(row["context"]["api_key"], "[REDACTED]")
+        rendered = captured.records[0].msg
+        for secret in ("private-pass", "tok-private", "private-cookie",
+                       "private-token", "private-key"):
+            self.assertNotIn(secret, rendered)
+        self.assertIn("[REDACTED]", rendered)
 
     def test_disabled_keeps_business_exception(self):
         with patch("src.tracing._provider", return_value=None):

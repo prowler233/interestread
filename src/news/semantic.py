@@ -6,6 +6,7 @@ import logging
 import os
 import re
 import threading
+from time import perf_counter
 from collections import Counter
 from dataclasses import dataclass
 from functools import lru_cache
@@ -22,7 +23,7 @@ from src.db import news_archive as archive
 from src.db.failures import ProcessingError
 from src.db.tables import news_items
 from src.news.parse import SourceError, _html_text, normalize_url
-from src.tracing import log_event
+from src.tracing import log_event, log_exception_once, redact
 from src.service.workflow_stage_service import DevicePending
 
 
@@ -661,6 +662,7 @@ async def workflow_bodies(items, sessions, owner, crawl, check, on_error=None, *
         # 2. Redis 和 PG 历史都不完整/缺失时，再由当前用户的本机设备读取。
         async def fetch(key, group_entries):
             async with fetch_gate:
+                attempt_started = perf_counter()
                 # 分阶段任务在新建设备请求和提交时均校验执行权，另有独立心跳。
                 if on_deferred is None:
                     await check()
@@ -698,9 +700,20 @@ async def workflow_bodies(items, sessions, owner, crawl, check, on_error=None, *
                     raise
                 except Exception as exc:
                     reason = failure_reason(exc)
-                    log_event(logger, logging.WARNING, "content_fetch_failed",
-                              source_id=representative.source, error_type=type(exc).__name__,
-                              reason=reason)
+                    context = {"component": "collector", "source_id": representative.source,
+                               "items": len(group_entries), "reason": reason}
+                    target = redact(str(url))
+                    if not log_exception_once(
+                        logger, "content_fetch_failed", exc, level=logging.WARNING,
+                        stage="content", request_target=target,
+                        duration_ms=round((perf_counter() - attempt_started) * 1000, 3),
+                        retry_count=0,
+                        context=context,
+                    ):
+                        log_event(logger, logging.WARNING, "content_fetch_failed",
+                                  source_id=representative.source,
+                                  error_type=type(exc).__name__, reason=reason,
+                                  request_target=target)
                     if on_error is not None:
                         await on_error(ProcessingError(
                             stage="content", source_id=representative.source,

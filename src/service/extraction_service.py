@@ -2,7 +2,7 @@
 
 负责领取和续期执行权，遇到中断整轮的异常时标注阶段并上报。"""
 import asyncio
-from src.tracing import log_event, span
+from src.tracing import log_event, log_exception_once, span
 import logging
 import re
 from collections import Counter
@@ -195,6 +195,7 @@ async def run_pipeline(crawl_settings=None, filter_settings=None, *, run_id=None
         cleanup.push_async_callback(engine.dispose)
     failures = None
     stage = "run"
+    run_started = perf_counter()
 
     try:
         crawl = crawl_settings or CrawlSettings.load()
@@ -366,6 +367,12 @@ async def run_pipeline(crawl_settings=None, filter_settings=None, *, run_id=None
             except Exception:
                 log_event(logger, logging.ERROR, "run_failure_not_saved", run_id=run_id,
                           stage=stage, error_type=type(exc).__name__)
+            log_exception_once(
+                logger, "workflow_run_failed", exc, run_id=run_id, stage=stage,
+                request_target=f"run:{run_id}",
+                duration_ms=round((perf_counter() - run_started) * 1000, 3),
+                retry_count=0, context={"component": "workflow"},
+            )
         raise
     finally:
         await cleanup.aclose()
@@ -405,7 +412,8 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
     gate = asyncio.Semaphore(max(1, crawl.concurrency or 1))
     ready = asyncio.Queue(maxsize=128)
     ranked_seen = set()
-    progress = {"collected": 0, "resolved": 0, "missing": 0, "phase": "collect",
+    progress = {"collected": 0, "resolved": 0, "missing": 0, "failed_sources": 0,
+                "phase": "collect",
                 "sources_done": 0, "sources_total": sum(s.enabled for s in crawl.iter_sources())}
 
     turn = current_stage.get()
@@ -467,6 +475,8 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
                 search_queries=queries, on_items=on_items, on_source=source_done, max_items=max_items,
                 local_collection=True,
             )
+        progress["failed_sources"] = sum(
+            1 for row in result.source_results if row.status == "failed")
         collection_done_at = round(perf_counter() - started, 6)
         if turn:
             progress.update(sources_done=len(result.source_results),
@@ -539,7 +549,10 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
     reporting_done = asyncio.Event()
 
     def current_progress():
-        return dict(progress, filtered=len(outcomes), kept=sum(o.status == "kept" for o in outcomes))
+        failed = (sum(o.status == "failed" for o in outcomes)
+                  + progress.get("failed_sources", 0))
+        return dict(progress, filtered=len(outcomes),
+                    kept=sum(o.status == "kept" for o in outcomes), failed=failed)
 
     async def report_progress():
         from src.service.run_service import save_workflow_progress

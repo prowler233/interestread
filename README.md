@@ -18,7 +18,7 @@
 | 8000 端口已被其他应用占用 | `./start --port 8080` |
 | 强制重建前端 | `./start --build` |
 
-`./start` 默认检查当前 WSL/Linux 环境的 PATH 和 nvm 目录；发现 OpenCLI 后读取只读能力目录，未安装时仍启动 Local Worker，用于 NewsNow、RSS/Atom 和 URL 读取。无需另开终端。首次使用时在「设备与授权」绑定设备，将设备令牌输入启动终端；并授权 `http_collect` 或 `fetch_url` 非 AI 采集能力。已绑定的设备使用之前保管的令牌即可。令牌不回显，不写入文件。直接回车或无交互终端时仅发现本机能力，不同步、不领取任务。授权后再保存 Workflow 选择。旧参数 `--opencli` 仍兼容。
+`./start` 默认检查当前 WSL/Linux 环境的 PATH 和 nvm 目录；发现 OpenCLI 后读取只读能力目录，未安装时仍启动 Local Worker，用于 NewsNow、RSS/Atom 和 URL 读取。无需另开终端，也无需再输入设备名称或复制令牌：本机客户端持久化稳定 client_id，首次启动自动打开带一次性密钥的已登录 InterestRead 网页配对页，确认后自动领取并保存设备凭证（本地配置文件权限 0600）；重连或重启复用同一设备记录。经网页配对的设备自动授权其发现的能力，未登录、离线或临时检测失败的来源在信息源页统一置灰并保留已保存选择，恢复连接后自动生效。页面顶部显示本机客户端、OpenCLI 与浏览器连接状态。旧参数 `--opencli` 仍兼容。
 
 Local Worker 启动时读取 OpenCLI 的 `doctor`、分页 `list` 和 `auth status` 结果。连接后约每 90 秒检查一次状态，每 10 分钟更新目录，信息源页每 5 秒自动同步。客户端不会主动登录。浏览器断开时，依赖登录的命令暂停使用，明确支持公开读取的命令仍可单独授权。平台身份和浏览器配置留在本机。
 
@@ -90,7 +90,9 @@ TRACING_ENDPOINT=http://127.0.0.1:4318/v1/traces
 
 1. 在 `POST /api/runs` 响应的 `trace_id` 或 `X-Trace-ID` 中取得 32 位十六进制标识。已有任务可查询状态、`diagnostics` 或 `analysis/trace`。标识由任务 UUID 稳定推导，关闭导出时仍可用于关联，历史记录不会自动补发。
 2. 打开 [Jaeger](http://127.0.0.1:16686)，选择服务 `interestread` 或直接访问 `http://127.0.0.1:16686/trace/<trace_id>`。查找提交、Outbox 投递、Worker、采集、模型、工具和终态写入的耗时。投递器经 Celery 消息头传递 W3C traceparent。恢复和重投沿用同一 trace，每次调用生成独立 span。未启用追踪时创建的任务可能缺少根 span。
-3. 检查 Span 状态、耗时、父子关系和 `error.type`。应用不向 Jaeger 发送业务 ID、重试计数、异常正文或事件。保留服务名、操作名、Trace ID、Span ID 和协议所需元数据。追踪采用后台批量发送，服务断连、队列满或进程中断时可能缺失，任务状态以 PostgreSQL 为准。
+3. 检查 Span 状态、耗时、父子关系和 `error.type`。异常 Span 记录 `exception` 事件（仅异常类型，不重复发送堆栈或业务正文）、错误状态和 `duration_ms`，并沿 API 提交、Outbox、Celery Worker、本地采集领取/回传传递 traceparent。应用不向 Jaeger 发送业务 ID、重试计数、异常正文或完整堆栈；保留服务名、操作名、Trace ID、Span ID 和协议所需元数据。OTLP 默认直连 Collector（`TRACING_TRUST_ENV=false`），导出线程带短超时和失败熔断；Collector 不可用或队列满时快速失败，不阻塞业务，只在限频窗口记录一次告警；任务状态以 PostgreSQL 为准。
+
+Python 结构化日志按组件持久化到 `.state/logs/`（可用 `INTERESTREAD_LOG_DIR` 修改），默认单文件 10 MB 轮转保留 5 份（`INTERESTREAD_LOG_MAX_BYTES`、`INTERESTREAD_LOG_BACKUP_COUNT`）。异常边界日志包含文件名、函数名、行号、异常类型与脱敏详情、完整调用栈、请求目标、耗时、重试次数及业务上下文，并对 API Key、Token、Cookie、密码和敏感查询参数脱敏；同一异常只在最深边界完整记录一次，上层保留业务失败摘要，高频重复按 30 秒窗口聚合。完整异常仅保存在日志，PostgreSQL 错误表仍只保留精简五字段，Trace 不保存完整异常信息。
 
 Collector 接收本机 4318 端口的追踪，通过容器内网转发给 Jaeger。Jaeger 用单实例 Badger 保存，默认保留 168 小时。数据卷为 `interestread-tracing_badger`，使用 `docker compose -f compose.tracing.yaml down` 停止并保留数据，不要附加 `-v`。配置见 `config/tracing/`。Jaeger UI 是运维视图，可查看所有任务的追踪元数据，未接入应用用户认证。两个端口仅绑定本机，远程运维可使用 SSH 端口转发，勿直接对外发布。
 

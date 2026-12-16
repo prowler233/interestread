@@ -16,18 +16,15 @@ class LocalStartTests(TestCase):
             launch = MagicMock()
             start_local_worker(launch, "http://127.0.0.1:8000")
             launch.assert_called_once()
-            self.assertEqual(launch.call_args.args[1:], ("src.local_worker", "http://127.0.0.1:8000", "--token-stdin"))
+            self.assertEqual(launch.call_args.args[1:], ("src.local_worker", "http://127.0.0.1:8000"))
             cli = Path(root) / ".nvm/versions/node/v24/bin/opencli"
             cli.parent.mkdir(parents=True)
             cli.touch(mode=0o700)
             self.assertEqual(find_cli(), str(cli))
 
-    def test_default_launch_does_not_grant_access_without_token(self):
+    def test_default_launch_does_not_require_manual_token(self):
         from unittest.mock import MagicMock
-        with patch("src.local_worker.find_cli", return_value="/bin/opencli"), \
-                patch("sys.stdin.isatty", return_value=False), patch("getpass.getpass") as ask:
+        with patch("src.local_worker.find_cli", return_value="/bin/opencli"):
             launch = MagicMock()
             start_local_worker(launch, "http://127.0.0.1:8000")
-            launch.assert_called_once()
-            ask.assert_not_called()
-            launch.return_value.stdin.__enter__.return_value.write.assert_not_called()
+            launch.assert_called_once_with("Local Worker", "src.local_worker", "http://127.0.0.1:8000")

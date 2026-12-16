@@ -160,7 +160,8 @@ const sourceSearch = ref("");
 const executable = computed(
   () =>
     settings.value?.sources.filter(
-      (s) => s.enabled && s.authorized && !s.unavailable_reason,
+      (s) =>
+        s.enabled && s.authorized && s.available !== false && !s.unavailable_reason,
     ) ?? [],
 );
 const shownSources = computed(() =>
@@ -602,7 +603,7 @@ onUnmounted(() => clearInterval(timer));
           </p>
         </template>
         <p v-else class="alert">
-          当前没有可执行的来源。请检查<a href="#devices">设备连接与授权</a>。
+          当前没有可执行的来源。请检查<a href="#sources">信息源连接状态</a>。
         </p>
         <p v-if="unavailable">
           {{ unavailable }} 个默认来源暂不可用，本次跳过。
