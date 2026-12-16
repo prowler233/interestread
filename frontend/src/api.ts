@@ -18,6 +18,7 @@ export type Settings = {
     id: string;
     name: string;
     capabilities: string[];
+    bridge?: "connected" | "disconnected" | "missing" | "error";
     login_status: Record<string, string>;
     checked_at: string | null;
     usable: string[];
@@ -144,8 +145,11 @@ export async function login(body: { username: string; password: string }) {
   if (!user.value) throw Error("会话未保存，请使用 HTTPS 并允许本站 Cookie");
   channel?.postMessage("changed");
 }
+let settingsRequest = 0;
 export async function loadSettings() {
-  settings.value = await api<Settings>("/me/settings");
+  const current = ++settingsRequest;
+  const next = await api<Settings>("/me/settings");
+  if (current === settingsRequest) settings.value = next;
 }
 export async function download(id: string, report: boolean) {
   const r = await request(

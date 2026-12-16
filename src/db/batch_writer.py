@@ -7,7 +7,11 @@ import asyncio
 import logging
 from dataclasses import dataclass, field
 
+from sqlalchemy import update
+
 from src.db.database import ExecutionLost, guard
+from src.db.tables import processing_runs
+from src.tracing import span
 from src.db.save_run_results import save_kept_batch
 
 logger = logging.getLogger(__name__)
@@ -31,12 +35,12 @@ _STOP = object()
 
 
 class NewsBatchWriter:
-    """按时间或数量阈值刷入 pending 记录；每批独立事务并校验执行权。"""
+    """按时间或数量阈值写入已筛选记录；每批独立事务并校验执行权。"""
 
     def __init__(self, sessions, run_id, version, *, batch_size: int = BATCH_SIZE,
                  flush_interval: float = FLUSH_INTERVAL_SECONDS,
                  queue_maxsize: int = QUEUE_MAXSIZE, retries: int = WRITE_RETRIES,
-                 retry_delay: float = 0.05):
+                 retry_delay: float = 0.05, progress=None):
         if batch_size < 1:
             raise ValueError("每批数量必须大于 0")
         if flush_interval <= 0:
@@ -50,6 +54,7 @@ class NewsBatchWriter:
         self.flush_interval = flush_interval
         self.retries = retries
         self.retry_delay = retry_delay
+        self.progress = progress
         self.queue = asyncio.Queue(maxsize=queue_maxsize)
         self._task = None
         self._closing = False
@@ -149,9 +154,16 @@ class NewsBatchWriter:
         last = None
         for attempt in range(self.retries + 1):
             try:
-                async with self.sessions.begin() as session:
-                    row = await guard(session, self.run_id, self.version)
-                    await save_kept_batch(session, self.run_id, batch, owner_id=row["owner_id"])
+                with span("workflow.batch_write") as write_span:
+                    write_span.set_attribute("workflow.items", len(batch))
+                    async with self.sessions.begin() as session:
+                        row = await guard(session, self.run_id, self.version)
+                        await save_kept_batch(session, self.run_id, batch, owner_id=row["owner_id"])
+                        if self.progress:
+                            # 观察数与筛选计数同一事务可见，避免 SSE 短暂显示已入库多于已筛选。
+                            await session.execute(update(processing_runs).where(
+                                processing_runs.c.id == self.run_id).values(summary={
+                                    **row["summary"], "progress": dict(self.progress(), version=self.version)}))
                 self.written_batches += 1
                 self.written_items += len(batch)
                 return

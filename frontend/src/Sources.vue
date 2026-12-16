@@ -19,8 +19,12 @@ const available = computed(
       (s) => s.enabled && s.authorized && !s.unavailable_reason,
     ) ?? [],
 );
+const availableIds = computed(() => new Set(available.value.map((s) => s.id)));
 const group = (channel: string) =>
   available.value.filter((s) => s.channel === channel);
+const listedSources = (channel: string) =>
+  settings.value?.sources.filter((s) => s.channel === channel && s.enabled) ??
+  [];
 const missing = computed(() => {
   const listed = new Set(available.value.map((s) => s.id));
   for (const d of settings.value?.devices ?? [])
@@ -41,6 +45,9 @@ function matches(d: Device) {
 }
 const origin = location.origin;
 const stateLabels: Record<string, string> = {
+  connected: "OpenCLI 已连接 · 浏览器已连接",
+  disconnected: "OpenCLI 已连接 · 浏览器未连接",
+  missing: "未安装 OpenCLI",
   logged_in: "已登录",
   public: "公开读取",
   not_logged_in: "未登录",
@@ -52,7 +59,8 @@ function stateOf(d: Device, key: string) {
   if (!d.seen_at || Date.now() - Date.parse(d.seen_at) > 120000)
     return "设备离线";
   if (Date.now() - Date.parse(d.checked_at) > 240000) return "检测已过期";
-  if (!settings.value?.server.platforms_enabled) return "服务已关闭";
+  if (d.source_ids[key] && !settings.value?.server.platforms_enabled)
+    return "服务已关闭";
   return stateLabels[d.login_status?.[key] ?? "unknown"];
 }
 const availableKeys = (d: Device) =>
@@ -64,10 +72,18 @@ const workflowKeys = (d: Device) =>
     .filter(Boolean);
 let timer: number;
 onMounted(() => {
-  timer = window.setInterval(() => {
-    if (!busy.value && !document.hidden && settings.value?.devices.length)
-      void loadSettings();
-  }, 45000);
+  let polling = false;
+  timer = window.setInterval(async () => {
+    if (polling || busy.value || saving.value || document.hidden) return;
+    polling = true;
+    try {
+      await loadSettings();
+    } catch {
+      // 暂时断线时保留当前勾选，下次自动同步。
+    } finally {
+      polling = false;
+    }
+  }, 5000);
 });
 onUnmounted(() => clearInterval(timer));
 const dirty = computed(
@@ -85,14 +101,25 @@ async function act(fn: () => Promise<void>) {
     busy.value = false;
   }
 }
-function save() {
-  return act(async () => {
+const saving = ref(false);
+const valid = computed(() => {
+  const allowed = availableIds.value;
+  const saved = new Set(settings.value?.effective.source_ids);
+  return ids.value.every((id) => id && (allowed.has(id) || saved.has(id)));
+});
+async function save() {
+  if (saving.value || !dirty.value || !valid.value) return;
+  saving.value = true;
+  try {
     await api("/me/preferences", "PUT", {
       ...settings.value!.effective,
       source_ids: ids.value,
     });
+    await loadSettings();
     notify("Workflow 选择已保存");
-  });
+  } finally {
+    saving.value = false;
+  }
 }
 function add() {
   return act(async () => {
@@ -100,9 +127,18 @@ function add() {
       name: name.value,
       url: url.value,
     });
-    ids.value.push(feed.id);
+    if (
+      settings.value?.devices.some((d) =>
+        d.usable.some(
+          (k) =>
+            ["fetch_url", "http_collect"].includes(k) &&
+            d.authorized.includes(k),
+        ),
+      )
+    )
+      ids.value.push(feed.id);
     name.value = url.value = "";
-    notify("验证通过，保存选择后加入 Workflow");
+    notify("Feed 验证通过，授权本机采集后可用于 Workflow");
   });
 }
 function bind() {
@@ -161,21 +197,19 @@ function toggleCapability(d: Device, key: string) {
 <template>
   <h2 class="heading">信息源</h2>
   <div class="row bar source-bar">
-    <strong>Workflow · 已选 {{ ids.length }} / 200</strong>
+    <strong>Workflow · 已选 {{ ids.length }}</strong>
     <BulkSelect
       scope="Workflow 全部可用来源"
       :items="available.map((s) => s.id)"
       :selected="ids"
       :busy="busy"
-      @change="ids = $event"
+      @change="ids = $event.filter((id) => availableIds.has(id))"
     />
-    <button :disabled="busy || !dirty || ids.length > 200" @click="save">
-      {{ dirty ? "保存选择" : "已保存" }}
+    <button :disabled="saving || !dirty || !valid" @click="save">
+      {{ saving ? "保存中…" : dirty ? "保存选择" : "已保存" }}
     </button>
   </div>
-  <p v-if="ids.length > 200" role="alert">
-    最多可保存 200 个来源，请取消 {{ ids.length - 200 }} 项后再保存。
-  </p>
+  <p v-if="!valid" role="alert">请移除不可用或未授权的新增来源。</p>
   <p>
     勾选仅影响 Workflow。Agent 可使用已启用的公共来源、个人 Feed
     和已授权的设备能力。
@@ -231,18 +265,10 @@ function toggleCapability(d: Device, key: string) {
           maxlength="64"
         />
         <button :disabled="busy || !device || !!token">绑定设备</button>
-        <button
-          class="soft"
-          type="button"
-          :disabled="busy"
-          @click="act(async () => {})"
-        >
-          刷新设备
-        </button>
       </form>
       <p>
         同机运行 <code>./start</code> 会自动检测当前环境的 OpenCLI。
-        在启动终端输入设备令牌后刷新设备，授权所需能力。每 90 秒检查登录状态，每
+        在启动终端输入设备令牌后自动同步，授权所需能力。每 90 秒检查登录状态，每
         10 分钟更新目录。
       </p>
       <p>
@@ -256,8 +282,13 @@ function toggleCapability(d: Device, key: string) {
       </div>
       <details v-for="d in settings?.devices" :key="d.id">
         <summary>
-          {{ d.name }} · 已授权 {{ d.authorized.length }} /
-          {{ d.capabilities.length }} ·
+          {{ d.name }} ·
+          {{
+            d.seen_at && Date.now() - Date.parse(d.seen_at) > 120000
+              ? "设备离线"
+              : (stateLabels[d.bridge ?? ""] ?? "等待连接检测")
+          }}
+          · 已授权 {{ d.authorized.length }} / {{ d.capabilities.length }} ·
           {{
             d.seen_at
               ? "最近连接 " + new Date(d.seen_at).toLocaleString()
@@ -325,6 +356,7 @@ function toggleCapability(d: Device, key: string) {
             />
             <input
               type="checkbox"
+              v-if="d.source_ids[key]"
               :aria-label="key + ' Workflow'"
               :disabled="
                 busy || !d.usable?.includes(key) || !d.authorized.includes(key)
@@ -358,13 +390,13 @@ function toggleCapability(d: Device, key: string) {
       </p>
     </template>
     <div class="choices" v-if="channel !== 'opencli'">
-      <div v-for="s in group(channel)" :key="s.id">
+      <div v-for="s in listedSources(channel)" :key="s.id">
         <label
           ><input
             type="checkbox"
             v-model="ids"
             :value="s.id"
-            :disabled="busy"
+            :disabled="busy || !s.authorized || !!s.unavailable_reason"
           />{{ s.name }}</label
         >
         <template v-if="personal(s.id)">
@@ -375,7 +407,15 @@ function toggleCapability(d: Device, key: string) {
         </template>
       </div>
     </div>
-    <p v-if="channel !== 'opencli' && !group(channel).length">暂无可用来源</p>
+    <p
+      v-if="
+        listedSources(channel).some(
+          (s) => s.unavailable_reason === 'local_http_required',
+        )
+      "
+    >
+      请连接本机设备并授权 http_collect 或 fetch_url。
+    </p>
   </section>
   <section v-if="missing.length" class="card">
     <h3>暂不可用，可取消选择</h3>

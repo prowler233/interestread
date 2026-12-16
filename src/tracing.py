@@ -3,6 +3,7 @@ import hashlib
 import json
 import logging
 import os
+import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 from functools import lru_cache
@@ -50,11 +51,55 @@ def current_span_id(run_id=None):
     return None
 
 
+class RoutineLogFilter(logging.Filter):
+    """请求访问及客户端成功请求只在调试时显示，保留异常状态码。"""
+    def filter(self, record):
+        if record.levelno != logging.INFO:
+            return True
+        if record.name == "uvicorn.access" and isinstance(record.args, tuple) and len(record.args) >= 5:
+            if int(record.args[4]) >= 400:
+                return True
+        record.levelno, record.levelname = logging.DEBUG, "DEBUG"
+        return logging.getLogger(record.name).isEnabledFor(logging.DEBUG)
+
+
+for _name in ("uvicorn.access", "httpx", "celery.worker.strategy", "celery.app.trace"):
+    logging.getLogger(_name).addFilter(RoutineLogFilter())
+
+
+_log_lock = threading.Lock()
+_repeats = {}
+
+
+def flush_repeats():
+    """每个进程共用一个时间窗口，持续故障与已恢复故障均输出汇总。"""
+    with _log_lock:
+        entries = list(_repeats.items())
+        _repeats.clear()
+    for (logger, level, event, run_id, stage, error_type, status), count in entries:
+        if count:
+            logger.log(level, json.dumps(dict(event=event, repeated=count, run_id=run_id,
+                trace_id=trace_id(run_id) if run_id else None, stage=stage,
+                error_type=error_type, http_status=status), ensure_ascii=False))
+
+
 def log_event(logger, level, event, *, run_id=None, **fields):
     """日志仅由调用方显式提供安全字段，禁用导出时仍保留任务标识。"""
     if not logger.isEnabledFor(level):
         return
     run_id = run_id or _run.get()
+    if level >= logging.WARNING and not logger.isEnabledFor(logging.DEBUG):
+        key = (logger, level, event, str(run_id) if run_id else None, fields.get("stage"),
+               fields.get("error_type"), fields.get("http_status"))
+        with _log_lock:
+            if key in _repeats:
+                _repeats[key] += 1
+                return
+            if not _repeats:
+                timer = threading.Timer(30, flush_repeats)
+                timer.daemon = True
+                timer.start()
+            _repeats[key] = 0
     if run_id is not None:
         fields.update(run_id=str(run_id), trace_id=trace_id(run_id))
         fields.setdefault("span_id", current_span_id(run_id))

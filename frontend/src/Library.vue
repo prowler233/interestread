@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import WorkflowProgress from "./WorkflowProgress.vue";
+import { useWorkflowProgress } from "./workflowProgress";
 import { ref, onMounted, onUnmounted, computed, watch } from "vue";
 import {
   Search,
@@ -127,12 +129,23 @@ const counts = computed(() => {
     .map(([name, set]) => ({ name, count: set.size }))
     .sort((a, b) => b.count - a.count);
 });
-async function load(start = 0) {
-  if (loading.value) return;
-  loading.value = true;
+const live = useWorkflowProgress(
+  () => load(offset.value, true),
+  true,
+  !props.events,
+);
+let generation = 0;
+let reload = false;
+async function load(start = 0, background = false) {
+  if (loading.value) {
+    reload ||= background;
+    return;
+  }
+  const current = ++generation;
+  if (!background) loading.value = true;
   try {
     const q = props.events ? "" : term.value;
-    page.value = await api<Page<News | Tracked>>(
+    const result = await api<Page<News | Tracked>>(
       (props.events ? "/events" : "/news") +
         "?limit=" +
         size +
@@ -144,9 +157,16 @@ async function load(start = 0) {
           : "") +
         (q ? "&q=" + encodeURIComponent(q) : ""),
     );
-    offset.value = start;
+    if (generation === current) {
+      page.value = result;
+      offset.value = start;
+    }
   } finally {
-    loading.value = false;
+    if (!background) loading.value = false;
+    if (reload && !loading.value) {
+      reload = false;
+      void load(offset.value, true);
+    }
   }
 }
 async function open(item: News | Tracked) {
@@ -191,6 +211,7 @@ function closeEvent() {
       <RefreshCw />刷新列表
     </button>
   </div>
+  <WorkflowProgress v-if="!events" :active="live" />
   <p v-if="events">
     从已完成的 Agent
     调查创建追踪。更新时会根据上期主题、结论和证据进行增量调查，可能产生模型费用。

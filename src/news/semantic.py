@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+import os
 import re
 import threading
 from collections import Counter
@@ -22,6 +23,18 @@ from src.db.failures import ProcessingError
 from src.db.tables import news_items
 from src.news.parse import SourceError, _html_text, normalize_url
 from src.tracing import log_event
+from src.service.workflow_stage_service import DevicePending
+
+
+@lru_cache(maxsize=8)
+def _redis_pool(pid, url):
+    """按进程和地址复用同步连接池，避免跨 Celery fork 或 asyncio 事件循环共享连接。"""
+    from redis import ConnectionPool
+    return ConnectionPool.from_url(url, socket_timeout=2, socket_connect_timeout=2, max_connections=64)
+
+
+def redis_client(url):
+    return Redis(connection_pool=_redis_pool(os.getpid(), url))
 
 logger = logging.getLogger(__name__)
 _INFERENCE_LOCK = threading.Lock()
@@ -127,6 +140,10 @@ def encode_dense(texts):
     if not texts:
         return np.zeros((0, 1024), dtype=np.float32)
     bundle, _, outputs = _run(texts)
+    return _dense_output(bundle, outputs)
+
+
+def _dense_output(bundle, outputs):
     if bundle.kind == "bge-m3":
         dense, _ = _vector_outputs(bundle, outputs)
         values = np.asarray(dense, dtype=np.float32)
@@ -160,6 +177,10 @@ def encode_sparse(texts):
     if not texts:
         return []
     bundle, encoded, outputs = _run(texts)
+    return _sparse_output(texts, bundle, encoded, outputs)
+
+
+def _sparse_output(texts, bundle, encoded, outputs):
     if bundle.kind == "bge-m3":
         _, sparse = _vector_outputs(bundle, outputs)
         if sparse is not None:
@@ -207,8 +228,8 @@ def fuse_scores(dense_score, sparse_score, dense_weight=None, sparse_weight=None
 def cached(client, prefix, values, compute, dump, load, ttl=86400):
     values = list(dict.fromkeys(values))
     result = {}
-    for start in range(0, len(values), 16):
-        batch = values[start : start + 16]
+    for start in range(0, len(values), 8):
+        batch = values[start : start + 8]
         keys = {v: prefix + archive.digest(v) for v in batch}
         try:
             stored = client.mget(list(keys.values()))
@@ -233,7 +254,7 @@ def cached(client, prefix, values, compute, dump, load, ttl=86400):
 
 
 def rank(items, owner, run_id, groups, threshold, excludes=(), *, require_body=False, details=False,
-         topic_groups=None, dense_weight=None, sparse_weight=None):
+         topic_groups=None, dense_weight=None, sparse_weight=None, seen=None):
     cfg = QueueSettings()
     semantic = SemanticSettings()
     bundle = model_bundle()
@@ -247,7 +268,7 @@ def rank(items, owner, run_id, groups, threshold, excludes=(), *, require_body=F
     texts = [
         body or clean(i.source_excerpt) or i.title.strip() or str(i.url) for body, i in zip(bodies, items)
     ]
-    with Redis.from_url(cfg.redis_url.get_secret_value(), socket_timeout=2) as client:
+    with redis_client(cfg.redis_url.get_secret_value()) as client:
         parts = cached(
             client,
             prefix + "chunks:",
@@ -258,11 +279,27 @@ def rank(items, owner, run_id, groups, threshold, excludes=(), *, require_body=F
             ttl=semantic.vector_cache_ttl,
         )
         vector_values = words + [p for t in texts for p in parts[t]]
+        # BGE-M3 一次前向同时产出两种向量，保留原有分开的缓存键与部分命中语义。
+        paired = {}
+
+        def dense_batch(texts):
+            if getattr(bundle, "kind", None) != "bge-m3":
+                return encode_dense(texts)
+            model_info, encoded, outputs = _run(texts)
+            paired.update(zip(texts, _sparse_output(texts, model_info, encoded, outputs), strict=True))
+            return _dense_output(model_info, outputs)
+
+        def sparse_batch(texts):
+            missing = [t for t in texts if t not in paired]
+            if missing:
+                paired.update(zip(missing, encode_sparse(missing), strict=True))
+            return [paired[t] for t in texts]
+
         dense_vectors = cached(
             client,
             prefix + "dense:vectors:",
             vector_values,
-            encode_dense,
+            dense_batch,
             lambda a: a.tobytes(),
             lambda b: np.frombuffer(b, np.float32),
             ttl=semantic.vector_cache_ttl,
@@ -271,7 +308,7 @@ def rank(items, owner, run_id, groups, threshold, excludes=(), *, require_body=F
             client,
             prefix + "sparse:vectors:",
             vector_values,
-            encode_sparse,
+            sparse_batch,
             json.dumps,
             json.loads,
             ttl=semantic.vector_cache_ttl,
@@ -283,7 +320,9 @@ def rank(items, owner, run_id, groups, threshold, excludes=(), *, require_body=F
         groups, topic_groups or {}, threshold, excludes,
         round(dense_weight, 6), round(sparse_weight, 6), bundle.version,
     ], ensure_ascii=False))
-    records, results, seen = [], [], set()
+    records, results = [], []
+    if seen is None:
+        seen = set()
     detail_rows = []
     for item, body, text in zip(items, bodies, texts):
         blocks = parts[text]
@@ -431,7 +470,7 @@ class UserContentCache:
 
     def _client_obj(self):
         if self._client is None:
-            self._client = Redis.from_url(self._redis_url, socket_timeout=2, socket_connect_timeout=2)
+            self._client = redis_client(self._redis_url)
         return self._client
 
     def key(self, owner, normalized_url):
@@ -514,7 +553,7 @@ async def _server_public_page(url, crawl):
 
 
 async def workflow_bodies(items, sessions, owner, crawl, check, on_error=None, *,
-                          allow_server_fallback=None, history_min_chars=None):
+                          allow_server_fallback=None, history_min_chars=None, on_ready=None, gate=None, on_deferred=None):
     """正文顺序：本轮 URL 去重 → 个人 Redis → 当前用户 PostgreSQL 历史 → 本机 Worker。
 
     用户任务不回退服务器抓取；仅旧的非流式兼容路径可显式允许服务器回退。
@@ -544,6 +583,7 @@ async def workflow_bodies(items, sessions, owner, crawl, check, on_error=None, *
                 pending[key] = []
             pending[key].append((index, item))
     semaphore = asyncio.Semaphore(max(1, int(getattr(crawl, "concurrency", 3) or 3)))
+    fetch_gate = gate or semaphore
     try:
         cache = UserContentCache()
     except Exception:
@@ -565,6 +605,12 @@ async def workflow_bodies(items, sessions, owner, crawl, check, on_error=None, *
         return page
 
     try:
+        if on_ready:
+            for index, item in enumerate(items):
+                key = normalize_url(str(item.url))
+                if key in bodies:
+                    await on_ready(index, _apply_page(item, bodies[key]))
+
         # 1. 本轮 Set 去重后的缓存查询：Redis 先查，未命中再批量查当前用户 PG 历史。
         async def cached_lookup(key):
             if cache is None:
@@ -576,10 +622,14 @@ async def workflow_bodies(items, sessions, owner, crawl, check, on_error=None, *
                     page = None
                 if page is not None:
                     bodies[key] = page
+                    if on_ready:
+                        for index, item in pending[key]:
+                            await on_ready(index, _apply_page(item, page))
 
         async with asyncio.TaskGroup() as group:
             for key in pending:
-                group.create_task(cached_lookup(key))
+                if key not in bodies:
+                    group.create_task(cached_lookup(key))
 
         misses = [key for key in pending if key not in bodies]
         if misses and sessions is not None:
@@ -602,16 +652,18 @@ async def workflow_bodies(items, sessions, owner, crawl, check, on_error=None, *
                     continue
                 page = page_for_history(key, pending[key][0][1], row)
                 bodies[key] = page
+                if on_ready:
+                    for index, item in pending[key]:
+                        await on_ready(index, _apply_page(item, page))
                 if cache is not None:
                     await cache.set(owner, key, page, ttl)
 
         # 2. Redis 和 PG 历史都不完整/缺失时，再由当前用户的本机设备读取。
         async def fetch(key, group_entries):
-            async with semaphore:
-                try:
+            async with fetch_gate:
+                # 分阶段任务在新建设备请求和提交时均校验执行权，另有独立心跳。
+                if on_deferred is None:
                     await check()
-                except ExecutionLost:
-                    raise
                 representative = next((item for _, item in group_entries
                                        if detail_source(item)[0] is not None), group_entries[0][1])
                 url = representative.url
@@ -642,7 +694,7 @@ async def workflow_bodies(items, sessions, owner, crawl, check, on_error=None, *
                     if cache is not None:
                         await cache.set(owner, key, page, ttl)
                     bodies[key] = page
-                except ExecutionLost:
+                except (ExecutionLost, DevicePending):
                     raise
                 except Exception as exc:
                     reason = failure_reason(exc)
@@ -655,10 +707,25 @@ async def workflow_bodies(items, sessions, owner, crawl, check, on_error=None, *
                             item_positions=[index + 1 for index, _ in group_entries],
                             error_type=type(exc).__name__, reason=reason, key=f"content:{key}"))
 
+        async def resolve(key, entries):
+            try:
+                await fetch(key, entries)
+            except DevicePending as pending_job:
+                if on_deferred is None:
+                    raise
+                for index, item in entries:
+                    on_deferred(index, item, pending_job.args[0] if pending_job.args else None)
+                return
+            if on_ready:
+                for index, item in entries:
+                    await on_ready(index, _apply_page(item, bodies.get(key)))
+
         async with asyncio.TaskGroup() as group:
             for key, entries in pending.items():
                 if key not in bodies:
-                    group.create_task(fetch(key, entries))
+                    group.create_task(resolve(key, entries))
+        if on_ready:
+            return
     finally:
         if cache is not None:
             await cache.close()

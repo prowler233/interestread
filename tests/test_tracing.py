@@ -14,6 +14,23 @@ from src.tracing import RunIds, current_span_id, log_event, span, trace_headers,
 
 
 class TracingTests(unittest.TestCase):
+    def test_repeated_failures_keep_first_trace_and_report_suppressed_count(self):
+        from src.tracing import flush_repeats, RoutineLogFilter
+        logger = logging.getLogger("src.test.aggregation")
+        run = uuid4()
+        with self.assertLogs(logger, level="WARNING") as captured:
+            for _ in range(4):
+                log_event(logger, logging.WARNING, "device_sync_failed", run_id=run, error_type="TimeoutError")
+            flush_repeats()
+        self.assertEqual(len(captured.records), 2)
+        self.assertEqual(json.loads(captured.records[0].msg)["trace_id"], trace_id(run))
+        self.assertEqual(json.loads(captured.records[1].msg)["repeated"], 3)
+        for status in (200, 503):
+            record = logging.LogRecord("uvicorn.access", logging.INFO, "", 0, "",
+                                       ("localhost", "POST", "/api/device/exchange", "1.1", status), None)
+            RoutineLogFilter().filter(record)
+            self.assertEqual(record.levelno, logging.DEBUG if status == 200 else logging.INFO)
+
     def test_redelivery_parent_and_redaction(self):
         provider = TracerProvider(id_generator=RunIds())
         self.addCleanup(provider.shutdown)

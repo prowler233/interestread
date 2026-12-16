@@ -32,13 +32,13 @@ celery_app.conf.update(
     task_publish_retry=False, broker_connection_retry_on_startup=True,
 )
 
-async def execute_run(run_id, *, session_factory=None, transport=None, ai_client=None, hooks=None, headers=None):
+async def execute_run(run_id, *, session_factory=None, transport=None, ai_client=None, hooks=None, headers=None, staged=True):
     with span("worker.execute", run_id=run_id, headers=headers, kind=trace.SpanKind.CONSUMER) as current:
-        log_event(logger, logging.INFO, "worker_received", run_id=run_id)
-        await _execute_run(run_id, session_factory, transport, ai_client, hooks, current)
+        log_event(logger, logging.DEBUG, "worker_received", run_id=run_id)
+        await _execute_run(run_id, session_factory, transport, ai_client, hooks, current, staged)
 
 
-async def _execute_run(run_id, session_factory, transport, ai_client, hooks, current):
+async def _execute_run(run_id, session_factory, transport, ai_client, hooks, current, staged):
     engine = None
     if session_factory is None:
         engine = create_async_engine(DatabaseSettings().sqlalchemy_url(), hide_parameters=True)
@@ -46,8 +46,10 @@ async def _execute_run(run_id, session_factory, transport, ai_client, hooks, cur
     try:
         row = await get_run_execution(session_factory, run_id)
         if row is None or row["status"] not in ("queued", "running"):
-            log_event(logger, logging.INFO, "worker_skipped", run_id=run_id)
+            log_event(logger, logging.DEBUG, "worker_skipped", run_id=run_id)
             return
+        if not row["execution_version"]:
+            log_event(logger, logging.INFO, "worker_started", run_id=run_id)
         try:
             if row["config_snapshot"].get("execution", {}).get("resolved_mode") == "agent":
                 from src.service.analysis_service import execute_analysis
@@ -57,12 +59,12 @@ async def _execute_run(run_id, session_factory, transport, ai_client, hooks, cur
                 await update_event(session_factory, run_id, row["config_snapshot"], ai_client)
             else:
                 result = await run_pipeline(run_id=run_id, session_factory=session_factory,
-                    transport=transport, prepared_snapshot=row["config_snapshot"])
-                if result.status == "failed":
+                    transport=transport, prepared_snapshot=row["config_snapshot"], staged=staged)
+                if result is not None and result.status == "failed":
                     current.set_attribute("error.type", result.errors[0].error_type if result.errors else "WorkflowFailed")
                     current.set_status(trace.StatusCode.ERROR)
         except (RunInProgress, ExecutionLost) as exc:
-            log_event(logger, logging.INFO, "worker_skipped", run_id=run_id, error_type=type(exc).__name__)
+            log_event(logger, logging.DEBUG, "worker_skipped", run_id=run_id, error_type=type(exc).__name__)
             # 重复投递或任务已取消，由数据库状态决定结果。
             return
         except Exception as exc:
@@ -77,7 +79,7 @@ async def _execute_run(run_id, session_factory, transport, ai_client, hooks, cur
 
 @celery_app.task(name="interetread.execute_run", bind=True)
 def process_run(self, run_id):
-    asyncio.run(execute_run(UUID(run_id), headers=self.request.headers))
+    asyncio.run(execute_run(UUID(run_id), headers=self.request.headers, staged=True))
 
 
 async def dispatch_one(sessions, publish, redispatch_seconds=None, *, settings=None, admission=None):
@@ -93,7 +95,7 @@ async def dispatch_one(sessions, publish, redispatch_seconds=None, *, settings=N
         if admission is not None:
             decision = await admission.acquire()
             if not decision.allowed:
-                log_event(logger, logging.INFO, "task_dispatch_paused", run_id=run_id, **decision.model_dump())
+                log_event(logger, logging.DEBUG, "task_dispatch_paused", run_id=run_id, **decision.model_dump())
                 return False
         failure = None
         try:
@@ -106,7 +108,7 @@ async def dispatch_one(sessions, publish, redispatch_seconds=None, *, settings=N
         await record_dispatch(session, run_id, timestamp=now(),
             redispatch_seconds=redispatch_seconds if redispatch_seconds is not None else settings.redispatch_seconds,
             redispatch_max_seconds=settings.redispatch_max_seconds, failure=failure)
-        log_event(logger, logging.WARNING if failure else logging.INFO,
+        log_event(logger, logging.WARNING if failure else logging.DEBUG,
                   "task_dispatch_failed" if failure else "task_dispatched",
                   run_id=run_id, span_id=publish_span, error_type=failure)
         return True
@@ -125,6 +127,21 @@ async def retention_loop(sessions):
         await asyncio.sleep(3600)
 
 
+async def listen_for_workflow(engine, wake):
+    """通知只用于提前结束空闲等待。断线期间由原有 Outbox 定时巡检兜底。"""
+    while True:
+        try:
+            async with engine.connect() as connection:
+                await connection.exec_driver_sql("LISTEN interestread_workflow")
+                await connection.commit()
+                raw = await connection.get_raw_connection()
+                async for _ in raw.driver_connection.notifies():
+                    wake.set()
+        except Exception as exc:
+            log_event(logger, logging.WARNING, "workflow_listener_failed", error_type=type(exc).__name__)
+            await asyncio.sleep(5)
+
+
 async def serve():
     settings = QueueSettings()
     engine = create_async_engine(DatabaseSettings().sqlalchemy_url(), hide_parameters=True)
@@ -132,6 +149,8 @@ async def serve():
     redis = Redis.from_url(settings.redis_url.get_secret_value(), socket_timeout=2, socket_connect_timeout=2)
     admission = DispatchAdmission(redis, settings)
     retention = asyncio.create_task(retention_loop(sessions))
+    wake = asyncio.Event()
+    listener = asyncio.create_task(listen_for_workflow(engine, wake))
     next_reconcile = 0
     async def publish(run_id):
         await asyncio.to_thread(celery_app.send_task, "interetread.execute_run",
@@ -141,22 +160,30 @@ async def serve():
             try:
                 if monotonic() >= next_reconcile:
                     result = await reconcile_runs(sessions, settings)
-                    logger.info(json.dumps({"event": "task_reconciled", **result.model_dump()}))
+                    logger.debug(json.dumps({"event": "task_reconciled", **result.model_dump()}))
                     next_reconcile = monotonic() + settings.reconcile_interval
+                wake.clear()
                 admission.last_decision = None
                 if await dispatch_one(sessions, publish, settings=settings, admission=admission):
                     continue
                 wait = settings.poll_interval
                 if admission.last_decision and admission.last_decision.reason == "rate_limited":
                     wait = min(wait, 1 / settings.dispatch_rate_per_second)
-                await asyncio.sleep(wait)
+                if admission.last_decision and not admission.last_decision.allowed:
+                    await asyncio.sleep(wait)
+                else:
+                    try:
+                        await asyncio.wait_for(wake.wait(), timeout=wait)
+                    except TimeoutError:
+                        pass
                 continue
             except Exception as exc:
-                logger.error(json.dumps({"event": "task_dispatch_failed", "error_type": type(exc).__name__}))
+                log_event(logger, logging.ERROR, "task_dispatch_failed", error_type=type(exc).__name__)
             await asyncio.sleep(settings.poll_interval)
     finally:
         retention.cancel()
-        await asyncio.gather(retention, return_exceptions=True)
+        listener.cancel()
+        await asyncio.gather(retention, listener, return_exceptions=True)
         await redis.aclose()
         await engine.dispose()
 

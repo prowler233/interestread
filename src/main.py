@@ -1,7 +1,7 @@
 """FastAPI 启动入口。初始化数据库，注册路由、健康检查和通用异常处理。"""
 import asyncio
-import json
 import logging
+from src.tracing import log_event
 from pathlib import Path
 from contextlib import asynccontextmanager
 
@@ -75,7 +75,7 @@ def create_app(*, session_factory=None, api_settings=None):
 
     @app.exception_handler(SQLAlchemyError)
     async def unavailable_database(request, exc):
-        logger.error(json.dumps({"event": "api_database_error", "error_type": type(exc).__name__}))
+        log_event(logger, logging.ERROR, "api_database_error", error_type=type(exc).__name__)
         return JSONResponse(status_code=503, content={"detail": "数据库暂不可用，请稍后重试"})
 
     @app.get("/health/live", tags=["健康检查"])

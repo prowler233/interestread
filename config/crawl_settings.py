@@ -163,6 +163,8 @@ class CrawlSettings(BaseSettings):
                                                    description="同一公开域名的并发抓取上限。")
     user_content_cache_ttl: int = Field(default=3600, ge=0, le=604800,
                                         description="按用户隔离的网页正文缓存秒数。")
+    local_fetch_window: int = Field(default=8, ge=1, le=32,
+                                    description="每个 Workflow 同时等待设备回传的正文请求上限。")
     local_fetch_timeout: float = Field(default=15.0, ge=1, le=120,
                                        description="等待本机 Worker 读取 URL 的超时秒数。")
     local_collect_timeout: float = Field(default=30.0, ge=1, le=300,

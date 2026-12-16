@@ -304,6 +304,7 @@ class TaskOutbox(Base):
     run_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('processing_runs.id'), primary_key=True, comment='待投递运行的身份，与任务记录同一事务创建。', nullable=False)
     available_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, comment='允许再次投递的时间。')
     pending_since: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now(), comment='本轮等待领取的起点，投递不重置，显式恢复或租约回收时重置。')
+    workflow: Mapped[dict | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
     dispatch_count: Mapped[int] = mapped_column(Integer, nullable=False, comment='投递尝试次数，包括发送失败。')
     dispatch_attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default='0', comment='本轮投递尝试次数，显式恢复时归零，租约回收不归零。')
     last_dispatched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), comment='最近一次尝试发送到 Redis 的时间。', nullable=True)

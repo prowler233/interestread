@@ -8,7 +8,7 @@ from contextvars import ContextVar
 from datetime import timedelta
 from uuid import UUID, uuid4
 
-from sqlalchemy import delete, insert, select, update
+from sqlalchemy import and_, or_, delete, insert, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from config.crawl_settings import CrawlSettings, NewsNowSource, RAJSource
@@ -21,6 +21,8 @@ from src.service.personal_source_service import (
     device_source, is_platform_capability, prune, usable_keys,
 )
 from src.schemas import LocalItem
+from src.db.tables import task_outbox
+from src.service.workflow_stage_service import current_stage, wake_workflow
 
 _execution = ContextVar("local_collection")
 
@@ -45,7 +47,7 @@ def has_local_execution():
     return _execution.get(None) is not None
 
 
-def _authorized_jobs(device):
+def authorized_jobs(device):
     """可领取的设备任务能力；旧版只授权 fetch_url 的设备也可执行本机 HTTP 采集。"""
     usable = usable_keys(device)
     allowed = usable.intersection(device["authorized"])
@@ -103,7 +105,8 @@ async def exchange(sessions, token, body):
     async with sessions.begin() as session:
         device = (await session.execute(select(devices).join(users).where(
             devices.c.digest == token_digest(token), users.c.disabled_at.is_(None))
-            .with_for_update(of=devices))).mappings().one_or_none()
+            # 只改状态，不改设备主键。允许派发事务同时取得外键检查所需的 KEY SHARE。
+            .with_for_update(of=devices, key_share=True))).mappings().one_or_none()
         if not device:
             raise PermissionError
         uid = device["id"]
@@ -112,19 +115,40 @@ async def exchange(sessions, token, body):
         if body.capabilities is not None:
             await session.execute(delete(jobs).where(jobs.c.device_id == uid,
                 jobs.c.expires_at < now() - timedelta(days=1)))
-            statuses = {key: body.login_status.get(key, "unknown") for key in body.capabilities}
+            found = list(body.capabilities)
+            if body.bridge in ("missing", "error") and not any(is_platform_capability(k) for k in found):
+                # 临时诊断失败不能清空已保存授权；旧平台等待重新发现。
+                found.extend(k for k in device["capabilities"] if is_platform_capability(k))
+            statuses = {key: body.login_status.get(key, "unknown") for key in found}
+            if body.bridge and body.bridge != "connected":
+                for key in found:
+                    if statuses[key] == "logged_in":
+                        statuses[key] = "unknown"
+            if body.bridge:
+                # 保留键不符合能力名称格式，不参与授权或任务领取。
+                statuses["_bridge"] = body.bridge
             stamp = now()
             await session.execute(update(devices).where(devices.c.id == uid).values(
                 login_status=statuses, checked_at=stamp, seen_at=stamp))
-            device = dict(device, login_status=statuses, checked_at=stamp, seen_at=stamp, capabilities=body.capabilities)
-            await set_caps(session, device, body.capabilities, device["authorized"])
+            device = dict(device, login_status=statuses, checked_at=stamp, seen_at=stamp, capabilities=found)
+            await set_caps(session, device, found, device["authorized"])
             return {}
+        generation = select(task_outbox.c.workflow["generation"].as_integer()).where(
+            task_outbox.c.run_id == runs.c.id).correlate(runs).scalar_subquery()
         valid = select(jobs).join(runs).where(jobs.c.device_id == uid,
-            runs.c.owner_id == device["user_id"], runs.c.status == "running",
-            jobs.c.version == runs.c.execution_version, runs.c.lease_expires_at > now(),
+            runs.c.owner_id == device["user_id"],
+            or_(and_(runs.c.status == "running", jobs.c.version == runs.c.execution_version,
+                     runs.c.lease_expires_at > now()),
+                and_(runs.c.status.in_(("queued", "running")), jobs.c.version == generation)),
             jobs.c.expires_at > now(), jobs.c.result.is_(None),
-            jobs.c.capability.in_(_authorized_jobs(device))).with_for_update(skip_locked=True)
+            jobs.c.capability.in_(authorized_jobs(device))).with_for_update(skip_locked=not body.job_id)
         if body.job_id:
+            # 与创建、超时恢复保持父任务先于设备请求的锁顺序。回传不能因行锁而静默丢失。
+            parent = await session.scalar(select(runs.c.id).join(jobs).where(
+                runs.c.owner_id == device["user_id"], jobs.c.device_id == uid,
+                jobs.c.id == body.job_id, jobs.c.claim == body.claim).with_for_update(of=runs))
+            if parent is None:
+                return {}
             valid = valid.where(jobs.c.id == body.job_id, jobs.c.claim == body.claim)
         else:
             valid = valid.where(jobs.c.claim.is_(None)).order_by(jobs.c.expires_at)
@@ -162,13 +186,14 @@ async def exchange(sessions, token, body):
             if len(json.dumps(result, ensure_ascii=False).encode()) > crawl.max_response_bytes:
                 result = {"ok": False, "data": [], "error_type": "ResponseTooLarge"}
             await session.execute(update(jobs).where(jobs.c.id == row["id"]).values(result=result))
+            await wake_workflow(session, row["run_id"])
             return {"accepted": True}
         claim = uuid4()
         await session.execute(update(jobs).where(jobs.c.id == row["id"]).values(claim=claim))
         response = {"job_id": row["id"], "claim": claim, "capability": row["capability"],
                     "query": row["query"], "limit": row["item_limit"],
                     "run_id": row["run_id"], "execution_version": row["version"],
-                    "authorized": sorted(_authorized_jobs(device))}
+                    "authorized": sorted(authorized_jobs(device))}
         if row["capability"] == BUILTIN_FETCH_URL:
             response["url"] = row["query"]
         return response
@@ -179,8 +204,13 @@ async def request_local(settings, source):
     uid = UUID(source.id.split("-")[1])
     capability = f"{source.site} {source.command}"
     key = hashlib.sha256(json.dumps([operation, source.id, source.query, source.limit]).encode()).hexdigest()
+    stage = current_stage.get()
+    if stage and (result := stage.result(key)) is not None:
+        return json.dumps(result).encode()
     async with sessions.begin() as session:
         run = await guard(session, run_id, version)
+        if stage:
+            version = stage.generation
         device = (await session.execute(select(devices).where(devices.c.id == uid,
             devices.c.user_id == run["owner_id"]))).mappings().one_or_none()
         if (not device or capability not in device["authorized"] or capability not in usable_keys(device)
@@ -188,7 +218,7 @@ async def request_local(settings, source):
             raise ValueError("设备未授权")
         row = (await session.execute(select(jobs).where(jobs.c.run_id == run_id,
             jobs.c.key == key))).mappings().one_or_none()
-        if row and row["result"] is not None and row["result"].get("ok"):
+        if row and row["result"] is not None and row["result"].get("ok") and (not stage or row["version"] == version):
             return json.dumps(row["result"]).encode()
         if not device["seen_at"] or device["seen_at"] < now() - timedelta(minutes=2):
             raise ValueError("本地设备离线")
@@ -201,6 +231,8 @@ async def request_local(settings, source):
             await session.execute(insert(jobs).values(id=job_id, device_id=uid, run_id=run_id, key=key,
                 version=version, capability=capability, query=source.query, item_limit=source.limit,
                 expires_at=now() + timedelta(seconds=settings.platforms.timeout)))
+    if stage:
+        stage.defer(key, job_id)
     while True:
         await asyncio.sleep(1)
         async with sessions() as session:
@@ -240,8 +272,13 @@ async def request_local_url(settings, url, *, timeout=None):
     key = hashlib.sha256(json.dumps(["fetch_url", normalized]).encode()).hexdigest()
     wait_seconds = float(timeout if timeout is not None else getattr(settings, "local_fetch_timeout", 15.0))
     wait_seconds = max(1.0, min(wait_seconds, 120.0))
+    stage = current_stage.get()
+    if stage and (result := stage.result(key, body=True)) is not None:
+        return _validate_fetched_page(result, normalized)
     async with sessions.begin() as session:
         run = await guard(session, run_id, version)
+        if stage:
+            version = stage.generation
         owner = run["owner_id"]
         if owner is None:
             raise LocalFetchUnavailable("系统任务没有可用的个人本机设备")
@@ -249,7 +286,7 @@ async def request_local_url(settings, url, *, timeout=None):
             .order_by(devices.c.seen_at.desc().nullslast()))).mappings().all()
         candidates = [device for device in rows
                       if BUILTIN_FETCH_URL in usable_keys(device)
-                      and BUILTIN_FETCH_URL in _authorized_jobs(device)]
+                      and BUILTIN_FETCH_URL in authorized_jobs(device)]
         if not candidates:
             raise LocalFetchUnavailable("当前用户没有在线且已授权的本机 URL 读取设备")
         device = candidates[0]
@@ -276,6 +313,8 @@ async def request_local_url(settings, url, *, timeout=None):
                     jobs.c.run_id == run_id, jobs.c.key == key))).mappings().one()
                 job_id = existing["id"]
                 device = {"id": existing["device_id"]}
+    if stage:
+        stage.defer(key, job_id)
     while True:
         await asyncio.sleep(0.25)
         async with sessions() as session:
@@ -332,8 +371,13 @@ async def request_local_http_collect(settings, source, *, timeout=None):
                                     ensure_ascii=False).encode()).hexdigest()
     wait_seconds = float(timeout if timeout is not None else getattr(settings, "local_collect_timeout", 30.0))
     wait_seconds = max(1.0, min(wait_seconds, 300.0))
+    stage = current_stage.get()
+    if stage and (result := stage.result(key)) is not None:
+        return _validate_http_collect_result(result)
     async with sessions.begin() as session:
         run = await guard(session, run_id, version)
+        if stage:
+            version = stage.generation
         owner = run["owner_id"]
         if owner is None:
             raise LocalCollectionUnavailable("系统任务没有可用的个人本机设备")
@@ -341,7 +385,7 @@ async def request_local_http_collect(settings, source, *, timeout=None):
             .order_by(devices.c.seen_at.desc().nullslast()))).mappings().all()
         if not rows:
             raise LocalCollectionUnavailable("当前用户没有已绑定的本机设备，请启动并同步 Local Worker 后重试")
-        usable_devices = [device for device in rows if BUILTIN_HTTP_COLLECT in _authorized_jobs(device)]
+        usable_devices = [device for device in rows if BUILTIN_HTTP_COLLECT in authorized_jobs(device)]
         if not usable_devices:
             if any(usable_keys(device) for device in rows):
                 raise LocalCollectionUnavailable("本机设备未授权非 AI 采集能力，请先在信息源页授权 fetch_url 或 http_collect")
@@ -373,6 +417,8 @@ async def request_local_http_collect(settings, source, *, timeout=None):
                     jobs.c.run_id == run_id, jobs.c.key == key))).mappings().one()
                 job_id = existing["id"]
                 device = {"id": existing["device_id"]}
+    if stage:
+        stage.defer(key, job_id)
     while True:
         await asyncio.sleep(0.25)
         async with sessions() as session:

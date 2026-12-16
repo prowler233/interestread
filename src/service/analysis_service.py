@@ -44,7 +44,8 @@ def build_analysis_hooks(limits):
         for name in ("name", "status", "error_type", "duration_ms", "resume_count", "span_id"):
             if name in event.data:
                 record[name] = event.data[name]
-        log_event(logger, logging.WARNING if record.get("error_type") else logging.INFO,
+        level = logging.INFO if event.name in ("agent_start", "agent_end") else logging.DEBUG
+        log_event(logger, logging.WARNING if record.get("error_type") else level,
                   f"agent_{event.name}", run_id=ctx.run_id, **record)
 
     for name in ("agent_start", "agent_end", "turn_start", "turn_end", "after_model", "after_tool", "on_error"):

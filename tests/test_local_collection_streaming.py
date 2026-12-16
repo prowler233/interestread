@@ -104,7 +104,20 @@ class LocalStreamingFixture(AccountDatabaseFixture):
     async def execute_with_device(self, run, http_handler, url_handler=lambda url: None):
         device = asyncio.create_task(self.device_loop(http_handler, url_handler))
         try:
-            return await execute_run(run, session_factory=self.sessions)
+            # 模拟投递器，只有回传唤醒后才启动下一次 worker 调用。
+            async with asyncio.timeout(30):
+                while True:
+                    from src.db.tables import processing_runs
+                    async with self.sessions() as session:
+                        row = (await session.execute(select(processing_runs.c.status,
+                            processing_runs.c.lease_expires_at).where(processing_runs.c.id == run))).mappings().one()
+                    if row["status"] == "queued" or (
+                            row["status"] == "running" and row["lease_expires_at"] <= now()):
+                        await execute_run(run, session_factory=self.sessions)
+                    elif row["status"] == "running":
+                        await asyncio.sleep(0.04)
+                    else:
+                        return
         finally:
             device.cancel()
             await asyncio.gather(device, return_exceptions=True)
@@ -130,6 +143,67 @@ class LocalStreamingFixture(AccountDatabaseFixture):
 
 
 class LocalStreamingTests(LocalStreamingFixture):
+    async def test_same_source_slow_body_does_not_hold_up_commit_or_progress(self):
+        from src.service.run_service import workflow_progress
+        release = asyncio.Event()
+        waiting = asyncio.Event()
+
+        async def collect(_):
+            return [{"title": "KEEP", "url": f"https://news.example/{name}"}
+                    for name in ("slow", "fast")]
+
+        async def fetch(url):
+            if url.endswith("slow"):
+                waiting.set()
+                await release.wait()
+            return {"title": "KEEP", "url": url, "content": "KEEP body"}
+
+        run = await self.create_workflow({"include": ["KEEP"], "exclude": []})
+        task = asyncio.create_task(self.execute_with_device(run, collect, fetch))
+        try:
+            await asyncio.wait_for(waiting.wait(), 5)
+
+            async def committed():
+                data = await workflow_progress(self.sessions, self.owner)
+                return data["active"][str(run)]["stored"] == 1
+
+            await self.wait_for(committed, timeout=6)
+            self.assertFalse(task.done())
+            current = (await workflow_progress(self.sessions, self.owner))["active"][str(run)]
+            self.assertEqual((current["collected"], current["resolved"], current["filtered"]), (2, 1, 1))
+            from src.router import stream_workflow_progress
+            from unittest.mock import AsyncMock, Mock
+            request = Mock(is_disconnected=AsyncMock(return_value=False))
+            request.app.state.sessions = self.sessions
+            request.state.owner_id = self.owner
+            response = await stream_workflow_progress(request)
+            self.assertEqual(response.media_type, "text/event-stream")
+            frame = await anext(response.body_iterator)
+            await response.body_iterator.aclose()
+            self.assertEqual(json.loads(frame.removeprefix("data: "))["active"][str(run)]["stored"], 1)
+            self.assertNotIn(str(run), (await workflow_progress(self.sessions, None))["active"])
+        finally:
+            release.set()
+            await task
+        self.assertNotIn(str(run), (await workflow_progress(self.sessions, self.owner))["active"])
+
+    async def test_large_selection_and_device_state(self):
+        ids = [f"feed-{i}" for i in range(251)]
+        response = await self.client.put("/api/me/preferences", headers=self.web_headers,
+                                         json={"source_ids": ids})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.crawl.RAJ.feeds = [RAJSource(id=key, name=key, url=f"https://wire.example/{key}")
+                                for key in ids]
+        created = await self.client.post("/api/runs", headers=self.web_headers,
+                                         json={"task_type": "workflow", "source_ids": ids, "max_items": 1})
+        self.assertEqual(created.status_code, 202, created.text)
+        await self.exchange({"bridge": "disconnected", "capabilities": ["fetch_url", "http_collect"],
+                             "login_status": {"fetch_url": "public", "http_collect": "public"}})
+        settings = (await self.client.get("/api/me/settings", headers=self.web_headers)).json()
+        self.assertEqual(settings["effective"]["source_ids"], ids)
+        self.assertEqual(settings["devices"][0]["bridge"], "disconnected")
+        self.assertNotIn("_bridge", settings["devices"][0]["login_status"])
+
     async def test_streams_first_source_blocking_second_and_only_stores_kept_items(self):
         release_other = asyncio.Event()
         other_waiting = asyncio.Event()
@@ -403,6 +477,17 @@ class KeptBatchWriterTests(AccountDatabaseFixture):
 
 
 class LocalHttpCollectionUnitTests(unittest.IsolatedAsyncioTestCase):
+    async def test_doctor_reads_only_connection_state(self):
+        from src import local_worker
+        for connected, expected in ((True, "connected"), (False, "disconnected")):
+            data = {"daemonRunning": True, "extensionConnected": connected, "profiles": ["private"]}
+            with patch.object(local_worker, "_run_opencli", return_value=json.dumps({"ok": True, "data": data})) as cli:
+                self.assertEqual(await local_worker.bridge_status(None), expected)
+                cli.assert_awaited_once_with(None, "doctor")
+        with patch.object(local_worker, "_run_opencli", side_effect=TimeoutError):
+            self.assertEqual(await local_worker.bridge_status(None), "error")
+
+
     async def test_newsnow_and_feed_run_on_worker_without_opencli_and_serialization_helpers(self):
         from config.crawl_settings import NewsNowSource
         from src import local_worker as worker

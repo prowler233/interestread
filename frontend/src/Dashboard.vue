@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import WorkflowProgress from "./WorkflowProgress.vue";
+import { useWorkflowProgress } from "./workflowProgress";
 import { ref, computed, onMounted, onUnmounted } from "vue";
 import {
   Plus,
@@ -336,6 +338,7 @@ async function change(run: Run, action: "resume" | "cancel") {
   selected.value = undefined;
   await refresh();
 }
+const live = useWorkflowProgress(() => refresh());
 let timer: number;
 onMounted(async () => {
   timer = window.setInterval(() => {
@@ -357,6 +360,7 @@ onUnmounted(() => clearInterval(timer));
     <h2>工作台</h2>
     <button id="new" @click="newTask" :disabled="busy"><Plus />新建任务</button>
   </div>
+  <WorkflowProgress :active="live" />
   <div class="metrics">
     <article class="card" v-for="(m, i) in metrics" :key="m.title">
       <div class="row">

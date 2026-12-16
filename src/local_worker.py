@@ -3,6 +3,7 @@ import argparse
 import asyncio
 import getpass
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -18,11 +19,27 @@ from src.news.page_fetch import fetch_http_resource, fetch_url_page, validate_pu
 from src.news.collect import _run_opencli
 from src.news.parse import ParseStats, normalize_url, parse_source
 from src.schemas import DeviceExchange, LocalItem
+from src.tracing import log_event
 
 FETCH_URL_CAPABILITY = "fetch_url"
 HTTP_COLLECT_CAPABILITY = "http_collect"
 BUILTIN_CAPABILITIES = (FETCH_URL_CAPABILITY, HTTP_COLLECT_CAPABILITY)
 HTTP_SLOT_CONCURRENCY = 4
+
+
+logger = logging.getLogger(__name__)
+
+
+async def bridge_status(settings):
+    """读取 OpenCLI 诊断结果，忽略浏览器配置、身份等其他字段。"""
+    try:
+        result = json.loads(await _run_opencli(settings, "doctor"))
+        data = result["data"]
+        if result.get("ok") is not True or data.get("daemonRunning") is not True:
+            return "error"
+        return "connected" if data.get("extensionConnected") is True else "disconnected"
+    except (OSError, TimeoutError, ValueError, KeyError, TypeError, AttributeError):
+        return "error"
 
 
 def find_cli():
@@ -257,7 +274,15 @@ async def execute(settings, allowed, task):
 async def run(server, list_only=False, *, token_stdin=False):
     settings = CrawlSettings.model_construct()
     has_cli = bool(find_cli())
-    allowed = await discover(settings) if has_cli else []
+    bridge = await bridge_status(settings) if has_cli else "missing"
+    catalog_ok = True
+    try:
+        allowed = await discover(settings) if has_cli else []
+    except (OSError, TimeoutError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        log_event(logger, logging.WARNING, "catalog_failed", error_type=type(exc).__name__)
+        allowed = []
+        catalog_ok = False
+        bridge = "error"
     for capability in BUILTIN_CAPABILITIES:
         if capability not in allowed:
             allowed.append(capability)
@@ -290,34 +315,49 @@ async def run(server, list_only=False, *, token_stdin=False):
         network_errors = (httpx.TransportError, httpx.HTTPStatusError, OSError, ValueError, TimeoutError)
 
         async def sync_loop():
+            nonlocal bridge, has_cli, catalog_ok
             next_sync = next_check = 0
+            previous = None
             while True:
                 try:
                     if time.monotonic() >= next_sync:
-                        if next_sync and has_cli:
+                        if next_sync and (has_cli := bool(find_cli())):
                             try:
                                 discovered = await discover(settings)
-                            except Exception:
-                                discovered = []
+                                catalog_ok = True
+                            except (OSError, TimeoutError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                                log_event(logger, logging.WARNING, "catalog_failed", error_type=type(exc).__name__)
+                                catalog_ok = False
+                                discovered = state["allowed"]
                             for capability in BUILTIN_CAPABILITIES:
                                 if capability not in discovered:
                                     discovered.append(capability)
                             state["allowed"] = discovered
                         state["public_cache"].clear()
-                        next_sync = time.monotonic() + 600
+                        next_sync = time.monotonic() + (600 if catalog_ok else 30)
                         next_check = 0
                     if time.monotonic() >= next_check or state["force_check"]:
                         current = state["allowed"]
                         states = await login_states(settings, current, state["public_cache"])
-                        await exchange(capabilities=current, login_status=states)
-                        available = sum(s in ("logged_in", "public") for s in states.values())
-                        print(f"已同步 {len(current)} 项能力，登录状态允许 {available} 项")
+                        if previous is not None:
+                            bridge = await bridge_status(settings) if has_cli else "missing"
+                        if has_cli and not catalog_ok:
+                            bridge = "error"
+                        if bridge != "connected":
+                            states = {k: "unknown" if v == "logged_in" else v for k, v in states.items()}
+                        await exchange(capabilities=current, login_status=states, bridge=bridge)
+                        if previous != (bridge, states):
+                            available = sum(s in ("logged_in", "public") for s in states.values())
+                            print(f"OpenCLI {bridge}，已同步 {len(current)} 项能力，可用 {available} 项", flush=True)
+                            previous = (bridge, states)
+                        else:
+                            logger.debug("设备状态未变化")
                         next_check = time.monotonic() + 90
                         state["force_check"] = False
                 except SystemExit:
                     raise
                 except network_errors as exc:
-                    print("设备同步失败，稍后重试", type(exc).__name__)
+                    log_event(logger, logging.WARNING, "device_sync_failed", error_type=type(exc).__name__)
                     await asyncio.sleep(3)
                 await asyncio.sleep(0.5)
 
@@ -354,13 +394,15 @@ async def run(server, list_only=False, *, token_stdin=False):
                                 items = await execute(settings, state["allowed"], job)
                             pending.update(items=items, ok=True)
                     except Exception as exc:
-                        state["force_check"] = True
-                        print("采集失败", type(exc).__name__, flush=True)
+                        if not builtin:
+                            state["force_check"] = True
+                        log_event(logger, logging.WARNING, "local_collect_failed",
+                                  run_id=job.get("run_id"), error_type=type(exc).__name__)
                         pending.update(items=[], ok=False, error_type=type(exc).__name__)
                 except SystemExit:
                     raise
                 except network_errors as exc:
-                    print("设备同步失败，稍后重试", type(exc).__name__, flush=True)
+                    log_event(logger, logging.WARNING, "device_sync_failed", error_type=type(exc).__name__)
                     await asyncio.sleep(5)
 
         async with asyncio.TaskGroup() as tasks:

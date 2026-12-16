@@ -135,7 +135,7 @@ class UserPreferencesBody(BaseModel):
     """个人设置仅存用户表；null 重置到应用中性值，不从文件继承个人偏好。"""
     model_config = ConfigDict(extra="forbid")
     default_task_type: ExecutionMode | None = None
-    source_ids: list[str] | None = Field(default=None, max_length=200)
+    source_ids: list[str] | None = None
     keyword: KeywordSettings | None = None
     notification_email: str | None = Field(default=None, min_length=3, max_length=320,
         pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$", description="个人通知收件邮箱；当前仅保存设置，通知投递尚未实现。")
@@ -203,6 +203,7 @@ class LocalItem(BaseModel):
 
 class DeviceExchange(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    bridge: Literal["connected", "disconnected", "missing", "error"] | None = None
     login_status: dict[Capability, Literal["logged_in", "not_logged_in", "unknown", "error", "public"]] = Field(default_factory=dict, max_length=300)
     capabilities: list[Capability] | None = Field(default=None, max_length=300)
     job_id: UUID | None = None
@@ -253,7 +254,7 @@ class RunCreate(BaseModel):
     analysis_provider: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_-]{0,63}$")
     analysis_model: str | None = Field(default=None, min_length=1, max_length=200)
     run_id: UUID | None = Field(default=None, description="可选幂等 ID；同一 ID 重复提交只返回已有任务")
-    source_ids: list[str] | None = Field(default=None, min_length=1, max_length=200,
+    source_ids: list[str] | None = Field(default=None, min_length=1,
                                         description="从已启用且授权来源中选择；个人任务省略时使用个人来源选择，未选择时不能运行 Workflow")
     keyword: KeywordSettings | None = None
     max_items: int = Field(default=200, ge=1, le=5000,

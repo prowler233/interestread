@@ -20,6 +20,10 @@
 
 `./start` 默认检查当前 WSL/Linux 环境的 PATH 和 nvm 目录；发现 OpenCLI 后读取只读能力目录，未安装时仍启动 Local Worker，用于 NewsNow、RSS/Atom 和 URL 读取。无需另开终端。首次使用时在「信息源 → OpenCLI」绑定设备，将设备令牌输入启动终端；并授权 `http_collect` 或 `fetch_url` 非 AI 采集能力。已绑定的设备使用之前保管的令牌即可。令牌不回显，不写入文件。直接回车或无交互终端时仅发现本机能力，不同步、不领取任务。授权后再保存 Workflow 选择。旧参数 `--opencli` 仍兼容。
 
+Local Worker 启动时读取 OpenCLI 的 `doctor`、分页 `list` 和 `auth status` 结果。连接后约每 90 秒检查一次状态，每 10 分钟更新目录，信息源页每 5 秒自动同步。客户端不会主动登录。浏览器断开时，依赖登录的命令暂停使用，明确支持公开读取的命令仍可单独授权。平台身份和浏览器配置留在本机。
+
+Workflow 全选仅包含可用且有授权的来源。保存来源和创建任务均无 200 个来源的数量限制。单次任务的 `max_items` 默认 200 条，按规范化 URL 去重后的资讯计数。个人 Workflow 运行时，工作台和资讯库通过同源认证的 `GET /api/workflow/progress` 接收 SSE。采集、正文处理、筛选与入库可以同时进行。入选项累计 100 条或首条等候 3 秒时提交，批尾不足也提交。资讯库根据已提交数量和任务结束信号更新当前页，保留搜索条件。反向代理应关闭此接口的响应缓冲。
+
 前提是已安装 uv，已准备服务端配置，PostgreSQL 和 Redis 可连接。前端首次构建或源码更新时需要 WSL 中的 Node.js 24 和 npm。启动器按需安装前端依赖并构建，等 API 完成数据库迁移并就绪后启动后台任务进程。它不会启停共享数据库、Redis 或可选的追踪容器。公网 HTTPS 部署仍使用独立进程管理。
 
 工作台可筛选进行中的任务。资讯详情默认用个人分析密钥识别事件，高级选项可手工指定规则。事件页按需刷新库内关联，展示时间线、来源分布与证据。资讯默认 30 天归档、90 天过期，按小时清理过期正文和摘要，保留事件与报告证据。
@@ -648,9 +652,18 @@ Worker 从 PATH 或 nvm 目录寻找 OpenCLI，启动及每十分钟调用一次
 
 ## 任务与持久化
 
-新增 task_outbox 是后台任务投递表，不存资讯：与 processing_runs 在同一事务中登记。迁移 `20261130_11` 增加本轮等待起点与尝试次数，保留既有等待时间和投递计数；部署时先执行 `uv run alembic upgrade head`（API 启动也会自动迁移），再启动新版 Dispatcher。
+后台任务投递表 `task_outbox` 与 `processing_runs` 在同一事务中登记。迁移 `20261130_11` 增加本轮等待起点与尝试次数，保留既有等待时间和投递计数；部署时先执行 `uv run alembic upgrade head`（API 启动也会自动迁移），再启动新版 Dispatcher。
 API 返回成功仅表示任务已持久化，并非已完成采集；不依赖 API 进程的后台函数维持任务生命。
 只有 API 启动时任务会保持 queued，需要同时运行 worker 和 dispatcher。
+
+### 个人 Workflow 的设备交接
+
+升级到 `20261216_26` 后，个人 Workflow 的 Celery 入口按阶段运行。每次沿用同一个 `run_id`，先处理已回传的结果，补充空闲的采集与正文请求，刷入合格资讯，再保存 `task_outbox.workflow` 私有检查点并释放进程。检查点保存本轮计数、去重集合、已处理来源、查询进度、设备请求 ID 和待补正文的条目元数据。设备原始回传仍在 `device_jobs` 中。完成或取消时清理检查点，显式恢复失败任务时使用原配置重新开始，已提交观察继续防重。部署时请同步升级 API、Dispatcher 和 Celery，避免旧进程按旧协议继续消费。
+
+- 执行期间由心跳续租。等待设备时，外部状态保持 `running`，`summary.progress.phase` 为 `waiting_device`。原 worker 的执行版本失效，截止时间改用最早的设备超时。设备领取凭证在后续阶段内仍有效，受本人授权、请求代次、超时与取消状态约束。
+- 回传与重新排队共用数据库事务。PostgreSQL 的 `LISTEN/NOTIFY` 提醒 Dispatcher 尽快检查 Outbox，消息不带业务数据。并发回传共用同一条待投递记录。即使通知丢失，原有定期投递和租约巡检仍能恢复。超时按来源或正文失败结算。成功交接开启新一轮投递尝试，累计投递数保留。
+- 直接调用 `run_pipeline()` 的兼容入口仍可同步等待。Agent 补采与系统任务沿用原执行方式。
+- Trace 使用 `workflow.sources`、`workflow.bodies`、`workflow.vector_filter`、`workflow.keyword_filter`、`workflow.batch_write`、`workflow.handoff` 记录各阶段。跨进程的 `workflow.handoff_wait` 包含等待设备和重新调度时间。汇总中的 `execution.active_seconds` 计流水线实际运行时间，`handoff_wait_seconds` 计交接间隔。并行阶段耗时有重叠。
 
 投递进程每隔 TASK_POLL_INTERVAL 秒检查数据库，Redis 暂不可用时保留任务和脱敏错误类型，稍后重试。
 投递后没有执行者领取的 queued 任务按指数退避再次唤醒，初始间隔为 TASK_REDISPATCH_SECONDS，上限为 TASK_REDISPATCH_MAX_SECONDS；发送失败使用相同规则。TASK_MAX_DISPATCH_ATTEMPTS 包含首次发送，默认最多 10 次；最后一次发送仍保留完整退避间隔供 worker 领取。投递计数与下一次允许时间保存在 PostgreSQL，Dispatcher 重启不会重置。
@@ -691,14 +704,16 @@ Python 流程入口：`src.service.extraction_service.run_pipeline()`。保留�
     ▼
 关键词或 Embedding 混合筛选 → 仅通过项进入 asyncio.Queue + Batch Writer（100 条或 3 秒）
     ▼
-全部来源与筛选结束 → writer.close() 等待全部事务 → 从 PostgreSQL 本轮 kept 记录统计与生成报告
+阶段结束 → writer.close() 刷入尾批 → 有未完成请求时让出执行位置
+    ▼
+全部来源与筛选结束 → 从 PostgreSQL 本轮 kept 记录统计与生成报告
 ```
 
 用户 Workflow 的所有非 AI 来源采集都由本机 Worker 执行（内置 `http_collect`；旧设备已授权 `fetch_url` 时可等价执行）。没有绑定设备、设备离线、未授权或未同步能力时明确失败，不回退服务器抓取。NewsNow、RSS/Atom 与网页读取使用有界 HTTP 并发；OpenCLI 共用本地浏览器会话时必须串行；未安装 OpenCLI 仍可采集 RSS/NewsNow 和读取 URL。
 
 只有通过筛选的资讯由 Batch Writer 直接写入 `news_items` / `collection_observations`，不再写 pending 状态或使用 `_PendingSequencer`。每批事务校验租约和 execution_version；同一 run 的观察以 `run_id + news_item_id` 幂等更新，重试时来源完成顺序变化不会错配。本轮未通过项只保留统计，不保存原始正文，也不修改历史已收录资讯。崩溃时尚未刷出的内存队列随任务重投重新采集，已提交批次保留。
 
-PostgreSQL 历史正文查询按当前用户批量执行（不会逐条查询，也不跨用户）；完整正文可回填 Redis 后直接复用，仍须重新做本轮主题筛选；缺失或不完整时才向本机设备发起 `fetch_url`。混合向量模型每个进程复用一份，ONNX 线程默认 1、推理串行；本地 Worker HTTP 槽位默认 4 个。迁移 `20261216_25` 会先把历史 pending 行备份到 `migration_25_*_pending_backup`，再恢复/清理并移除 pending 约束。
+PostgreSQL 历史正文查询按当前用户批量执行（不会逐条查询，也不跨用户）；完整正文可回填 Redis 后直接复用，仍须重新做本轮主题筛选；缺失或不完整时才向本机设备发起 `fetch_url`。进程内复用 Redis 连接池与混合向量模型。语义筛选每批最多 8 条，合批最多等 25 毫秒，阶段尾立即处理。BGE-M3 单次前向同时提取稠密向量和稀疏权重，保持原融合公式和分开的缓存键。ONNX 线程默认 1、推理串行。每个 Workflow 在途正文请求默认 8 个（`local_fetch_window`），设备 HTTP 槽位仍为 4 个。迁移 `20261216_25` 会先把历史 pending 行备份到 `migration_25_*_pending_backup`，再恢复/清理并移除 pending 约束。
 
 ## 运行
 

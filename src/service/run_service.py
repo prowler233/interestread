@@ -47,10 +47,41 @@ async def begin_run(sessions, run_id, snapshot):
         if row["status"] == "running" and row["lease_expires_at"] > timestamp:
             raise RunInProgress("该批次仍在执行，请稍后查询或使用新批次 ID")
         version = row["execution_version"] + 1
+        summary = row["summary"]
+        progress = summary.get("progress", {})
+        if progress.get("phase") in ("waiting_device", "processing"):
+            summary = dict(summary, progress=dict(progress, version=version, phase="processing"))
         await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
-            status="running", execution_version=version, finished_at=None,
+            status="running", execution_version=version, finished_at=None, summary=summary,
             lease_expires_at=timestamp + timedelta(seconds=LEASE_SECONDS)))
         return version, row["config_snapshot"]
+
+
+async def save_workflow_progress(sessions, run_id, version, progress):
+    """仅在本次执行权有效时更新临时统计，最终结果仍由结束事务写入。"""
+    async with sessions.begin() as session:
+        row = await guard(session, run_id, version)
+        await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
+            summary={**row["summary"], "progress": dict(progress(), version=version)}))
+
+
+async def workflow_progress(sessions, owner_id):
+    """按用户读取活动任务，已入库数只取已提交观察，恢复重跑不重复计数。"""
+    from src.db.tables import collection_observations
+    r, o = processing_runs.c, collection_observations.c
+    stored = select(func.count()).where(o.run_id == r.id, o.filter_status == "kept").scalar_subquery()
+    scope = (r.owner_id == owner_id, r.config_snapshot["execution"]["task_type"].astext == "workflow")
+    async with sessions() as session:
+        rows = (await session.execute(select(
+            r.id, r.status, r.execution_version, r.summary["progress"], stored
+        ).where(*scope, r.status.in_(("queued", "running"))).order_by(r.id))).all()
+        finished = await session.scalar(select(func.max(r.finished_at)).where(*scope))
+    active = {}
+    for uid, status, version, counters, total in rows:
+        if not counters or counters.get("version") != version:
+            counters = {}
+        active[str(uid)] = dict(counters, stored=total, status=status)
+    return {"active": active, "finished": finished.isoformat() if finished else None}
 
 
 async def heartbeat(sessions, run_id, version):
@@ -108,6 +139,7 @@ async def cancel_run(sessions, run_id, *, owner_id=None):
             log_event(logging.getLogger(__name__), logging.INFO, "cancel_requested", run_id=run_id)
             await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
                 status="cancelled", finished_at=now(), execution_version=row["execution_version"] + 1))
+        await session.execute(update(task_outbox).where(task_outbox.c.run_id == run_id).values(workflow=None))
         await session.execute(update(analysis_sessions).where(analysis_sessions.c.run_id == run_id).values(
             status="cancelled", finished_at=now(), termination_reason="user_cancelled"))
         analysis_ids = select(analysis_sessions.c.id).where(analysis_sessions.c.run_id == run_id)
@@ -211,7 +243,7 @@ async def resume_run(sessions, run_id, *, owner_id=None, limits=None):
             run_id=run_id, available_at=timestamp, pending_since=timestamp, dispatch_count=0
         ).on_conflict_do_update(index_elements=[task_outbox.c.run_id], set_={
             "available_at": timestamp, "pending_since": timestamp,
-            "dispatch_attempts": 0, "last_error": None}))
+            "dispatch_attempts": 0, "last_error": None, "workflow": None}))
     with span("api.resume", run_id=run_id, start_time=started, kind=trace.SpanKind.SERVER):
         return "queued"
 

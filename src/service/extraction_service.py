@@ -8,6 +8,7 @@ import re
 from collections import Counter
 from contextlib import AsyncExitStack
 from time import perf_counter
+from datetime import datetime
 from uuid import uuid4
 
 from sqlalchemy import select
@@ -32,6 +33,7 @@ from src.service.source_service import authorized_crawl
 from src.service.account_service import resolve_preferences
 from src.service.personal_source_service import directory, merge_directory
 from src.service.device_service import local_execution
+from src.service.workflow_stage_service import current_stage, WorkflowStage
 
 logger = logging.getLogger(__name__)
 
@@ -181,7 +183,7 @@ async def schedule_extraction(sessions, body, *, owner_id=None, limits=None, tra
 
 
 async def run_pipeline(crawl_settings=None, filter_settings=None, *, run_id=None,
-                       session_factory=None, transport=None, enrich=None, prepared_snapshot=None):
+                       session_factory=None, transport=None, enrich=None, prepared_snapshot=None, staged=False):
     engine = None
     if session_factory is None:
         engine = create_async_engine(DatabaseSettings().sqlalchemy_url(), hide_parameters=True)
@@ -229,6 +231,9 @@ async def run_pipeline(crawl_settings=None, filter_settings=None, *, run_id=None
         stage = "filter"
         # 新用户流程：采集来源和正文都由用户本机执行，采集/筛选/入库真正并发。
         if owner_id is not None and transport is None:
+            if staged:
+                turn = await WorkflowStage.load(session_factory, run_id, version, crawl.local_fetch_window)
+                cleanup.callback(current_stage.reset, current_stage.set(turn))
             try:
                 with span("workflow.collect_filter"), local_execution(session_factory, run_id, version, "workflow"):
                     return await _run_streaming_workflow(
@@ -386,7 +391,6 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
         labels = {str(s.id): f"{t.title} / {s.title}" for t in settings.keyword.topics for s in t.sections}
 
     queue: asyncio.Queue = asyncio.Queue(maxsize=8)
-    writer = await NewsBatchWriter(session_factory, run_id, version).start()
     outcomes = []
     next_index = 0
     seen_urls = set()
@@ -397,25 +401,83 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
     timing = {"filter_concurrency": 1, "filter_batches": 0}
     collection_done_at = None
 
+    workers = min(4, max(1, crawl.concurrency or 1))
+    gate = asyncio.Semaphore(max(1, crawl.concurrency or 1))
+    ready = asyncio.Queue(maxsize=128)
+    ranked_seen = set()
+    progress = {"collected": 0, "resolved": 0, "missing": 0, "phase": "collect",
+                "sources_done": 0, "sources_total": sum(s.enabled for s in crawl.iter_sources())}
+
+    turn = current_stage.get()
+    saved = turn.state if turn else {}
+    if saved:
+        failures.started_at = datetime.fromisoformat(saved["started"])
+        timing.update(saved["timing"])
+        outcomes.extend(FilterOutcome.model_validate(o) for o in saved["outcomes"])
+        seen_urls.update(saved["seen"])
+        ranked_seen.update(saved["ranked"])
+        next_index = saved["next_index"]
+        semantic_counts.update(saved["counts"])
+        semantic_stats = saved["semantic"]
+        enrich_failed = saved["enrich_failed"]
+        progress.update(saved["progress"], phase="collect")
+        body_missing = progress["missing"]
+        from src.db.database import now
+        parked = datetime.fromisoformat(saved["parked_at"])
+        elapsed = max(0, (now() - parked).total_seconds())
+        with span("workflow.handoff_wait", run_id=run_id, start_time=int(parked.timestamp() * 1e9)) as wait:
+            wait.set_attribute("workflow.outstanding", len(turn.prior))
+        timing["handoff_wait_seconds"] = timing.get("handoff_wait_seconds", 0) + elapsed
+    timing["stages"] = timing.get("stages", 0) + 1
+
+    async def source_done(source_index, source, items):
+        progress["sources_done"] += 1
+
+    def phase(name):
+        progress["phase"] = name
+        if not turn:
+            log_event(logger, logging.INFO, "workflow_phase", run_id=run_id, phase=name)
+
     async def on_items(source_index, source, items):
-        await queue.put((source.id, list(items)))
+        progress["collected"] += len(items)
+        for start in range(0, len(items), 64):
+            await queue.put((None, items[start:start + 64]))
 
     async def producer():
         nonlocal collection_done_at
+        if turn and saved:
+            from src.news.parse import NewsItem
+            # 未投递的缺正文项只恢复本轮空闲槽位所需的部分。
+            available = turn.body_slots
+            resumed = []
+            for entry in saved["bodies"]:
+                index, raw, job_id = entry
+                if job_id is None:
+                    if available <= 0:
+                        turn.deferred.append(entry)
+                        continue
+                    available -= 1
+                resumed.append((index, NewsItem.model_validate(raw)))
+            if resumed:
+                await queue.put((resumed, []))
         queries = await build_search_queries(crawl, settings, on_error=failures.report)
-        try:
+        with span("workflow.sources"):
             result = await collect_result(
                 crawl, transport=None, on_error=failures.report,
-                search_queries=queries, on_items=on_items, max_items=max_items,
+                search_queries=queries, on_items=on_items, on_source=source_done, max_items=max_items,
                 local_collection=True,
             )
-            return result
-        finally:
-            collection_done_at = round(perf_counter() - started, 6)
+        collection_done_at = round(perf_counter() - started, 6)
+        if turn:
+            progress.update(sources_done=len(result.source_results),
+                            sources_total=sum(s.enabled for s in crawl.iter_sources()))
+        phase("resolve")
+        for _ in range(workers):
             await queue.put(None)
+        return result
 
     async def consume():
-        nonlocal next_index, body_missing, enrich_failed, semantic_stats
+        nonlocal next_index
         while True:
             job = await queue.get()
             try:
@@ -425,9 +487,8 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
                     await check_active()
                 if "first_filter_started_after_seconds" not in timing:
                     timing["first_filter_started_after_seconds"] = round(perf_counter() - started, 6)
-                timing["filter_batches"] += 1
-                source_id, items = job
-                fresh = []
+                resumed, items = job
+                fresh = resumed or []
                 for item in items:
                     index = next_index
                     next_index += 1
@@ -449,60 +510,135 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
                     fresh.append((index, item))
                 if not fresh:
                     continue
-                resolved = await workflow_bodies(
-                    [item for _, item in fresh], session_factory, owner_id, crawl, check_active,
-                    on_error=failures.report, allow_server_fallback=False,
-                    history_min_chars=getattr(crawl, "history_min_content_chars", 1),
-                )
-                body_missing += sum(1 for item in resolved if not item.content.strip())
-                if topics_mode:
+                async def deliver(position, item):
+                    progress["resolved"] += 1
+                    progress["missing"] += int(not item.content.strip())
+                    await ready.put((fresh[position], item))
+
+                def defer(position, item, job_id):
+                    turn.deferred.append((fresh[position][0], item.model_dump(mode="json"), job_id))
+
+                with span("workflow.bodies") as body_span:
+                    body_span.set_attribute("workflow.items", len(fresh))
+                    await workflow_bodies(
+                        [item for _, item in fresh], session_factory, owner_id, crawl, check_active,
+                        on_error=failures.report, allow_server_fallback=False, on_ready=deliver, gate=gate,
+                        on_deferred=defer if turn else None,
+                        history_min_chars=getattr(crawl, "history_min_content_chars", 1),
+                    )
+            finally:
+                queue.task_done()
+
+    async def resolve_all():
+        async with asyncio.TaskGroup() as tasks:
+            for _ in range(workers):
+                tasks.create_task(consume())
+        phase("filter")
+        await ready.put(None)
+
+    reporting_done = asyncio.Event()
+
+    def current_progress():
+        return dict(progress, filtered=len(outcomes), kept=sum(o.status == "kept" for o in outcomes))
+
+    async def report_progress():
+        from src.service.run_service import save_workflow_progress
+        previous = None
+        while True:
+            if turn and reporting_done.is_set():
+                return
+            current = current_progress()
+            if previous != current and (not turn or perf_counter() - started >= 1):
+                await save_workflow_progress(session_factory, run_id, version, current_progress)
+                previous = current
+            if reporting_done.is_set():
+                return
+            try:
+                await asyncio.wait_for(reporting_done.wait(), timeout=1)
+            except TimeoutError:
+                pass
+
+    async def filter_ready():
+        nonlocal body_missing, semantic_stats
+        while True:
+            entry = await ready.get()
+            if entry is None:
+                return
+            batch = [entry]
+            # 语义推理允许短暂合批，遇批尾立即处理。
+            done = False
+            deadline = perf_counter() + (0.025 if topics_mode else 0)
+            while len(batch) < 8:
+                if not ready.empty():
+                    entry = ready.get_nowait()
+                elif deadline > perf_counter():
+                    try:
+                        entry = await asyncio.wait_for(ready.get(), deadline - perf_counter())
+                    except TimeoutError:
+                        break
+                else:
+                    break
+                if entry is None:
+                    done = True
+                    break
+                batch.append(entry)
+            fresh, resolved = zip(*batch)
+            timing["filter_batches"] += 1
+            body_missing += sum(1 for item in resolved if not item.content.strip())
+            if topics_mode:
+                inference_start = perf_counter()
+                with span("workflow.vector_filter") as inference:
+                    inference.set_attribute("workflow.items", len(resolved))
                     ranked, details = await asyncio.to_thread(
                         rank, resolved, owner_id, run_id, groups, settings.keyword.threshold,
                         settings.keyword.exclude, require_body=True, details=True,
-                        topic_groups=topic_groups,
+                        topic_groups=topic_groups, seen=ranked_seen,
                     )
-                    semantic_stats = semantic_stats or {
-                        "considered": 0, "kept": 0, "below_threshold": 0,
-                        "duplicate": 0, "excluded_by_keyword": 0, "missing_body": 0,
-                    }
-                    for (index, original), (item, tags, block, score), detail in zip(
-                            fresh, ranked, details, strict=True):
-                        semantic_stats["considered"] += 1
-                        if tags:
-                            outcome = FilterOutcome(
-                                index=index, status="kept",
-                                reason=f"相似度 {score:.3f}",
-                                tags=[labels[key] for key in tags], summary=block,
-                            )
-                            semantic_counts["kept"] += 1
+                timing["vector_seconds"] = timing.get("vector_seconds", 0) + perf_counter() - inference_start
+                semantic_stats = semantic_stats or {
+                    "considered": 0, "kept": 0, "below_threshold": 0,
+                    "duplicate": 0, "excluded_by_keyword": 0, "missing_body": 0,
+                }
+                for (index, original), (item, tags, block, score), detail in zip(
+                        fresh, ranked, details, strict=True):
+                    semantic_stats["considered"] += 1
+                    if tags:
+                        outcome = FilterOutcome(
+                            index=index, status="kept",
+                            reason=f"相似度 {score:.3f}",
+                            tags=[labels[key] for key in tags], summary=block,
+                        )
+                        semantic_counts["kept"] += 1
+                    else:
+                        if detail["duplicate"]:
+                            reason = "URL 或正文重复已去重"
+                            semantic_counts["duplicate"] += 1
+                        elif detail["missing_body"]:
+                            reason = "未获取正文"
+                            semantic_counts["missing_body"] += 1
+                        elif detail["exclude_hit"]:
+                            reason = "命中排除关键词"
+                            semantic_counts["excluded_by_keyword"] += 1
                         else:
-                            if detail["duplicate"]:
-                                reason = "URL 或正文重复已去重"
-                                semantic_counts["duplicate"] += 1
-                            elif detail["missing_body"]:
-                                reason = "未获取正文"
-                                semantic_counts["missing_body"] += 1
-                            elif detail["exclude_hit"]:
-                                reason = "命中排除关键词"
-                                semantic_counts["excluded_by_keyword"] += 1
-                            else:
-                                reason = f"语义未达阈值（最高相似度 {score:.3f}，阈值 {settings.keyword.threshold}）"
-                                semantic_counts["below_threshold"] += 1
-                            outcome = FilterOutcome(index=index, status="excluded", reason=reason)
-                        outcomes.append(outcome)
-                        if outcome.status == "kept":
-                            await keep_or_enrich(outcome, item)
-                    semantic_stats.update({key: semantic_counts[key] for key in (
-                        "kept", "below_threshold", "duplicate", "excluded_by_keyword", "missing_body")})
-                else:
+                            reason = f"语义未达阈值（最高相似度 {score:.3f}，阈值 {settings.keyword.threshold}）"
+                            semantic_counts["below_threshold"] += 1
+                        outcome = FilterOutcome(index=index, status="excluded", reason=reason)
+                    outcomes.append(outcome)
+                    if outcome.status == "kept":
+                        await keep_or_enrich(outcome, item)
+                semantic_stats.update({key: semantic_counts[key] for key in (
+                    "kept", "below_threshold", "duplicate", "excluded_by_keyword", "missing_body")})
+            else:
+                with span("workflow.keyword_filter") as keyword_span:
+                    keyword_span.set_attribute("workflow.items", len(resolved))
                     kw_outcomes = await filter_items(resolved, settings, on_error=failures.report)
-                    for (index, original), item, kw in zip(fresh, resolved, kw_outcomes, strict=True):
-                        outcome = kw.model_copy(update={"index": index})
-                        outcomes.append(outcome)
-                        if outcome.status == "kept":
-                            await keep_or_enrich(outcome, item)
-            finally:
-                queue.task_done()
+                for (index, original), item, kw in zip(fresh, resolved, kw_outcomes, strict=True):
+                    outcome = kw.model_copy(update={"index": index})
+                    outcomes.append(outcome)
+                    if outcome.status == "kept":
+                        await keep_or_enrich(outcome, item)
+            if done:
+                return
 
     async def keep_or_enrich(outcome, item):
         nonlocal enrich_failed
@@ -525,18 +661,38 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
             return
         await writer.submit(outcome.index + 1, candidate, outcome)
 
+    writer = await NewsBatchWriter(session_factory, run_id, version, progress=current_progress).start()
     try:
         async with asyncio.TaskGroup() as group:
             producer_task = group.create_task(producer())
-            group.create_task(consume())
+            group.create_task(resolve_all())
+            filtering = group.create_task(filter_ready())
+            group.create_task(report_progress())
+            await producer_task
+            # 由筛选协程消费结束标志后再关闭写入器。
+            await filtering
+            phase("store")
+            await writer.close()
+            reporting_done.set()
         collected = producer_task.result()
-        await writer.close()
     except BaseException:
         await writer.abort()
         raise
-    timing["collection_completed_after_seconds"] = collection_done_at
-    timing["filter_completed_after_seconds"] = round(perf_counter() - started, 6)
-    timing["filter_batches"] = timing["filter_batches"]
+    previous_time = timing.get("active_seconds", 0) + timing.get("handoff_wait_seconds", 0)
+    if not turn or progress["sources_done"] >= progress["sources_total"]:
+        timing.setdefault("collection_completed_after_seconds", round(previous_time + collection_done_at, 6))
+    timing["filter_completed_after_seconds"] = round(previous_time + perf_counter() - started, 6)
+    outcomes.sort(key=lambda outcome: outcome.index)
+    timing["active_seconds"] = timing.get("active_seconds", 0) + perf_counter() - started
+    if turn and (turn.pending or turn.deferred):
+        progress.update(current_progress())
+        await turn.park(session_factory, run_id, version, progress, dict(
+            started=failures.started_at.isoformat(), timing=timing, progress=progress,
+            collection=turn.collection, next_index=next_index, seen=list(seen_urls),
+            ranked=list(ranked_seen), counts=dict(semantic_counts), semantic=semantic_stats,
+            enrich_failed=enrich_failed,
+            outcomes=[o.model_dump(mode="json", exclude={"summary"}) for o in outcomes]))
+        return None
 
     # 报告和最终结果只使用 PostgreSQL 本轮实际保存的 kept 数据。
     async with session_factory() as session:
@@ -548,6 +704,8 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
                 collection_observations.c.filter_status == "kept")
             .order_by(collection_observations.c.position))).mappings().all()
     summary = statistics(collected, outcomes)
+    if turn:
+        summary["parse_valid_count"] = progress["collected"]
     summary["max_items"] = max_items
     summary["execution"] = timing
     identities = sorted({str(row["news_item_id"]) for row in kept_rows})
@@ -765,7 +923,7 @@ def build_diagnostics(collection, outcomes, summary, errors, enrichment_summary,
             "request_failed": sum(1 for failure in collection.failures if failure.stage == "fetch"),
         },
         "parse": {
-            "valid": len(collection.items),
+            "valid": summary.get("parse_valid_count", len(collection.items)),
             "unique_valid": collection.unique_url_count,
             "skipped": summary.get("parse_skipped_count", 0),
         },

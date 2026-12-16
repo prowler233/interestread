@@ -12,6 +12,7 @@ public_content_cache_ttl: 3600 # 公开网页正文 Redis 缓存秒数，0 表�
 public_content_lock_seconds: 15 # 跨进程抓取同一公开 URL 的等待上限（秒）。
 public_content_domain_concurrency: 2 # 同一公开域名的并发抓取上限。
 user_content_cache_ttl: 3600   # 按用户隔离的本机 URL 正文缓存秒数。
+local_fetch_window: 8         # 每个个人 Workflow 在途正文请求上限，设备 HTTP 并发仍为 4。
 local_fetch_timeout: 15        # 等待本机 Local Worker 读取 URL 的超时秒数。
 local_fetch_fallback: false    # 兼容旧快照字段；用户任务不再回退服务器抓取。
 local_collect_timeout: 30      # 等待本机 Worker 返回 NewsNow/RSS/Atom 来源采集结果的超时秒数。
@@ -249,7 +250,7 @@ platforms:
 # RAJ 订阅来源：RSS（含 RDF）、Atom、JSON Feed。
 RAJ:
   enabled: true
-  concurrency: null           # null 表示启用的订阅全部同时采集，也可填并发上限。
+  concurrency: null           # 个人分阶段任务默认使用公共并发上限，可填更小值；系统任务 null 表示全部。
   feeds:
   - id: rss-huggingface
     name: Hugging Face 博客

@@ -437,6 +437,31 @@ async def list_runs(request: Request, status: RunStatus | None = None, limit: Li
         row["run_id"] = row["id"]
     return page
 
+@router.get("/workflow/progress", tags=["任务"])
+async def stream_workflow_progress(request: Request):
+    """短周期重连以重新校验会话，每次推送完整快照，断线后无需回放。"""
+    import asyncio
+    import json
+    from fastapi.responses import StreamingResponse
+    from src.service.run_service import workflow_progress
+
+    async def events():
+        previous = None
+        for tick in range(30):
+            if await request.is_disconnected():
+                return
+            data = await workflow_progress(request.app.state.sessions, request.state.owner_id)
+            if data != previous:
+                yield "data: " + json.dumps(data) + "\n\n"
+                previous = data
+            elif tick % 10 == 0:
+                yield ": keepalive\n\n"
+            await asyncio.sleep(1 if data["active"] else 2)
+
+    return StreamingResponse(events(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
+
+
 @router.get("/runs/{run_id}", response_model=RunRead, tags=["任务"])
 async def run_status(request: Request, run_id: UUID):
     return await get_run(request, run_id)

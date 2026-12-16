@@ -74,9 +74,20 @@ async def get_user_settings(sessions, owner_id):
         from src.service.personal_source_service import directory
         personal = await directory(sessions, owner_id)
         result = await asyncio.to_thread(build_user_settings, preferences, owner_id, personal)
-        from src.service.personal_source_service import usable_keys, device_source, is_platform_capability
-        result.devices = [dict(row, usable=sorted(usable_keys(row)) if result.server["collection"]["enabled"]
-                               and result.server["platforms_enabled"] else [],
+        from src.service.device_service import authorized_jobs
+        from src.service.personal_source_service import (
+            BUILTIN_HTTP_COLLECT, usable_keys, device_source, is_platform_capability,
+        )
+        if not any(BUILTIN_HTTP_COLLECT in authorized_jobs(row) for row in personal[1]):
+            for source in result.sources:
+                if source.channel != "opencli" and not source.unavailable_reason:
+                    source.authorized = False
+                    source.unavailable_reason = "local_http_required"
+        result.devices = [dict(row, bridge=row["login_status"].get("_bridge"),
+                               login_status={k: row["login_status"].get(k, "unknown") for k in row["capabilities"]},
+                               usable=sorted(k for k in usable_keys(row)
+                                             if result.server["platforms_enabled"] or not is_platform_capability(k))
+                               if result.server["collection"]["enabled"] else [],
                                source_ids={k: device_source(row, k).id for k in row["capabilities"]
                                            if is_platform_capability(k)})
                           for row in personal[1]]

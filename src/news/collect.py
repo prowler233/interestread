@@ -2,6 +2,7 @@
 
 一个来源处理完成就交付有效资讯，并分别上报取数失败和解析失败。"""
 import asyncio
+from contextlib import nullcontext
 import json
 import logging
 import re
@@ -15,6 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from config.crawl_settings import CrawlSettings, NewsNowSource, RAJSource
 from src.db.failures import ProcessingError
+from src.service.workflow_stage_service import current_stage, DevicePending
 from src.news.parse import (
     Channel, NewsItem, OpenCliAuthError, OpenCliError, ParseStats, SourceError,
     _published_at, normalize_url, parse_source,
@@ -328,6 +330,8 @@ async def _collect_source(client, settings, source, opencli_lock, on_error=None,
             stats.examined_count = len(items)
         else:
             items = parse_source(source, body, base_url, stats=stats)
+    except DevicePending:
+        raise
     except Exception as exc:
         if isinstance(exc, FetchFailed):
             attempts = exc.attempts
@@ -353,10 +357,10 @@ async def _collect_source(client, settings, source, opencli_lock, on_error=None,
     elif not items:
         if max_items_limited:
             status = "skipped"
-            log_event(logger, logging.INFO, "source_limited", source_id=source.id)
+            log_event(logger, logging.DEBUG, "source_limited", source_id=source.id)
         else:
             status = "empty"
-            log_event(logger, logging.WARNING, "source_empty", source_id=source.id)
+            log_event(logger, logging.DEBUG, "source_empty", source_id=source.id)
     else:
         status = "success"
 
@@ -394,12 +398,15 @@ async def _collect_search_source(client, settings, source, lock, queries, on_err
             await on_error(ProcessingError(stage="search", source_id=source.id,
                 error_type="SearchPlanFailed", reason="搜索条件生成失败", key="search_plan"))
         return _CollectedSource(items=[], summary=summary, failure=failure)
-    results = []
+    stage = current_stage.get()
+    saved = stage.search.get(source.id, {}) if stage else {}
+    results = [_CollectedSource.model_validate(row) for row in saved.get("pages", [])]
     items = []
-    seen = set()
-    duplicates = limited = 0
-    capped = 0
+    seen = {tuple(pair) for pair in saved.get("seen", [])}
+    duplicates, limited, capped, previous = (saved.get(k, 0) for k in ("duplicates", "limited", "capped", "count"))
     for number, query in enumerate(queries):
+        if number < len(results):
+            continue
         if coordinator is not None and coordinator.reached():
             break
         async def report(error):
@@ -416,7 +423,7 @@ async def _collect_search_source(client, settings, source, lock, queries, on_err
                 duplicates += 1
             else:
                 seen.add(key)
-                if len(items) + len(candidates) < source.limit:
+                if previous + len(items) + len(candidates) < source.limit:
                     candidates.append(item)
                 else:
                     limited += 1
@@ -429,19 +436,25 @@ async def _collect_search_source(client, settings, source, lock, queries, on_err
         items.extend(added)
         if added and emit is not None:
             await emit(added)
-        if len(items) >= source.limit or (coordinator is not None and coordinator.reached()):
+        if stage:
+            stage.search[source.id] = dict(
+                pages=[dict(r.model_dump(mode="json", exclude={"items"}), items=[]) for r in results],
+                seen=list(seen), duplicates=duplicates, limited=limited, capped=capped, count=previous + len(items))
+        if previous + len(items) >= source.limit or (coordinator is not None and coordinator.reached()):
             break
+    if stage:
+        stage.search.pop(source.id, None)
     reasons = Counter()
     for result in results:
         reasons.update(result.summary.skip_reasons)
     failures = [r.failure for r in results if r.failure]
     raw = [r.summary.raw_count for r in results]
-    status = "success" if items else "failed" if failures else "skipped" if (
+    status = "success" if previous or items else "failed" if failures else "skipped" if (
         capped or (coordinator is not None and coordinator.reached())) else "empty"
     summary = CollectionSourceResult(source_id=source.id, channel="opencli",
         status=status,
         raw_count=None if any(n is None for n in raw) else sum(raw),
-        valid_count=len(items), skipped_count=sum(r.summary.skipped_count for r in results),
+        valid_count=previous + len(items), skipped_count=sum(r.summary.skipped_count for r in results),
         examined_count=sum(r.summary.examined_count for r in results),
         duplicate_count=duplicates, limited_count=limited, skip_reasons=dict(reasons),
         raw_count_known=sum(r.summary.raw_count_known for r in results),
@@ -459,23 +472,34 @@ async def collect_result(settings: CrawlSettings | None = None, *, transport=Non
     settings = settings or CrawlSettings.load()
     sources = [source for source in settings.iter_sources() if source.enabled]
     coordinator = CollectionCoordinator(max_items)
+    stage = current_stage.get()
+    saved = stage.state.get("collection", {}) if stage else {}
+    coordinator.seen.update(saved.get("seen", []))
+    coordinator.accepted_unique = len(coordinator.seen)
+    coordinator.limited_count = saved.get("limited", 0)
+    completed = saved.get("completed", {})
     feeds = []
     other_sources = []
     for index, source in enumerate(sources):
+        if source.id in completed:
+            continue
         group = feeds if isinstance(source, RAJSource) else other_sources
         group.append((index, source))
-    results: dict[int, _CollectedSource] = {}
+    results = {index: _CollectedSource.model_validate(completed[source.id])
+               for index, source in enumerate(sources) if source.id in completed}
     opencli_lock = asyncio.Lock()
-    async with httpx.AsyncClient(
+    # 分阶段个人采集只下发设备请求，无需为每次唤醒初始化一个 TLS 客户端。
+    client_context = nullcontext(None) if stage else httpx.AsyncClient(
         timeout=settings.timeout, headers={"User-Agent": settings.user_agent},
         follow_redirects=True, transport=transport,
-    ) as client:
+    )
+    async with client_context as client:
         async def collect_sources(pending):
             # 每次领取一个来源。领取时没有 await，多个协程不会取到同一条。
             for position, (index, source) in enumerate(pending):
                 if coordinator.reached():
                     return
-                if position > 0 and settings.interval:
+                if not stage and position > 0 and settings.interval:
                     await asyncio.sleep(settings.interval)
                 if coordinator.reached():
                     return
@@ -485,14 +509,18 @@ async def collect_result(settings: CrawlSettings | None = None, *, transport=Non
                     if on_items is not None and items:
                         await on_items(_index, _source, items)
 
-                if queries is not None and source.id in queries:
-                    results[index] = await _collect_search_source(
-                        client, settings, source, opencli_lock, queries[source.id], on_error,
-                        coordinator=coordinator, emit=emit, local_collection=local_collection)
-                else:
-                    results[index] = await _collect_source(client, settings, source, opencli_lock, on_error,
-                                                          coordinator=coordinator, emit=emit,
-                                                          local_collection=local_collection)
+                try:
+                    if queries is not None and source.id in queries:
+                        results[index] = await _collect_search_source(
+                            client, settings, source, opencli_lock, queries[source.id], on_error,
+                            coordinator=coordinator, emit=emit, local_collection=local_collection)
+                    else:
+                        results[index] = await _collect_source(client, settings, source, opencli_lock, on_error,
+                                                              coordinator=coordinator, emit=emit,
+                                                              local_collection=local_collection)
+                except DevicePending:
+                    # 一个未回传来源占一个设备并发名额，其他来源继续消费。
+                    return
                 if on_source is not None:
                     await on_source(index, source, results[index].items)
 
@@ -502,12 +530,16 @@ async def collect_result(settings: CrawlSettings | None = None, *, transport=Non
                 (other_sources, settings.concurrency),
             ):
                 pending = iter(group)
+                if stage:
+                    limit = min(limit or settings.concurrency, settings.concurrency)
                 for _ in range(min(limit or len(group), len(group))):
                     tasks.create_task(collect_sources(pending))
 
     missing_due_to_limit = []
     for index, source in enumerate(sources):
         if index not in results:
+            if stage and not coordinator.reached():
+                continue
             summary = CollectionSourceResult(
                 source_id=source.id, channel=_channel_for(source), status="skipped",
                 raw_count=None, valid_count=0, skipped_count=0, skip_reasons={},
@@ -518,9 +550,14 @@ async def collect_result(settings: CrawlSettings | None = None, *, transport=Non
         if on_source is not None:
             await on_source(index, source, [])
 
+    if stage:
+        stage.collection = dict(
+            completed={sources[i].id: dict(row.model_dump(mode="json", exclude={"items"}), items=[])
+                       for i, row in results.items()},
+            seen=list(coordinator.seen), limited=coordinator.limited_count)
     batch = CollectionResult(max_items_limited_count=coordinator.limited_count,
                              unique_url_count=coordinator.accepted_unique)
-    for index in range(len(sources)):
+    for index in sorted(results):
         result = results[index]
         batch.items.extend(result.items)
         batch.source_results.append(result.summary)

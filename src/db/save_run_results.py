@@ -11,7 +11,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db.database import ExecutionLost, guard, now
-from src.db.tables import collection_observations, news_items, processing_runs
+from src.db.tables import collection_observations, news_items, processing_runs, task_outbox
 from src.news.enrich import item_identity
 from src.news.parse import normalize_url
 
@@ -233,6 +233,7 @@ async def finish_streamed_run(sessions, run_id, version, result):
     """流式 Batch Writer 已提交全部入选资讯后，只提交任务最终元数据与报告摘要。"""
     async with sessions.begin() as session:
         await guard(session, run_id, version)
+        await session.execute(update(task_outbox).where(task_outbox.c.run_id == run_id).values(workflow=None))
         collection = result.collection
         collected_at = now()
         claimed = await session.execute(update(processing_runs).where(
