@@ -2,6 +2,14 @@
 import { onMounted, onUnmounted, ref } from "vue";
 import type { useWorkflowProgress } from "./workflowProgress";
 import ProgressMeter from "../../shared/ProgressMeter.vue";
+const inflightStages: Record<string, string> = {
+  waiting_parse: "等待解析",
+  parsing: "正在解析",
+  waiting_embedding: "等待 Embedding",
+  embedding: "正在 Embedding",
+  waiting_store: "等待入库",
+  storing: "正在入库",
+};
 const phases: Record<string, string> = {
   waiting_device: "等待本机设备回传",
   processing: "处理已返回结果",
@@ -43,6 +51,9 @@ function elapsed(started: string | null | undefined) {
     <ProgressMeter label="有效收录目标" :value="Math.max(p.kept ?? 0, p.stored)" :total="p.target" :active="p.status !== 'paused'" />
     <small v-if="p.target" class="remaining">距目标还差 {{ Math.max(0, p.target - Math.max(p.kept ?? 0, p.stored)) }} 条 · 已入库 {{ p.stored }} 条</small>
     <p v-if="(p.resolved ?? 0) > (p.filtered ?? 0) && !(p.kept ?? 0)" class="remaining">部分条目尚未完成筛选，请查看已筛选计数。</p>
+    <div v-if="p.inflight_stages" class="remaining inflight-stages">
+      <span v-for="(label, key) in inflightStages" :key="key">{{ label }} {{ p.inflight_stages[key] ?? 0 }}</span>
+    </div>
     <div v-if="p.not_kept_reasons && Object.keys(p.not_kept_reasons).length" class="remaining">
       <span v-for="(count, reason) in p.not_kept_reasons" :key="reason" style="display: block">{{ reason }}：{{ count }} 条</span>
     </div>
@@ -54,10 +65,11 @@ function elapsed(started: string | null | undefined) {
       <span
         >已解析 <b>{{ p.resolved ?? 0 }}</b></span
       >
-      <span v-if="p.window_limit"
-        >在途窗口 <b>{{ p.window_pending ?? Math.max(0, (p.collected ?? 0) - (p.filtered ?? 0)) }}</b>
-        / {{ p.window_limit }}</span
+      <span v-if="p.inflight_high"
+        >管道在途 In-flight <b>{{ p.inflight ?? 0 }}</b> / 高水位 {{ p.inflight_high }} · 低水位
+        {{ p.inflight_low }}</span
       >
+      <span v-if="p.inflight_paused">采集已暂停 · 下游继续处理</span>
       <span
         >已筛选 <b>{{ p.filtered ?? 0 }}</b></span
       >
@@ -94,4 +106,5 @@ function elapsed(started: string | null | undefined) {
   font-variant-numeric: tabular-nums;
   color: var(--accent);
 }
+.inflight-stages { display: flex; flex-wrap: wrap; gap: .25rem .9rem; font-size: 12px; }
 </style>

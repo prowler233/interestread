@@ -423,6 +423,17 @@ async def execute(settings, allowed, task, *, login_status=None, bridge=None, sp
         raise OpenCliCommandUnavailable("此命令需要已连接的浏览器扩展")
     args = []
     positional = spec.get("positionals", [])
+    option_names = set()
+    for option_key in ("command_options", "options", "args"):
+        for option in spec.get(option_key, []) or []:
+            if isinstance(option, dict) and option.get("name"):
+                option_names.add(str(option["name"]))
+    cursor = task.get("cursor") if isinstance(task.get("cursor"), dict) else None
+    pagination_option = (next((name for name in ("page", "offset", "start")
+                               if name in option_names), None) if cursor is not None else None)
+    if cursor is not None and pagination_option is None and int(cursor.get("page", 0) or 0) > 0:
+        # 该来源不支持平台原生分页；首轮结果已由服务端写入 Redis，后续页从缓存读，不再重复搜索。
+        return []
     if command == "search":
         query = (task.get("query") or "").strip()
         if len(positional) != 1 or positional[0].get("name") not in ("keyword", "query", "keywords", "q", "term"):
@@ -434,7 +445,18 @@ async def execute(settings, allowed, task, *, login_status=None, bridge=None, sp
     elif any(arg.get("required") for arg in positional):
         raise OpenCliCommandUnavailable("列表命令需要额外参数")
     limit = max(1, min(int(task["limit"]), 100))
-    if any(option.get("name") == "limit" for option in spec.get("command_options", [])):
+    if cursor is not None:
+        page = max(0, int(cursor.get("page", 0) or 0))
+        page_size = max(1, int(cursor.get("page_size", 5) or 5))
+        fallback_limit = max(1, min(int(cursor.get("limit", 15) or 15), 100))
+        if pagination_option is not None:
+            # page 从 1 开始；offset/start 从 0 开始，步长为每页条数。
+            value = page + 1 if pagination_option == "page" else page * page_size
+            args.extend(["--" + pagination_option, str(value)])
+            limit = min(limit, page_size)
+        else:
+            limit = min(limit, fallback_limit)
+    if "limit" in option_names:
         args.extend(["--limit", str(limit)])
     try:
         payload = json.loads(await _run_opencli(settings, site, command, *args, "-f", "json"))
@@ -449,7 +471,8 @@ async def execute(settings, allowed, task, *, login_status=None, bridge=None, sp
         if not isinstance(row, dict):
             continue
         fields = {field: row[field] for field in LocalItem.model_fields if isinstance(row.get(field), str)}
-        fields.setdefault("title", row.get("name"))
+        if not isinstance(fields.get("title"), str):
+            fields["title"] = row.get("name") if isinstance(row.get("name"), str) else ""
         fields.setdefault("url", row.get("link"))
         if not fields.get("source_excerpt"):
             fields["source_excerpt"] = next(

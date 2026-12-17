@@ -21,6 +21,11 @@ from src.worker import execute_run
 from test_accounts import AccountDatabaseFixture
 
 
+async def default_url_handler(url):
+    return {"title": f"页面 {url}", "url": url, "source_excerpt": f"页面摘要 {url}",
+            "content": f"页面正文 {url}"}
+
+
 class LocalStreamingFixture(AccountDatabaseFixture):
     async def asyncSetUp(self):
         await super().asyncSetUp()
@@ -100,7 +105,7 @@ class LocalStreamingFixture(AccountDatabaseFixture):
             except Exception:
                 await asyncio.sleep(0.1)
 
-    async def execute_with_device(self, run, http_handler, url_handler=lambda url: None):
+    async def execute_with_device(self, run, http_handler, url_handler=default_url_handler):
         device = asyncio.create_task(self.device_loop(http_handler, url_handler))
         try:
             # 模拟投递器，只有回传唤醒后才启动下一次 worker 调用。
@@ -242,7 +247,7 @@ class LocalStreamingTests(LocalStreamingFixture):
     async def test_excluded_round_does_not_change_history(self):
         url = "https://news.example/keep-history"
         async def keep_http(descriptor):
-            return [{"title": "历史 KEEP 标题", "url": url, "content": "历史 KEEP 正文"}]
+            return [{"title": "历史 KEEP 标题", "source_excerpt": "历史 KEEP 摘要", "url": url, "content": "历史 KEEP 正文"}]
         run1 = await self.create_workflow({"include": ["KEEP"], "exclude": []})
         await self.execute_with_device(run1, keep_http)
         async with self.sessions() as session:
@@ -250,7 +255,7 @@ class LocalStreamingTests(LocalStreamingFixture):
                 news_items.c.owner_id == self.owner))).mappings().one()
         run2 = await self.create_workflow({"include": ["不匹配词"], "exclude": []})
         await self.execute_with_device(
-            run2, lambda descriptor: asyncio.sleep(0, result=[{"title": "新标题", "url": url, "content": ""}]),
+            run2, lambda descriptor: asyncio.sleep(0, result=[{"title": "新标题", "source_excerpt": "新标题摘要", "url": url, "content": ""}]),
             lambda url: asyncio.sleep(0, result={"title": "新标题", "url": url, "content": "不匹配"}))
         async with self.sessions() as session:
             after = (await session.execute(select(news_items).where(
@@ -558,3 +563,40 @@ class PendingMigrationTests(unittest.IsolatedAsyncioTestCase):
                 async with connection.begin_nested():
                     await connection.execute(self.text(
                         "UPDATE collection_observations SET filter_status='pending'"))
+
+
+class MetadataEnrichmentTests(LocalStreamingFixture):
+    async def test_only_missing_title_or_summary_fetches_url_metadata(self):
+        from unittest.mock import patch
+        from semantic_stubs import KeywordSemanticReranker
+
+        run = await self.create_workflow({"include": ["KEEP"], "exclude": []}, source_ids=("wire",))
+
+        async def http_handler(descriptor):
+            return [
+                {"title": "KEEP 完整资讯", "source_excerpt": "已有摘要",
+                 "url": "https://news.example/complete", "content": "正文"},
+                {"title": "KEEP 缺摘要", "source_excerpt": "",
+                 "url": "https://news.example/no-summary", "content": ""},
+                {"title": "", "source_excerpt": "",
+                 "url": "https://news.example/no-title", "content": ""},
+            ]
+
+        async def url_handler(url):
+            return {"title": "KEEP 补全标题", "url": url,
+                    "source_excerpt": "补全摘要", "content": "补全正文"}
+
+        with patch("src.service.workflow.pipeline.HybridReranker.create",
+                   side_effect=KeywordSemanticReranker):
+            await self.execute_with_device(run, http_handler, url_handler)
+        self.assertCountEqual(self.fetch_url_calls,
+                              ["https://news.example/no-summary", "https://news.example/no-title"])
+        async with self.sessions() as session:
+            rows = {row["normalized_url"]: row for row in (await session.execute(
+                select(news_items).where(news_items.c.owner_id == self.owner))).mappings().all()}
+        self.assertEqual(rows["https://news.example/complete"]["title"], "KEEP 完整资讯")
+        self.assertEqual(rows["https://news.example/complete"]["source_excerpt"], "已有摘要")
+        self.assertEqual(rows["https://news.example/no-summary"]["title"], "KEEP 缺摘要")
+        self.assertEqual(rows["https://news.example/no-summary"]["source_excerpt"], "补全摘要")
+        self.assertEqual(rows["https://news.example/no-title"]["title"], "KEEP 补全标题")
+        self.assertEqual(rows["https://news.example/no-title"]["source_excerpt"], "补全摘要")

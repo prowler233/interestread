@@ -486,5 +486,5 @@ device_jobs = Table("device_jobs", metadata,
     Column("version", Integer, nullable=False), Column("key", Text, nullable=False),
     Column("capability", Text, nullable=False), Column("query", Text),
     Column("item_limit", Integer, nullable=False), Column("expires_at", DateTime(timezone=True), nullable=False),
-    Column("claim", Uuid), Column("result", JSONB),
+    Column("cursor", JSONB), Column("claim", Uuid), Column("result", JSONB),
     UniqueConstraint("run_id", "key"))

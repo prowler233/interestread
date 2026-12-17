@@ -116,7 +116,8 @@ class NewsItem(BaseModel):
 
     channel: Channel
     source: str
-    title: str = Field(min_length=1)
+    # 标题可暂缺；Workflow 只在缺失时按 URL 解析补全，仍由基础过滤拦截补全失败的空标题。
+    title: str = ""
     url: HttpUrl
     source_item_id: str | None = None
     # Server-attached query provenance; device payloads cannot set these fields.

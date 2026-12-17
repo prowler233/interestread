@@ -409,6 +409,8 @@ async def exchange(sessions, token, body):
                         "query": row["query"], "limit": row["item_limit"],
                         "run_id": row["run_id"], "execution_version": row["version"],
                         "authorized": sorted(authorized_jobs(device))}
+            if row.get("cursor") is not None:
+                response["cursor"] = row["cursor"]
             response["traceparent"] = current_traceparent() or traceparent_for(row["run_id"])
             if row["capability"] == BUILTIN_FETCH_URL:
                 response["url"] = row["query"]
@@ -429,11 +431,14 @@ def _platform_result(payload):
     raise LocalCollectionFailed(f"本机 OpenCLI 执行失败：{reason or error or '设备未返回结果'}")
 
 
-async def request_local(settings, source):
+async def request_local(settings, source, *, cursor=None):
     sessions, run_id, version, operation = _execution.get()
     uid = UUID(source.id.split("-")[1])
     capability = f"{source.site} {source.command}"
-    key = hashlib.sha256(json.dumps([operation, source.id, source.query, source.limit]).encode()).hexdigest()
+    key_parts = [operation, source.id, source.query, source.limit]
+    if cursor is not None:
+        key_parts.append(cursor)
+    key = hashlib.sha256(json.dumps(key_parts).encode()).hexdigest()
     stage = current_stage.get()
     if stage and (result := stage.result(key)) is not None:
         return _platform_result(result)
@@ -461,7 +466,7 @@ async def request_local(settings, source):
             job_id = uuid4()
             await session.execute(insert(jobs).values(id=job_id, device_id=uid, run_id=run_id, key=key,
                 version=version, capability=capability, query=source.query, item_limit=source.limit,
-                expires_at=now() + timedelta(seconds=settings.platforms.timeout)))
+                cursor=cursor, expires_at=now() + timedelta(seconds=settings.platforms.timeout)))
     if stage:
         stage.defer(key, job_id)
     while True:

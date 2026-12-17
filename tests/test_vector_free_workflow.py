@@ -45,8 +45,8 @@ class VectorFreeWorkflowTests(LocalStreamingFixture):
         self.assertEqual(restored.keyword.groups(), settings.keyword.groups())
         run = await self.create_workflow(settings.keyword.model_dump(mode="json"))
         async def feed(descriptor):
-            return [{"title": "Agent 发布", "url": "https://example.org/kept", "content": ""},
-                    {"title": "天气", "url": "https://example.org/dropped", "content": "agent"}]
+            return [{"title": "Agent 发布", "source_excerpt": "已有摘要", "url": "https://example.org/kept", "content": ""},
+                    {"title": "天气", "source_excerpt": "已有摘要", "url": "https://example.org/dropped", "content": "agent"}]
         with patch("src.service.workflow.pipeline.HybridReranker.create",
                    return_value=DeterministicSemanticReranker()):
             await self.execute_with_device(run, feed)
@@ -67,7 +67,7 @@ class VectorFreeWorkflowTests(LocalStreamingFixture):
         async def feed(descriptor):
             if descriptor["source"]["id"] == "wire":
                 raise SourceError("来源不可用")
-            return [{"title": "Agent 公告", "url": "https://example.org/available"}]
+            return [{"title": "Agent 公告", "source_excerpt": "已有摘要", "url": "https://example.org/available"}]
         with patch("src.service.workflow.pipeline.HybridReranker.create",
                    return_value=DeterministicSemanticReranker()):
             await self.execute_with_device(run, feed)

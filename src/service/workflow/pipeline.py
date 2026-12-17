@@ -40,6 +40,8 @@ from src.service.personal_source_service import directory, merge_directory
 from src.service.device_service import local_execution
 from src.service.workflow.rerank import HybridReranker
 from src.service.workflow.ingest import NewsIngestService
+from src.service.workflow.metadata import apply_url_metadata, fetch_url_metadata, needs_url_metadata
+from src.service.workflow.scheduling import InflightTracker, PollingController
 from src.service.workflow.stage import current_stage, WorkflowStage
 
 logger = logging.getLogger(__name__)
@@ -407,9 +409,6 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
 
     started = perf_counter()
     topics_mode = bool(settings.keyword.topics)
-    # 采集→筛选的有界管道：窗口满则阻塞 on_items，每有一个候选进入筛选才释放一个名额。
-    filter_window = max(1, int(getattr(crawl, "filter_window", 100) or 100))
-    window = asyncio.Semaphore(filter_window)
     queue: asyncio.Queue = asyncio.Queue()
     waiting_for_screen = {}
     screen_lock = asyncio.Lock()
@@ -422,15 +421,23 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
     timing = {"filter_concurrency": 1, "filter_batches": 0}
     collection_done_at = None
 
-    limits = collection_limits(crawl, settings, max_items)
-    coordinator = CollectionCoordinator(max_items, final_filter=bool(max_items), **limits)
     progress = {"collected": 0, "resolved": 0, "missing": 0, "failed_sources": 0,
                 "duplicate_urls": 0, "queued_candidates": 0, "phase": "collect",
-                "sources_done": 0, "sources_total": sum(s.enabled for s in crawl.iter_sources()),
-                "window_limit": filter_window}
+                "sources_done": 0, "sources_total": sum(s.enabled for s in crawl.iter_sources())}
 
     turn = current_stage.get()
     saved = turn.state if turn else {}
+    inflight = InflightTracker(max_items)
+    polling = (PollingController(
+        settings, max_items, (saved or {}).get("polling"),
+        per_keyword_limit=getattr(crawl, "keyword_source_limit", None),
+        page_size=getattr(crawl, "keyword_page_size", None), run_id=str(run_id),
+    ) if topics_mode and max_items is not None else None)
+    if polling is not None and polling.enabled:
+        limits = {"tag_limits": polling.tag_limits}
+    else:
+        limits = collection_limits(crawl, settings, max_items)
+    coordinator = CollectionCoordinator(max_items, final_filter=bool(max_items), **limits)
     if saved:
         failures.started_at = datetime.fromisoformat(saved["started"])
         timing.update(saved["timing"])
@@ -440,7 +447,8 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
         next_index = saved["next_index"]
         enrich_failed = saved["enrich_failed"]
         progress.update(saved["progress"], phase="collect")
-        progress["window_limit"] = filter_window
+        for stale in ("window_limit", "window_pending"):
+            progress.pop(stale, None)
         from src.db.database import now
         parked = datetime.fromisoformat(saved["parked_at"])
         elapsed = max(0, (now() - parked).total_seconds())
@@ -494,9 +502,13 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
         if signature in candidate_signatures:
             return
         candidate_signatures.add(signature)
+        if index is None:
+            index = next_index
+            next_index += 1
 
         if duplicate:
             # 新标题、摘要或搜索分类可以补充同一资讯；更新不再占一个队列位置。
+            inflight.set_stage(index, "waiting_parse")
             if ready := waiting_for_screen.get(url):
                 await ready.wait()
             if check_active:
@@ -508,9 +520,9 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
 
         seen_urls.add(url)
         ready = waiting_for_screen[url] = asyncio.Event()
-        await window.acquire()
         progress["collected"] += 1
         progress["queued_candidates"] += 1
+        inflight.set_stage(index, "waiting_parse")
         queue.put_nowait((index, url, item))
         return ready
 
@@ -539,6 +551,7 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
                 coordinator=coordinator, query_labels=matcher.labels,
                 kept_rows=[(row.normalized_url, row.source_id, row.tags) for row in existing],
                 initial_qualified={row.normalized_url for row in existing},
+                polling=polling, inflight_gate=inflight.wait_allowed,
             )
         progress["failed_sources"] = sum(
             1 for row in result.source_results if row.status == "failed")
@@ -559,7 +572,7 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
         return dict(progress, filtered=len(outcomes),
                     filter_failed=filter_failed, not_kept_reasons=reasons,
                     kept=len(existing_ids | kept_by_id.keys()), failed=failed,
-                    window_pending=max(0, progress["collected"] - len(outcomes)))
+                    **inflight.snapshot())
 
     async def report_progress():
         from src.service.run_service import save_workflow_progress
@@ -590,15 +603,60 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
             progress["resolved"] += 1
             progress["missing"] += int(not item.content.strip())
             fresh.append((index, url, item))
+            inflight.set_stage(index, "parsing")
         if fresh:
+            # 只有标题或摘要缺失的候选才解析 URL 补字段；完整候选直接进入语义筛选。
+            missing_metadata = [
+                position for position, (_, _, item) in enumerate(fresh) if needs_url_metadata(item)
+            ]
+            if missing_metadata:
+                async def fetch_metadata(position):
+                    _, _, item = fresh[position]
+                    try:
+                        return await fetch_url_metadata(crawl, item.url)
+                    except ExecutionLost:
+                        raise
+                    except Exception as exc:
+                        return exc
+
+                fetched = await asyncio.gather(*(fetch_metadata(position)
+                                                 for position in missing_metadata))
+                reported = set()
+                for position, result in zip(missing_metadata, fetched, strict=True):
+                    index, url, item = fresh[position]
+                    if isinstance(result, BaseException):
+                        if url not in reported:
+                            reported.add(url)
+                            await failures.report(ProcessingError(
+                                stage="content", source_id=item.source,
+                                item_positions=[index + 1], error_type=type(result).__name__,
+                                reason="标题或摘要缺失，URL 补全失败", key=f"metadata:{url}",
+                            ))
+                        continue
+                    fresh[position] = (index, url, apply_url_metadata(item, result))
             timing["filter_batches"] += 1
             items = [item for _, _, item in fresh]
             with span("workflow.semantic_filter") as semantic_span:
                 semantic_span.set_attribute("workflow.items", len(items))
                 batch_outcomes = await filter_items(items, settings, on_error=failures.report,
                                                    matcher=matcher)
-            if hybrid is not None and any(o.status == "kept" for o in batch_outcomes):
+            for (index, _, _), outcome in zip(fresh, batch_outcomes, strict=True):
+                outcome.index = index
+            kept_before_semantic = [o.index for o in batch_outcomes if o.status == "kept"]
+            for token in kept_before_semantic:
+                inflight.set_stage(token, "waiting_embedding")
+            if hybrid is not None and kept_before_semantic:
+                for token in kept_before_semantic:
+                    inflight.set_stage(token, "embedding")
                 batch_outcomes = await asyncio.to_thread(hybrid.rerank, items, batch_outcomes)
+            for outcome in batch_outcomes:
+                if outcome.index in kept_before_semantic:
+                    if outcome.status == "kept":
+                        inflight.set_stage(outcome.index, "waiting_store")
+                    else:
+                        inflight.finish(outcome.index)
+                else:
+                    inflight.finish(outcome.index)
             existing_urls = None
             for (index, url, item), outcome in zip(fresh, batch_outcomes, strict=True):
                 outcome.index = index
@@ -615,6 +673,8 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
                         await keep_or_enrich(outcome, item)
                         if outcome.status == "kept":
                             ingest.remember(item.source, url, fingerprint)
+                if outcome.status != "kept":
+                    inflight.finish(index)
                 outcomes.append(outcome)
 
     async def filter_ready():
@@ -630,8 +690,6 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
                     done = True
                     break
                 batch.append(entry)
-            for _ in batch:
-                window.release()
             if check_active:
                 await check_active()
             async with screen_lock:
@@ -660,7 +718,11 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
                 error_type=type(exc).__name__, reason=outcome.reason,
             ))
             return
-        outcome.tags = coordinator.keep(normalize_url(str(candidate.url)), candidate.source, outcome.tags)
+        outcome.tags = coordinator.keep(
+            normalize_url(str(candidate.url)), candidate.source, outcome.tags,
+            keyword=item.search_query,
+            keyword_limit=polling.keyword_limit(item) if polling is not None else None,
+        )
         if not outcome.tags:
             outcome.status, outcome.reason, outcome.identity = "excluded", "收录配额已满", None
             return
@@ -669,12 +731,20 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
             previous.tags = list(dict.fromkeys([*previous.tags, *outcome.tags]))
             outcome.status, outcome.reason, outcome.tags = "excluded", "URL 重复，命中分类已合并", []
             outcome.identity = None
+            inflight.set_stage(previous.index, "storing")
             await writer.submit(previous.index + 1, candidate, previous)
         else:
             kept_by_id[outcome.identity] = outcome
+            inflight.set_stage(outcome.index, "storing")
             await writer.submit(outcome.index + 1, candidate, outcome)
 
-    writer = await NewsBatchWriter(session_factory, run_id, version, progress=current_progress).start()
+    def stored_batch(batch):
+        for _, _, outcome in batch:
+            if outcome is not None:
+                inflight.finish(outcome.index)
+
+    writer = await NewsBatchWriter(session_factory, run_id, version, progress=current_progress,
+                                   on_stored=stored_batch).start()
     try:
         async with asyncio.TaskGroup() as group:
             producer_task = group.create_task(producer())
@@ -698,10 +768,13 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
     timing["active_seconds"] = timing.get("active_seconds", 0) + perf_counter() - started
     if turn and (turn.pending or turn.deferred) and not coordinator.reached():
         progress.update(current_progress())
+        if isinstance(turn.collection, dict):
+            turn.collection.update(coordinator.export_state())
         await turn.park(session_factory, run_id, version, progress, dict(
             started=failures.started_at.isoformat(), timing=timing, progress=progress,
             collection=turn.collection, next_index=next_index, seen=list(seen_urls),
             candidate_signatures=list(candidate_signatures), enrich_failed=enrich_failed,
+            polling=polling.export_state() if polling is not None else None,
             outcomes=[o.model_dump(mode="json", exclude={"summary"}) for o in outcomes]))
         return None
 
@@ -719,7 +792,15 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
     summary["duplicate_urls_before_queue"] = progress["duplicate_urls"]
     summary["queued_candidates"] = progress["queued_candidates"]
     summary["max_items"] = max_items
-    summary["filter_window"] = filter_window
+    summary["inflight_high"] = inflight.high
+    summary["inflight_low"] = inflight.low
+    if polling is not None and polling.enabled:
+        summary["polling"] = {
+            "section_quotas": polling.quotas,
+            "section_limits": {section.label: polling.limits[section.key]
+                               for section in polling.sections},
+            "keyword_kept": dict(coordinator.keyword_kept),
+        }
     summary["execution"] = timing
     identities = sorted({str(row["news_item_id"]) for row in kept_rows})
     summary["report_ids"] = identities

@@ -158,7 +158,8 @@ def _news_from_local_items(source, local_items):
     return result
 
 
-async def fetch_source(client, settings, source, opencli_lock, *, local_collection=False) -> tuple[bytes | None, str | None, int, list | None]:
+async def fetch_source(client, settings, source, opencli_lock, *, local_collection=False,
+                       cursor=None) -> tuple[bytes | None, str | None, int, list | None]:
     """返回来源响应正文或本机已解析条目、实际响应地址和请求尝试次数。"""
     if isinstance(source, NewsNowSource):
         if local_collection:
@@ -182,7 +183,7 @@ async def fetch_source(client, settings, source, opencli_lock, *, local_collecti
     async with opencli_lock:
         if source.id.startswith("device-"):
             from src.service.device_service import request_local
-            return await request_local(settings, source), None, 1, None
+            return await request_local(settings, source, cursor=cursor), None, 1, None
         for attempt in range(1, settings.retries + 2):
             try:
                 return await _opencli(settings, source), None, attempt, None
@@ -246,7 +247,8 @@ class CollectionCoordinator:
                  outcome_of=None, source_limit: int | None = None,
                  source_scan_limit: int | None = None,
                  source_scan_limits: dict[str, int] | None = None,
-                 tag_limit: int | None = None, final_filter=False):
+                 tag_limit: int | None = None, tag_limits: dict[str, int] | None = None,
+                 final_filter=False):
         self.final_filter = final_filter
         self.tags_by_url = {}
         self.max_items = max_items
@@ -257,8 +259,9 @@ class CollectionCoordinator:
         self.source_scan_limit = source_scan_limit
         self.source_scan_limits = source_scan_limits
         self.tag_limit = tag_limit
+        self.tag_limits = tag_limits
         self.fair = any(value is not None for value in (
-            outcome_of, source_limit, source_scan_limit, source_scan_limits, tag_limit))
+            outcome_of, source_limit, source_scan_limit, source_scan_limits, tag_limit, tag_limits))
         self.qualified: set[str] = set()
         self.seen: set[str] = set()
         self.accepted_unique = 0
@@ -267,6 +270,7 @@ class CollectionCoordinator:
         self.source_kept: Counter = Counter()
         self.source_scanned: Counter = Counter()
         self.tag_kept: Counter = Counter()
+        self.keyword_kept: Counter = Counter()
         self.stop_reason: str | None = None
         self._lock = asyncio.Lock()
 
@@ -302,17 +306,32 @@ class CollectionCoordinator:
             self.tags_by_url[url] = tag_set
             self.tag_kept.update(tag_set)
 
-    def keep(self, url, source_id, tags):
-        """将最终通过复排、去重的结果计入配额，满额分类不影响其他分类。"""
+    @staticmethod
+    def keyword_key(source_id: str, keyword: str) -> str:
+        return f"{source_id}\x1f{keyword}"
+
+    def _tag_allowed(self, tag: str, previous: set[str]) -> bool:
+        if tag in previous:
+            return True
+        if self.tag_limits is not None and tag in self.tag_limits:
+            return self.tag_kept[tag] < self.tag_limits[tag]
+        return self.tag_limit is None or self.tag_kept[tag] < self.tag_limit
+
+    def keep(self, url, source_id, tags, *, keyword: str | None = None,
+             keyword_limit: int | None = None):
+        """将最终通过语义筛选、去重的结果计入配额；满额的小标题不影响其他小标题。"""
         if not self.final_filter:
             return tags
         existing = url in self.qualified
         if not existing and (self.reached() or (
                 self.source_limit is not None and self.source_kept[source_id] >= self.source_limit)):
             return []
+        keyword_key = self.keyword_key(source_id, keyword) if keyword else None
+        if (not existing and keyword_key is not None and keyword_limit is not None
+                and self.keyword_kept[keyword_key] >= keyword_limit):
+            return []
         previous = self.tags_by_url.get(url, set())
-        allowed = [tag for tag in dict.fromkeys(tags) if tag in previous or
-                   self.tag_limit is None or self.tag_kept[tag] < self.tag_limit]
+        allowed = [tag for tag in dict.fromkeys(tags) if self._tag_allowed(tag, previous)]
         if allowed:
             new_tags = set(allowed) - previous
             self.tags_by_url[url] = previous | new_tags
@@ -320,11 +339,18 @@ class CollectionCoordinator:
             if not existing:
                 self.qualified.add(url)
                 self.source_kept[source_id] += 1
+                if keyword_key is not None:
+                    self.keyword_kept[keyword_key] += 1
         return allowed
 
     def tags_full(self, tags):
-        return bool(tags and self.tag_limit is not None
-                    and all(self.tag_kept[tag] >= self.tag_limit for tag in tags))
+        if not tags:
+            return False
+        if self.tag_limits is not None:
+            relevant = [tag for tag in tags if tag in self.tag_limits]
+            if relevant and all(self.tag_kept[tag] >= self.tag_limits[tag] for tag in relevant):
+                return True
+        return self.tag_limit is not None and all(self.tag_kept[tag] >= self.tag_limit for tag in tags)
 
     def _scan_limit_for(self, source_id: str | None):
         if source_id is not None and self.source_scan_limits and source_id in self.source_scan_limits:
@@ -336,7 +362,8 @@ class CollectionCoordinator:
             "seen": list(self.seen), "qualified": list(self.qualified),
             "limited": self.limited_count, "balance_limited": self.balance_limited_count,
             "source_kept": dict(self.source_kept), "source_scanned": dict(self.source_scanned),
-            "tag_kept": dict(self.tag_kept), "stop_reason": self.stop_reason,
+            "tag_kept": dict(self.tag_kept), "keyword_kept": dict(self.keyword_kept),
+            "stop_reason": self.stop_reason,
         }
 
     def restore_state(self, saved):
@@ -348,6 +375,7 @@ class CollectionCoordinator:
         self.source_kept.update(saved.get("source_kept", {}))
         self.source_scanned.update(saved.get("source_scanned", {}))
         self.tag_kept.update(saved.get("tag_kept", {}))
+        self.keyword_kept.update(saved.get("keyword_kept", {}))
         self.stop_reason = saved.get("stop_reason")
 
     async def admit(self, items, source_id: str | None = None):
@@ -476,7 +504,8 @@ def _failure_reason(exc):
 
 
 async def _collect_source(client, settings, source, opencli_lock, on_error=None, *,
-                          coordinator=None, emit=None, local_collection=False, query_tags=()) -> _CollectedSource:
+                          coordinator=None, emit=None, local_collection=False, query_tags=(),
+                          cursor=None) -> _CollectedSource:
     started = perf_counter()
     attempts = 1
     stage = "fetch"
@@ -487,7 +516,7 @@ async def _collect_source(client, settings, source, opencli_lock, on_error=None,
     max_items_limited = 0
     try:
         body, base_url, attempts, local_items = await fetch_source(
-            client, settings, source, opencli_lock, local_collection=local_collection)
+            client, settings, source, opencli_lock, local_collection=local_collection, cursor=cursor)
         stage = "parse"
         if local_items is not None:
             items = _news_from_local_items(source, local_items)
@@ -713,21 +742,156 @@ def _rotate_queries(queries, query_tags, position):
     return ordered[start:] + ordered[:start]
 
 
+
+async def _collect_polling_source(client, settings, source, opencli_lock, controller, coordinator, *,
+                                  inflight_gate=None, on_error=None, emit=None,
+                                  local_collection=False):
+    """小标题/关键词轮询：分页源每轮取 5 条；不支持分页的源首轮取 15 条并缓存 Redis。"""
+    from src.service.workflow.scheduling import (
+        clear_cached_keyword_results, load_cached_keyword_results, save_keyword_results,
+    )
+    source_id = source.id
+    local_seen = controller.seen_urls(source_id)
+
+    async def emit_items(raw_items):
+        fresh = []
+        for item in raw_items:
+            url = normalize_url(str(item.url))
+            if url in local_seen:
+                continue
+            local_seen.add(url)
+            fresh.append(item)
+        if not fresh:
+            return [], 0
+        accepted, dropped = await coordinator.admit(fresh, source_id)
+        controller.remember_urls(source_id, [normalize_url(str(i.url)) for i in fresh])
+        if accepted and emit is not None:
+            await emit(accepted)
+        return accepted, dropped
+
+    stopped = False
+    while not coordinator.reached() and not stopped:
+        jobs = controller.plan_source(source_id, coordinator)
+        if not jobs:
+            break
+        progressed = False
+        for job in jobs:
+            if coordinator.reached():
+                break
+            section = job["section"]
+            keyword = job["keyword"]
+            if controller.section_full(section, coordinator) or not controller.keyword_available(
+                    source_id, section, keyword, coordinator):
+                continue
+            if inflight_gate is not None:
+                await inflight_gate()
+                if coordinator.reached():
+                    break
+            rounds_used = job["round"]
+            section_limit = controller.limits[section.key]
+            page_size = section_limit["page_size"]
+            cached = None
+            if controller.run_id:
+                try:
+                    cached = await load_cached_keyword_results(controller.run_id, source_id, keyword)
+                except Exception:
+                    cached = None
+            if cached is not None:
+                start = rounds_used * page_size
+                page_raw = cached[start:start + page_size]
+                if not page_raw:
+                    controller.exhaust_keyword(source_id, section, keyword)
+                    continue
+                items = []
+                for raw in page_raw:
+                    try:
+                        items.append(NewsItem.model_validate(raw))
+                    except ValueError:
+                        continue
+                accepted, dropped = await emit_items(items)
+                controller.commit_query(source_id, job)
+                progressed = True
+                controller.add_emitted(source_id, len(accepted), dropped)
+                if start + page_size >= len(cached) or len(page_raw) < page_size:
+                    controller.exhaust_keyword(source_id, section, keyword)
+                    if controller.run_id:
+                        try:
+                            await clear_cached_keyword_results(controller.run_id, source_id, keyword)
+                        except Exception:
+                            pass
+                continue
+            cursor = controller.page_cursor(section.key, rounds_used)
+            query_source = source.model_copy(update={
+                "query": keyword, "limit": section_limit["m"]})
+            result = await _collect_source(
+                client, settings, query_source, opencli_lock, on_error,
+                local_collection=local_collection, query_tags=[section.key], cursor=cursor)
+            # 只有拿到回传后才推进游标/轮次；DevicePending 时保留原状态等待下阶段重放。
+            controller.commit_query(source_id, job)
+            progressed = True
+            raw_items = list(result.items)
+            if len(raw_items) > page_size:
+                # 不支持原生分页的源在首轮一次性返回最多 m 条：全部缓存到 Redis 再按页消费。
+                stored = False
+                if controller.run_id:
+                    try:
+                        stored = await save_keyword_results(
+                            controller.run_id, source_id, keyword, raw_items)
+                    except Exception:
+                        stored = False
+                if stored:
+                    accepted, dropped = await emit_items(raw_items[:page_size])
+                    controller.add_result(source_id, result.summary, len(accepted), dropped)
+                else:
+                    accepted, dropped = await emit_items(raw_items)
+                    controller.add_result(source_id, result.summary, len(accepted), dropped)
+                    controller.exhaust_keyword(source_id, section, keyword)
+            else:
+                accepted, dropped = await emit_items(raw_items)
+                controller.add_result(source_id, result.summary, len(accepted), dropped)
+                if len(raw_items) < page_size:
+                    controller.exhaust_keyword(source_id, section, keyword)
+            if result.failure is not None:
+                controller.record_failure(source_id, result.failure)
+                if result.failure.error_type in ("OpenCliAuthError", "OpenCliCommandUnavailable"):
+                    stopped = True
+                    break
+            if not raw_items:
+                controller.exhaust_keyword(source_id, section, keyword)
+        if not progressed:
+            break
+    stats = controller.stats(source_id)
+    failures = stats.get("failures") or []
+    failure = CollectionFailure.model_validate(failures[-1]) if failures else None
+    status = "success" if stats["valid_count"] else ("failed" if failure is not None else "empty")
+    summary = CollectionSourceResult(
+        source_id=source_id, channel=_channel_for(source), status=status,
+        raw_count=stats["raw_count_known"] or None, valid_count=stats["valid_count"],
+        skipped_count=stats["skipped_count"], skip_reasons=dict(stats["skip_reasons"]),
+        examined_count=stats["examined_count"], duplicate_count=stats["duplicate_count"],
+        limited_count=stats["limited_count"], raw_count_known=stats["raw_count_known"],
+        raw_unknown_count=stats["raw_unknown_count"],
+        max_items_limited_count=stats["max_items_limited_count"],
+    )
+    return _CollectedSource(items=[], summary=summary, failure=failure)
+
+
 async def collect_result(settings: CrawlSettings | None = None, *, transport=None, on_error=None,
                          search_queries=None, on_source=None, on_items=None,
                          max_items: int | None = None, local_collection=False, qualifies=None,
                          initial_qualified=(), query_tags=None, outcome_of=None,
                          source_limit: int | None = None, source_scan_limit: int | None = None,
                          source_scan_limits: dict[str, int] | None = None,
-                         tag_limit: int | None = None, coordinator=None, kept_rows=(),
-                         query_labels=None) -> CollectionResult:
+                         tag_limit: int | None = None, tag_limits: dict[str, int] | None = None,
+                         coordinator=None, kept_rows=(), query_labels=None, polling=None,
+                         inflight_gate=None) -> CollectionResult:
     """返回本轮可用资讯、最终失败及无可用条目的来源。"""
     settings = settings or CrawlSettings.load()
     sources = [source for source in settings.iter_sources() if source.enabled]
     coordinator = coordinator or CollectionCoordinator(
         max_items, qualifies, outcome_of=outcome_of, source_limit=source_limit,
         source_scan_limit=source_scan_limit, source_scan_limits=source_scan_limits,
-        tag_limit=tag_limit)
+        tag_limit=tag_limit, tag_limits=tag_limits)
     stage = current_stage.get()
     saved = stage.state.get("collection", {}) if stage else {}
     coordinator.restore_state(saved)
@@ -775,6 +939,10 @@ async def collect_result(settings: CrawlSettings | None = None, *, transport=Non
             for position, (index, source) in enumerate(pending):
                 if coordinator.reached():
                     return
+                if inflight_gate is not None:
+                    await inflight_gate()
+                if coordinator.reached():
+                    return
                 if not stage and position > 0 and settings.interval:
                     await asyncio.sleep(settings.interval)
                 if coordinator.reached():
@@ -786,7 +954,14 @@ async def collect_result(settings: CrawlSettings | None = None, *, transport=Non
                         await on_items(_index, _source, items)
 
                 try:
-                    if queries is not None and source.id in queries:
+                    if (polling is not None and getattr(polling, "enabled", False)
+                            and isinstance(source, PlatformSource) and source.needs_query
+                            and queries is not None and source.id in queries):
+                        results[index] = await _collect_polling_source(
+                            client, settings, source, opencli_lock, polling, coordinator,
+                            inflight_gate=inflight_gate, on_error=on_error, emit=emit,
+                            local_collection=local_collection)
+                    elif queries is not None and source.id in queries:
                         source_queries = _rotate_queries(
                             queries[source.id], query_tags, query_positions.get(index, 0))
                         results[index] = await _collect_search_source(

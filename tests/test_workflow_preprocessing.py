@@ -199,8 +199,7 @@ class WorkflowPreprocessStreamingTests(LocalStreamingFixture):
         async def feed(descriptor):
             return [
                 {"title": "独立游戏新作公布", "url": "https://example.org/good",
-                 "source_excerpt": "", "content": "完整正文不得进入数据库"},
-                {"title": "   ", "url": "https://example.org/blank"},
+                 "source_excerpt": "独立游戏新作摘要", "content": "完整正文不得进入数据库"},
                 {"title": "独立游戏锟斤拷资讯", "url": "https://example.org/garbled"},
                 {"title": "独立游戏加微信免费领取", "url": "https://example.org/spam"},
                 {"title": "天气预报", "url": "https://example.org/weather"},
@@ -210,7 +209,6 @@ class WorkflowPreprocessStreamingTests(LocalStreamingFixture):
         self.assertEqual(record["status"], "success", record["summary"])
         self.assertEqual(record["summary"]["filter"]["kept"], 1)
         reasons = record["summary"]["diagnostics"]["not_kept_reasons"]
-        self.assertEqual(reasons.get("标题为空"), 1)
         self.assertEqual(reasons.get("疑似乱码"), 1)
         self.assertEqual(reasons.get("明显垃圾资讯"), 1)
         self.assertEqual(reasons.get("语义相似度不足"), 1)
@@ -220,10 +218,10 @@ class WorkflowPreprocessStreamingTests(LocalStreamingFixture):
         self.assertEqual(len(rows), 1)
         row = rows[0]
         self.assertEqual(row["title"], "独立游戏新作公布")
-        self.assertEqual(row["source_excerpt"], "")
+        self.assertEqual(row["source_excerpt"], "独立游戏新作摘要")
         self.assertEqual(row["source_id"], "wire")
         self.assertEqual(len(row["simhash"]), 16)
-        self.assertEqual(row["simhash"], simhash64("独立游戏新作公布", ""))
+        self.assertEqual(row["simhash"], simhash64("独立游戏新作公布", "独立游戏新作摘要"))
         self.assertNotIn("content", row)
 
     async def test_simhash_blocks_same_source_near_duplicate_but_keeps_cross_source(self):

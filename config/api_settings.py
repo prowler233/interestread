@@ -52,14 +52,19 @@ class QueueSettings(BaseSettings):
     reconcile_interval: float = Field(default=10, ge=0.1, le=300)
     reconcile_batch_size: int = Field(default=100, ge=1, le=10000)
     dispatch_rate_per_second: float = Field(default=5, gt=0, le=10000)
-    queue_high_watermark: int = Field(default=1000, ge=1)
-    queue_low_watermark: int = Field(default=500, ge=0)
+    # 默认不启用任务队列固定水位；Workflow 的管道在途量由每次任务的目标动态计算。
+    # 仅旧配置显式保留两者时仍启用队列背压。
+    queue_high_watermark: int | None = Field(default=None, ge=1)
+    queue_low_watermark: int | None = Field(default=None, ge=0)
 
     @model_validator(mode="after")
     def valid_dispatch_policy(self):
         if self.redispatch_max_seconds < self.redispatch_seconds:
             raise ValueError("最大退避间隔不能小于初始重投间隔")
-        if self.queue_low_watermark >= self.queue_high_watermark:
+        if ((self.queue_high_watermark is None) != (self.queue_low_watermark is None)):
+            raise ValueError("队列高低水位必须同时配置或同时留空")
+        if (self.queue_high_watermark is not None
+                and self.queue_low_watermark >= self.queue_high_watermark):
             raise ValueError("背压恢复阈值必须小于暂停阈值")
         return self
 

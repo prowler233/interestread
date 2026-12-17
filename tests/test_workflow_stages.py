@@ -25,6 +25,7 @@ class WorkflowStages(LocalStreamingFixture):
         return job
 
     async def reply(self, job, items):
+        items = [{"source_excerpt": "测试摘要", **item} for item in items]
         payload = {k: job[k] for k in ("job_id", "claim", "run_id", "execution_version")}
         if job.get("url"):
             payload["url"] = job["url"]

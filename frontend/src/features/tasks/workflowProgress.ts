@@ -19,8 +19,11 @@ export type Progress = {
   error_count?: number;
   version?: number;
   target?: number | null;
-  window_limit?: number | null;
-  window_pending?: number;
+  inflight?: number;
+  inflight_stages?: Record<string, number>;
+  inflight_high?: number | null;
+  inflight_low?: number | null;
+  inflight_paused?: boolean;
   stored: number;
   started_at?: string | null;
 };

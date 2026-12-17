@@ -41,7 +41,7 @@ class NewsBatchWriter:
     def __init__(self, sessions, run_id, version, *, batch_size: int = BATCH_SIZE,
                  flush_interval: float = FLUSH_INTERVAL_SECONDS,
                  queue_maxsize: int = QUEUE_MAXSIZE, retries: int = WRITE_RETRIES,
-                 retry_delay: float = 0.05, progress=None):
+                 retry_delay: float = 0.05, progress=None, on_stored=None):
         if batch_size < 1:
             raise ValueError("每批数量必须大于 0")
         if flush_interval <= 0:
@@ -56,6 +56,7 @@ class NewsBatchWriter:
         self.retries = retries
         self.retry_delay = retry_delay
         self.progress = progress
+        self.on_stored = on_stored
         self.queue = asyncio.Queue(maxsize=queue_maxsize)
         self._task = None
         self._closing = False
@@ -168,6 +169,8 @@ class NewsBatchWriter:
                                     **row["summary"], "progress": dict(self.progress(), version=self.version)}))
                 self.written_batches += 1
                 self.written_items += len(batch)
+                if self.on_stored is not None:
+                    self.on_stored(batch)
                 return
             except ExecutionLost:
                 raise

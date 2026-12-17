@@ -14,10 +14,14 @@ class DispatchDecision(BaseModel):
 ADMISSION_SCRIPT = """
 local depth = 0
 for i = 3, #KEYS do depth = depth + redis.call('LLEN', KEYS[i]) end
-if depth >= tonumber(ARGV[1]) then redis.call('SET', KEYS[1], '1') end
-if redis.call('EXISTS', KEYS[1]) == 1 then
-    if depth > tonumber(ARGV[2]) then return {0, 1, depth} end
-    redis.call('DEL', KEYS[1])
+if ARGV[1] ~= '' then
+    local high = tonumber(ARGV[1])
+    local low = tonumber(ARGV[2])
+    if depth >= high then redis.call('SET', KEYS[1], '1') end
+    if redis.call('EXISTS', KEYS[1]) == 1 then
+        if depth > low then return {0, 1, depth} end
+        redis.call('DEL', KEYS[1])
+    end
 end
 local stamp = redis.call('TIME')
 local current = tonumber(stamp[1]) * 1000000 + tonumber(stamp[2])
@@ -41,8 +45,10 @@ class DispatchAdmission:
                      queue, *[queue + "\x06\x16" + str(priority) for priority in (3, 6, 9)]]
 
     async def acquire(self):
+        high = self.settings.queue_high_watermark
+        low = self.settings.queue_low_watermark
         result = await self.redis.eval(ADMISSION_SCRIPT, len(self.keys), *self.keys,
-            self.settings.queue_high_watermark, self.settings.queue_low_watermark,
+            "" if high is None else high, "" if low is None else low,
             self.settings.dispatch_rate_per_second)
         self.last_decision = DispatchDecision(allowed=bool(result[0]),
             reason=("ready", "backpressure", "rate_limited")[result[1]], queue_depth=result[2])

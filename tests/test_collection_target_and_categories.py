@@ -74,14 +74,13 @@ class CollectionTargetAndCategoryTests(LocalStreamingFixture):
         self.assertEqual(record["summary"]["target_shortfall"], 50)
         self.assertEqual(record["summary"]["completion_reason"], "sources_exhausted")
 
-    async def test_pipeline_window_backpressures_then_refills_as_filter_consumes(self):
+    async def test_pipeline_inflight_metric_pauses_at_high_watermark(self):
         import asyncio
         from unittest.mock import patch
         from src.news import filter as filter_module
-        self.crawl.filter_window = 2
-        self.crawl.concurrency = 1
-        self.crawl.RAJ.concurrency = 1
-        run = await self.create_target({"include": ["KEEP"]}, target=100, sources=("wire",))
+        self.crawl.concurrency = 2
+        self.crawl.RAJ.concurrency = 2
+        run = await self.create_target({"include": ["KEEP"]}, target=2, sources=("wire", "other"))
         entered, release = asyncio.Event(), asyncio.Event()
         original = filter_module.filter_items
         calls = 0
@@ -93,30 +92,35 @@ class CollectionTargetAndCategoryTests(LocalStreamingFixture):
                 await release.wait()
             return await original(items, settings, **kwargs)
         async def feed(descriptor):
-            return [{"title": f"KEEP 资讯 {i}", "url": f"https://example.org/keep/{i}"} for i in range(10)]
-        with patch.object(filter_module, "filter_items", slow_filter):
+            source_id = descriptor["source"]["id"]
+            return [{"title": f"KEEP 资讯 {source_id} {i}", "source_excerpt": "摘要",
+                     "url": f"https://example.org/keep/{source_id}/{i}"} for i in range(10)]
+        with patch.object(filter_module, "filter_items", slow_filter), \
+             patch("src.service.workflow.pipeline.HybridReranker.create",
+                   side_effect=KeywordSemanticReranker):
             task = asyncio.create_task(self.execute_with_device(run, feed))
             try:
                 await asyncio.wait_for(entered.wait(), 5)
-                async def saw_window():
+                async def paused():
                     active = (await workflow_progress(self.sessions, self.owner))["active"].get(str(run), {})
-                    return active.get("collected", 0) >= 2 and active.get("window_limit") == 2
-                await self.wait_for(saw_window, timeout=6)
+                    return active.get("inflight_paused") is True
+                await self.wait_for(paused, timeout=6)
                 current = (await workflow_progress(self.sessions, self.owner))["active"][str(run)]
-                # 第一个筛选批次进入筛选后释放窗口名额，但窗口填满后采集必须停下来等待。
-                self.assertGreaterEqual(current["collected"], 3)
-                self.assertLess(current["collected"], 10)
-                self.assertEqual(current.get("window_limit"), 2)
-                self.assertNotIn("scan_limit", current)
+                self.assertEqual((current["inflight_high"], current["inflight_low"]), (6, 3))
+                self.assertEqual(current["inflight"], 6)
+                self.assertEqual(sum(current["inflight_stages"].values()), current["inflight"])
+                self.assertEqual(current["inflight_stages"]["parsing"] +
+                                 current["inflight_stages"]["waiting_parse"], 6)
+                self.assertNotIn("window_limit", current)
             finally:
                 release.set()
                 await task
         record = await get_run_record(self.sessions, run, owner_id=self.owner)
         self.assertEqual(record["status"], "success", record["summary"])
-        self.assertEqual(record["summary"]["filter"]["kept"], 10)
-        self.assertEqual(record["summary"]["filter_window"], 2)
-        self.assertNotIn("scan_limit", record["summary"])
-        self.assertEqual({job["source"]["id"] for job in self.http_jobs}, {"wire"})
+        self.assertEqual(record["summary"]["filter"]["kept"], 2)
+        self.assertEqual(record["summary"]["inflight_high"], 6)
+        self.assertEqual(record["summary"]["inflight_low"], 3)
+        self.assertEqual(record["summary"]["target_shortfall"], 0)
 
     async def test_one_news_record_shows_all_categories_and_tasks(self):
         async def feed(descriptor):

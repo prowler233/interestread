@@ -190,7 +190,7 @@ class DeviceGrants(BaseModel):
 
 class LocalItem(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    title: str = Field(min_length=1, max_length=1000)
+    title: str = Field(default="", max_length=1000)
     url: HttpUrl
     author: str = Field(default="", max_length=256)
     source_excerpt: str = Field(default="", max_length=4000)

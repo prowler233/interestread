@@ -158,7 +158,11 @@ class CrawlSettings(BaseSettings):
     min_source_quota: int = Field(default=3, ge=1, le=100,
                                   description="单个来源至少可贡献的收录条数，避免小目标被过度拆碎。")
     filter_window: int = Field(default=100, ge=1, le=1000,
-                               description="采集到筛选之间的在途候选窗口；窗口满则暂停采集，每有一个进入筛选立即补位。")
+                               description="旧任务快照兼容字段；当前在途水位由主题目标动态计算，不再使用固定窗口。")
+    keyword_source_limit: int | None = Field(default=None, ge=1, le=1000,
+                                             description="可选覆盖；默认按最终目标的小标题配额和关键词数动态计算 m。")
+    keyword_page_size: int | None = Field(default=None, ge=1, le=100,
+                                          description="可选覆盖；默认按动态 m 取每页 min(5,m) 条。")
     max_response_bytes: int = Field(default=5_000_000, ge=1024, le=20_000_000)
     user_agent: str = "InteretRead/0.1"
     public_content_cache_ttl: int = Field(default=3600, ge=0, le=604800,

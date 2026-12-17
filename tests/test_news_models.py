@@ -11,7 +11,7 @@ class NewsModelTests(unittest.TestCase):
         source = RAJSource(id="fixture", name="Fixture", url="https://feed.example/news")
         payload = json.dumps({"version": "https://jsonfeed.org/version/1", "items": [
             {"id": "ok", "title": "Nova", "url": "https://feed.example/ok"},
-            {"id": "bad", "title": "", "url": "https://feed.example/bad"},
+            {"id": "bad", "title": "Nova", "url": ""},
             "not an object",
         ]}).encode()
         stats = ParseStats()
@@ -19,7 +19,7 @@ class NewsModelTests(unittest.TestCase):
             items = parse_feed(source, payload, str(source.url), stats=stats)
         self.assertEqual(len(items), 1)
         self.assertEqual((stats.raw_count, stats.examined_count, stats.skipped_count), (3, 3, 2))
-        self.assertEqual(dict(stats.skip_reasons), {"invalid_title": 1, "invalid_entry": 1})
+        self.assertEqual(dict(stats.skip_reasons), {"invalid_url": 1, "invalid_entry": 1})
         self.assertEqual([position for position, _ in stats.issues], [2, 3])
         self.assertEqual(json.loads(stats.model_dump_json())["skip_reasons"], dict(stats.skip_reasons))
         another = ParseStats()

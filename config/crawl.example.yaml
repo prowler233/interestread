@@ -6,7 +6,8 @@ concurrency: 4                # NewsNow 和 OpenCLI 共用的并发上限。
 interval: 1                   # 有来源排队时，同一采集协程切换来源前的等待时间（秒）。
 per_source_share: 0.2         # 单个来源/小标题最多贡献的收录目标比例；小目标至少 min_source_quota 条。
 min_source_quota: 3
-filter_window: 100            # 采集→筛选在途候选窗口；满则暂停采集，进入筛选一个立即补一个。
+# keyword_source_limit / keyword_page_size 默认留空：按最终目标动态计算 m、n、每页条数。
+# filter_window 为旧快照兼容字段，已不参与调度；在途水位按主题目标动态计算（高=3T，低=floor(1.5T)）。
 timeout: 20                   # 单次 HTTP 请求超时（秒）。
 retries: 2                    # HTTP 可重试错误的额外重试次数，0 表示只请求一次。
 max_response_bytes: 5000000   # 单次响应体大小上限（字节）。

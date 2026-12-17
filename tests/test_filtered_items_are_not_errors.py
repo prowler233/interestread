@@ -32,7 +32,7 @@ class FilteredItemsAreNotErrorsTests(unittest.IsolatedAsyncioTestCase):
 
         payload = {"ok": True, "data": [
             {"title": "agent release", "url": "https://example.org/good"},
-            {"title": "", "url": "https://example.org/missing-title"},
+            {"title": "agent bad url", "url": ""},
         ]}
         with patch("src.news.collect._opencli", return_value=json.dumps(payload).encode()):
             result = await _collect_source(None, crawl(), search_source(), asyncio.Lock(), report)
@@ -47,7 +47,7 @@ class FilteredItemsAreNotErrorsTests(unittest.IsolatedAsyncioTestCase):
         async def report(error):
             errors.append(error)
 
-        payload = {"ok": True, "data": [{"title": "", "url": "https://example.org/missing-title"}]}
+        payload = {"ok": True, "data": [{"title": "agent bad url", "url": ""}]}
         with patch("src.news.collect._opencli", return_value=json.dumps(payload).encode()):
             result = await _collect_source(None, crawl(), search_source(), asyncio.Lock(), report)
         self.assertEqual(result.items, [])
