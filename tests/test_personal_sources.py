@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 
 from test_accounts import AccountDatabaseFixture
 from src.service.run_service import get_run_execution
-from src.service.extraction_service import run_pipeline
+from src.service.workflow.pipeline import run_pipeline
 
 
 class PersonalSourceTests(AccountDatabaseFixture):
@@ -88,7 +88,7 @@ class PersonalSourceTests(AccountDatabaseFixture):
         from types import SimpleNamespace
         from src.schemas import RunCreate
         from src.service.collection_service import SupplementaryCollection
-        from src.service.extraction_service import prepare_run
+        from src.service.workflow.pipeline import prepare_run
         from src.service.personal_source_service import directory
         from src.service.content_service import opencli_web_hosts
         settings = await self.settings_for(self.a)
@@ -109,6 +109,10 @@ class PersonalSourceTests(AccountDatabaseFixture):
         self.assertEqual(platforms(await service.live_catalog()), {"refresh", "search"})
         await self.client.post("/api/device/exchange", headers=auth, json={"capabilities": keys,
             "login_status": {"zhihu search": "not_logged_in", "weibo hot": "logged_in"}})
+        self.assertEqual(platforms(await service.live_catalog()), {"refresh", "search"})
+        await self.client.post("/api/device/exchange", headers=auth, json={"capabilities": keys,
+            "login_status": {"zhihu search": "not_logged_in", "weibo hot": "logged_in"},
+            "connection_errors": {"zhihu search": "login_required"}})
         self.assertEqual(platforms(await service.live_catalog()), {"refresh"})
         sid = "device-" + UUID(device["id"]).hex + "-zhihu.search"
         self.assertEqual((await self.client.put("/api/me/preferences", headers=self.a,

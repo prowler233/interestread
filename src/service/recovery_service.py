@@ -4,7 +4,6 @@ import logging
 import re
 import secrets
 import smtplib
-import ssl
 from datetime import timedelta
 from email.message import EmailMessage
 from html import escape
@@ -17,12 +16,9 @@ from src.db.database import now
 from src.db.tables import account_codes as codes, users, user_sessions
 from src.service.account_service import InvalidSession, hash_password, verify_password, token_digest, revoke_access
 
+from src.service.mail_service import MailUnavailable, send_message
+
 logger = logging.getLogger(__name__)
-
-
-class MailUnavailable(Exception):
-    """邮件通道未配置或无法投递。"""
-
 
 CODE_PATTERN = re.compile(r"^[0-9]{5}$")
 
@@ -84,13 +80,8 @@ def code_message(email, code, purpose, sender=None):
 
 def send_code(email, code, purpose):
     settings = ConnectSettings()
-    if not settings.smtp_enabled:
-        raise MailUnavailable
-    message = code_message(email, code, purpose, settings.smtp_from_email)
-    with smtplib.SMTP_SSL(settings.smtp_host, settings.smtp_port, timeout=settings.smtp_timeout,
-                          context=ssl.create_default_context()) as server:
-        server.login(settings.smtp_username, settings.smtp_password.get_secret_value())
-        server.send_message(message)
+    send_message(settings, code_message(email, code, purpose, settings.smtp_from_email))
+
 
 
 async def issue(sessions, username, *, binding=None, identity=None):

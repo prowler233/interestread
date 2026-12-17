@@ -6,18 +6,21 @@ import hashlib
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import case, func, insert, select, update
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy import case, cast, func, insert, select, update
+from sqlalchemy.dialects.postgresql import JSONB, insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db.database import ExecutionLost, guard, now
+from src.db.news_data import SOURCE_FIELDS, OBSERVATION_FIELDS, PRESERVED_DETAILS, source_details
 from src.db.tables import collection_observations, news_items, processing_runs, task_outbox
 from src.news.enrich import item_identity
 from src.news.parse import normalize_url
+from src.news.preprocess import simhash64
 
 
-_PRESERVE_NONEMPTY = {"content", "source_excerpt", "author", "published_at", "source_updated_at", "version_summary"}
-_CURRENT_RUN_FIELDS = {"filter_status", "filter_reason", "tags", "ai_summary", "last_run_id", "normalized_url"}
+_PRESERVE_NONEMPTY = {"source_excerpt", "published_at"}
+_CURRENT_RUN_FIELDS = {"filter_status", "filter_reason", "tags", "ai_summary",
+                       "last_run_id", "normalized_url", "simhash"}
 
 
 def _content_hash(content: str) -> str | None:
@@ -29,9 +32,11 @@ def _news_values(item, item_id, owner_id, run_id, stamp, *, status, reason, tags
     observed = item.observed_at or stamp
     return {
         "id": item_id, "owner_id": owner_id,
-        **item.model_dump(exclude={"source", "url", "observed_at"}),
+        **item.model_dump(exclude={"source", "url", "observed_at", "content", "search_query", "search_tags", *SOURCE_FIELDS}),
+        "source_details": source_details(item),
         "url": str(item.url), "normalized_url": normalize_url(str(item.url)),
         "source_id": item.source,
+        "simhash": simhash64(item.title, item.source_excerpt or ""),
         "filter_status": status, "filter_reason": reason,
         "tags": tags, "ai_summary": summary, "last_run_id": run_id,
         "first_seen_at": observed, "last_seen_at": observed,
@@ -49,6 +54,10 @@ def _merge_identity(identities, item_id, values):
     if not previous:
         identities[item_id] = values
         return
+    combined_tags = list(dict.fromkeys([*previous["tags"], *values["tags"]]))
+    newer, older = (values, previous) if values["last_seen_at"] >= previous["last_seen_at"] else (previous, values)
+    newer["source_details"] = {**{key: older["source_details"][key] for key in PRESERVED_DETAILS
+                                 if older["source_details"].get(key)}, **newer["source_details"]}
     for field in _PRESERVE_NONEMPTY:
         if (values["last_seen_at"] >= previous["last_seen_at"]
                 and empty(field, values[field]) and not empty(field, previous.get(field))):
@@ -61,17 +70,17 @@ def _merge_identity(identities, item_id, values):
             if empty(field, values[field]) and not empty(field, older.get(field)):
                 values[field] = older[field]
     values["first_seen_at"] = first_seen
+    values["tags"] = combined_tags
     identities[item_id] = values
 
 
 def _observation_values(item, run_id, position, item_id, outcome, *, status, reason, tags, summary):
     return {
         "run_id": run_id, "position": position, "news_item_id": item_id,
-        "channel": item.channel, "source_id": item.source, "source_item_id": item.source_item_id,
-        "rank": item.rank,
+        "channel": item.channel, "source_id": item.source,
+        "source_details": source_details(item, OBSERVATION_FIELDS),
         "observed_at": item.observed_at or now(),
         "content_hash": _content_hash(item.content),
-        "source_position": item.source_position,
         "filter_status": status, "filter_reason": reason, "tags": tags, "ai_summary": summary,
     }
 
@@ -83,9 +92,16 @@ async def _upsert_news_items(session: AsyncSession, identities) -> None:
     updates = {}
     for column in news_items.columns:
         name = column.name
-        if name in ("id", "owner_id", "first_seen_at", "last_seen_at", "content_length"):
+        if name in ("id", "owner_id", "first_seen_at", "last_seen_at"):
             continue
         incoming = statement.excluded[name]
+        if name == "tags":
+            incoming = _union_tags(column, incoming)
+        if name == "source_details":
+            preserved = func.jsonb_strip_nulls(func.jsonb_build_object(*[
+                value for key in PRESERVED_DETAILS for value in
+                (key, func.coalesce(func.nullif(incoming[key].astext, ""), column[key].astext))]))
+            incoming = incoming.op("||")(preserved)
         if name in _PRESERVE_NONEMPTY:
             incoming = func.coalesce(
                 func.nullif(func.btrim(incoming), "")
@@ -109,6 +125,11 @@ async def _upsert_news_items(session: AsyncSession, identities) -> None:
     await session.execute(upsert, [identities[key] for key in sorted(identities)])
 
 
+def _union_tags(existing, incoming):
+    values = func.jsonb_array_elements_text(existing.op("||")(incoming)).table_valued("tag").render_derived()
+    return select(func.coalesce(func.jsonb_agg(func.distinct(values.c.tag)), cast("[]", JSONB))).select_from(values).scalar_subquery()
+
+
 async def _upsert_observations(session: AsyncSession, observations) -> None:
     if not observations:
         return
@@ -118,6 +139,7 @@ async def _upsert_observations(session: AsyncSession, observations) -> None:
         for column in collection_observations.columns
         if column.name not in ("run_id", "position")
     }
+    updates["tags"] = _union_tags(collection_observations.c.tags, statement.excluded.tags)
     await session.execute(statement.on_conflict_do_update(
         index_elements=[collection_observations.c.run_id, collection_observations.c.position],
         set_=updates,
@@ -166,10 +188,15 @@ async def save_kept_batch(session: AsyncSession, run_id: UUID, entries, *,
         if item_id not in positions:
             max_position += 1
             positions[item_id] = max_position
-        observations[item_id] = _observation_values(
+        observation = _observation_values(
             item, run_id, positions[item_id], item_id, outcome,
             status="kept", reason=reason, tags=tags, summary=summary,
         )
+        if item_id in observations:
+            observation["tags"] = list(dict.fromkeys([*observations[item_id]["tags"], *observation["tags"]]))
+        observations[item_id] = observation
+    from src.news.content_cache import cache_bodies
+    await cache_bodies([entry[1] for entry in normalized], owner_id)
     await _upsert_news_items(session, identities)
     await _upsert_observations(session, list(observations.values()))
 
@@ -201,6 +228,8 @@ async def save_collected_news(session: AsyncSession, run_id: UUID, collected_at:
                                                 tags=outcome.tags, summary=outcome.summary))
     if next(kept, None) is not None:
         raise ValueError("保留资讯数量与筛选结果不一致")
+    from src.news.content_cache import cache_bodies
+    await cache_bodies(accepted, owner_id)
     await _upsert_news_items(session, identities)
     await _upsert_observations(session, observations)
 

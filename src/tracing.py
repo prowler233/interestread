@@ -1,4 +1,8 @@
-"""任务级追踪。只发送受控元数据，不采集异常消息、堆栈、请求或结果。"""
+"""任务级追踪与统一结构化日志。
+
+日志只输出简略错误字段；Trace 在最相关 Span 记录脱敏后的完整异常诊断。
+Trace 不可用时由持久化日志补充异常类型、消息与调用栈兜底。
+"""
 import hashlib
 import json
 import logging
@@ -9,6 +13,7 @@ import time
 import traceback
 from contextlib import contextmanager
 from contextvars import ContextVar
+from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
 from uuid import UUID
@@ -51,14 +56,14 @@ _BEARER = re.compile(r"(?i)\b(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]+")
 _COOKIE_HEADER = re.compile(r"(?i)(\b(?:set-)?cookie\s*[:=]\s*)[^\r\n]+")
 _QUERY_SECRET = re.compile(
     r"(?i)([?&](?:token|access_token|api_key|apikey|key|secret|password|passwd|pwd|"
-    r"cookie|session|session_id|authorization)=)[^&#\s]+")
+    r"cookie|session|session_id|authorization|signature)=)[^&#\s]+")
 _ASSIGN_SECRET = re.compile(
     r"(?i)(\b(?:api[_-]?key|token|access_token|secret|password|passwd|pwd|cookie|"
-    r"authorization|session[_-]?id)\b\s*[:=]\s*)[^\s,;&\"']+")
+    r"authorization|session[_-]?id|content|body|article|text)\b\s*[:=]\s*)[^\s,;&\"']+")
 
 
 def redact(value):
-    """脱敏文本中的凭据、Cookie、密码和敏感查询参数。"""
+    """脱敏文本中的凭据、Cookie、密码、敏感查询参数和用户正文载荷。"""
     text = str(value)
     text = _BEARER.sub(lambda m: m.group(0).split(None, 1)[0] + " [REDACTED]", text)
     text = _COOKIE_HEADER.sub(r"\1[REDACTED]", text)
@@ -80,24 +85,52 @@ def redact_fields(value, key=None):
     return value
 
 
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _error_frame(tb):
+    """优先返回异常调用栈中最深的项目业务代码帧，没有时退回最深帧。"""
+    frames = traceback.extract_tb(tb) if tb is not None else []
+    if not frames:
+        return None
+    for frame in reversed(frames):
+        try:
+            Path(frame.filename).resolve().relative_to(PROJECT_ROOT)
+            return frame
+        except (OSError, ValueError):
+            continue
+    return frames[-1]
+
+
 def exception_details(exc):
-    """提取异常类型、脱敏详情与完整调用栈及最深业务位置。"""
-    stack = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
-    frames = traceback.extract_tb(exc.__traceback__)
-    frame = frames[-1] if frames else None
+    """提取脱敏异常类型、消息、完整调用栈及业务代码定位。"""
+    frame = _error_frame(getattr(exc, "__traceback__", None))
+    file_path = None
+    function = None
+    line = None
+    if frame is not None:
+        try:
+            file_path = str(Path(frame.filename).resolve())
+        except OSError:
+            file_path = frame.filename
+        function = frame.name
+        line = frame.lineno
+    stack = redact("".join(traceback.format_exception(
+        type(exc), exc, getattr(exc, "__traceback__", None))))
     return {
-        "exception_type": type(exc).__name__,
-        "exception_detail": redact(str(exc))[:4000],
-        "file": frame.filename if frame else None,
-        "function": frame.name if frame else None,
-        "line": frame.lineno if frame else None,
-        "stack": redact(stack),
+        "exception.type": type(exc).__name__,
+        "exception.message": redact(str(exc)),
+        "exception.stacktrace": stack,
+        "code.file.path": file_path,
+        "code.function.name": function,
+        "code.line.number": line,
     }
 
 
 _root = ContextVar("interestread_root", default=None)
 _run = ContextVar("interestread_run", default=None)
 _propagator = TraceContextTextMapPropagator()
+_trace_export_down = False
 
 
 def current_span_id(run_id=None):
@@ -124,6 +157,91 @@ for _name in ("uvicorn.access", "httpx", "celery.worker.strategy", "celery.app.t
     logging.getLogger(_name).addFilter(RoutineLogFilter())
 
 
+_COMPONENT_MAP = {
+    "src.main": "api", "src.api": "api", "uvicorn": "api", "uvicorn.error": "api",
+    "uvicorn.access": "api", "src.worker": "worker", "src.local_worker": "local_worker",
+    "src.news.collect": "collector", "src.news.content_cache": "collector", "src.news.parse": "collector",
+    "src.service.workflow.pipeline": "workflow", "src.service.analysis_service": "analysis",
+    "src.service.device_service": "device", "src.db.batch_writer": "store",
+    "src.db.failures": "errors", "src.tracing": "tracing", "src.agent.loop": "agent",
+}
+
+
+def _component_for(logger, explicit=None):
+    if explicit:
+        return redact(str(explicit))
+    name = getattr(logger, "name", "app")
+    if name in _COMPONENT_MAP:
+        return _COMPONENT_MAP[name]
+    for prefix, component in _COMPONENT_MAP.items():
+        if name.startswith(prefix + "."):
+            return component
+    if name.startswith("celery"):
+        return "worker"
+    if name.startswith("httpx"):
+        return "http"
+    return redact(name or "app")
+
+
+def _present(value):
+    return value is not None and value != "" and value != {} and value != []
+
+
+def _timestamp():
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+_LOG_FIELDS = ("timestamp", "level", "component", "event", "run_id", "trace_id", "span_id",
+               "stage", "source_id", "error_type", "attempts", "repeated")
+_FALLBACK_FIELDS = ("exception.type", "exception.message", "exception.stacktrace",
+                    "code.file.path", "code.function.name", "code.line.number")
+
+
+def _build_payload(logger, level, event, *, run_id=None, fields=None, component=None,
+                   fallback=None):
+    raw = dict(fields or {})
+    explicit_component = component or raw.pop("component", None)
+    payload = {
+        "timestamp": _timestamp(),
+        "level": logging.getLevelName(level) if isinstance(level, int) else str(level).upper(),
+        "component": _component_for(logger, explicit_component),
+        "event": event,
+    }
+    run_id = run_id or _run.get()
+    ctx = trace.get_current_span().get_span_context()
+    if run_id is not None:
+        try:
+            payload["run_id"] = str(run_id)
+            payload["trace_id"] = trace_id(run_id)
+            span_id = current_span_id(run_id)
+            if span_id:
+                payload["span_id"] = span_id
+        except (ValueError, TypeError):
+            pass
+    elif ctx.is_valid and ctx.trace_flags.sampled:
+        payload["trace_id"] = trace.format_trace_id(ctx.trace_id)
+        payload["span_id"] = trace.format_span_id(ctx.span_id)
+    for key in ("stage", "source_id", "error_type"):
+        value = raw.get(key)
+        if _present(value):
+            payload[key] = redact_fields(value, key)
+    attempts = raw.get("attempts")
+    try:
+        attempts = int(attempts) if attempts is not None else None
+    except (TypeError, ValueError):
+        attempts = None
+    if attempts is not None and attempts > 1:
+        payload["attempts"] = attempts
+    if raw.get("repeated") is not None:
+        payload["repeated"] = raw["repeated"]
+    if fallback:
+        for key in _FALLBACK_FIELDS:
+            value = fallback.get(key)
+            if _present(value):
+                payload[key] = redact_fields(value, key)
+    return payload
+
+
 _log_lock = threading.Lock()
 _repeats = {}
 
@@ -133,23 +251,23 @@ def flush_repeats():
     with _log_lock:
         entries = list(_repeats.items())
         _repeats.clear()
-    for (logger, level, event, run_id, stage, error_type, status), count in entries:
+    for (logger, level, event, run_id, stage, source_id, error_type), count in entries:
         if count:
-            logger.log(level, json.dumps(dict(event=event, repeated=count, run_id=run_id,
-                trace_id=trace_id(run_id) if run_id else None, stage=stage,
-                error_type=error_type, http_status=status), ensure_ascii=False,
-                default=str))
+            payload = _build_payload(logger, level, event, run_id=run_id,
+                                     fields={"stage": stage, "source_id": source_id,
+                                             "error_type": error_type, "repeated": count})
+            logger.log(level, json.dumps(payload, ensure_ascii=False, default=str))
 
 
 def log_event(logger, level, event, *, run_id=None, **fields):
-    """日志仅由调用方显式提供安全字段，禁用导出时仍保留任务标识。"""
+    """统一简略日志字段；同一失败按 logger/任务/阶段/来源/类型限频聚合。"""
     if not logger.isEnabledFor(level):
         return
     run_id = run_id or _run.get()
     fields = redact_fields(dict(fields))
     if level >= logging.WARNING and not logger.isEnabledFor(logging.DEBUG):
         key = (logger, level, event, str(run_id) if run_id else None, fields.get("stage"),
-               fields.get("error_type"), fields.get("http_status"))
+               fields.get("source_id"), fields.get("error_type"))
         with _log_lock:
             if key in _repeats:
                 _repeats[key] += 1
@@ -159,27 +277,139 @@ def log_event(logger, level, event, *, run_id=None, **fields):
                 timer.daemon = True
                 timer.start()
             _repeats[key] = 0
-    if run_id is not None:
-        fields.update(run_id=str(run_id), trace_id=trace_id(run_id))
-        fields.setdefault("span_id", current_span_id(run_id))
-    else:
-        ctx = trace.get_current_span().get_span_context()
-        if ctx.is_valid and ctx.trace_flags.sampled:
-            fields.setdefault("trace_id", trace.format_trace_id(ctx.trace_id))
-            fields.setdefault("span_id", trace.format_span_id(ctx.span_id))
-    logger.log(level, json.dumps({"event": event, **fields}, ensure_ascii=False, default=str))
+    payload = _build_payload(logger, level, event, run_id=run_id, fields=fields)
+    logger.log(level, json.dumps(payload, ensure_ascii=False, default=str))
+
+
+def _apply_error_context(target, *, stage=None, source_id=None, request_target=None,
+                         http_status=None, attempts=None):
+    for key, value in (("stage", stage), ("source_id", source_id)):
+        if _present(value):
+            target.set_attribute(key, redact(str(value)))
+    if _present(request_target):
+        target.set_attribute("request_target", redact(str(request_target))[:1000])
+    if http_status is not None:
+        try:
+            target.set_attribute("http.response.status_code", int(http_status))
+        except (TypeError, ValueError):
+            pass
+    if attempts is not None:
+        try:
+            target.set_attribute("attempts", int(attempts))
+        except (TypeError, ValueError):
+            pass
+
+
+def record_span_exception(exc, *, stage=None, source_id=None, request_target=None,
+                          http_status=None, attempts=None, span_obj=None):
+    """在最相关 Span 完整记录一次异常；已记录时上层只标记失败。"""
+    current = span_obj if span_obj is not None else trace.get_current_span()
+    try:
+        ctx = current.get_span_context()
+        if not (ctx.is_valid and getattr(ctx, "trace_flags", None) and ctx.trace_flags.sampled):
+            return False
+        if not current.is_recording():
+            return False
+        if getattr(exc, "_interestread_span_recorded", False):
+            current.set_attribute("error.type", type(exc).__name__)
+            current.set_status(trace.StatusCode.ERROR, type(exc).__name__)
+            original = getattr(exc, "_interestread_error_span", None)
+            if original is not None and original.is_recording():
+                _apply_error_context(
+                    original, stage=stage, source_id=source_id, request_target=request_target,
+                    http_status=http_status, attempts=attempts)
+            return False
+        details = {key: value for key, value in exception_details(exc).items()
+                   if _present(value)}
+        current.set_attribute("error.type", type(exc).__name__)
+        current.set_status(trace.StatusCode.ERROR, type(exc).__name__)
+        _apply_error_context(
+            current, stage=stage, source_id=source_id, request_target=request_target,
+            http_status=http_status, attempts=attempts)
+        for key, value in details.items():
+            current.set_attribute(key, value)
+        current.add_event("exception", details)
+        try:
+            exc._interestread_span_recorded = True
+            exc._interestread_error_span = current
+        except Exception:
+            pass
+        return True
+    except Exception:
+        return False
+
+
+def annotate_span(*, stage=None, source_id=None, request_target=None, http_status=None,
+                  attempts=None, error_type=None, failed=False):
+    """向当前 Span 补充失败上下文；不重复记录异常栈。"""
+    current = trace.get_current_span()
+    try:
+        ctx = current.get_span_context()
+        if not (ctx.is_valid and ctx.trace_flags.sampled and current.is_recording()):
+            return
+        for key, value in (("stage", stage), ("source_id", source_id)):
+            if _present(value):
+                current.set_attribute(key, redact(str(value)))
+        if _present(request_target):
+            current.set_attribute("request_target", redact(str(request_target))[:1000])
+        if http_status is not None:
+            try:
+                current.set_attribute("http.response.status_code", int(http_status))
+            except (TypeError, ValueError):
+                pass
+        if attempts is not None:
+            try:
+                current.set_attribute("attempts", int(attempts))
+            except (TypeError, ValueError):
+                pass
+        if failed:
+            if error_type:
+                current.set_attribute("error.type", redact(str(error_type)))
+            current.set_status(trace.StatusCode.ERROR, error_type or "Failed")
+    except Exception:
+        pass
 
 
 def log_exception(logger, event, exc, *, run_id=None, level=logging.ERROR, **fields):
-    """在异常边界记录一次完整结构化异常；上层只保留业务失败摘要。"""
-    details = exception_details(exc)
-    fields.setdefault("request_target", None)
-    fields.setdefault("duration_ms", None)
-    fields.setdefault("retry_count", 0)
-    fields.setdefault("context", {})
-    fields.setdefault("error_type", details["exception_type"])
-    fields.update(details)
-    log_event(logger, level, event, run_id=run_id, **fields)
+    """仅向日志写简略错误字段；异常详情进入最相关 Span，Trace 不可用时日志兜底。"""
+    stage = fields.get("stage")
+    source_id = fields.get("source_id")
+    attempts = fields.get("attempts")
+    request_target = fields.get("request_target")
+    http_status = fields.get("http_status", fields.get("http.response.status_code"))
+    already_recorded = bool(getattr(exc, "_interestread_span_recorded", False))
+    recorded = record_span_exception(
+        exc, stage=stage, source_id=source_id, request_target=request_target,
+        http_status=http_status, attempts=attempts)
+    base = {"stage": stage, "source_id": source_id, "attempts": attempts,
+            "error_type": type(exc).__name__}
+    fallback = None
+    if not (recorded or already_recorded) or _trace_export_down:
+        fallback = exception_details(exc)
+    payload_fields = fields | base
+    if fallback:
+        # log_event 过滤普通字段；兜底异常字段通过专门合并传入。
+        if not logger.isEnabledFor(level):
+            return
+        fields_redacted = redact_fields(dict(payload_fields))
+        run_id = run_id or _run.get()
+        if level >= logging.WARNING and not logger.isEnabledFor(logging.DEBUG):
+            key = (logger, level, event, str(run_id) if run_id else None, base.get("stage"),
+                   base.get("source_id"), base.get("error_type"))
+            with _log_lock:
+                if key in _repeats:
+                    _repeats[key] += 1
+                    return
+                if not _repeats:
+                    timer = threading.Timer(30, flush_repeats)
+                    timer.daemon = True
+                    timer.start()
+                _repeats[key] = 0
+        payload = _build_payload(logger, level, event, run_id=run_id,
+                                 fields=fields_redacted, fallback=fallback)
+        logger.log(level, json.dumps(payload, ensure_ascii=False, default=str))
+        return
+    log_event(logger, level, event, run_id=run_id, **payload_fields)
 
 
 def _exception_chain(exc):
@@ -200,7 +430,7 @@ def exception_logged(exc):
 
 
 def log_exception_once(logger, event, exc, *, run_id=None, level=logging.ERROR, **fields):
-    """同一异常链只在最深边界完整记录一次；已记录时由上层仅写业务摘要。"""
+    """同一异常链只在最深边界记录一次；已记录时由上层仅写业务失败摘要。"""
     if exception_logged(exc):
         return False
     log_exception(logger, event, exc, run_id=run_id, level=level, **fields)
@@ -246,6 +476,7 @@ class _CircuitBreakerExporter(SpanExporter):
         self._lock = threading.Lock()
 
     def export(self, spans):
+        global _trace_export_down
         stamp = time.monotonic()
         with self._lock:
             if stamp < self._retry_at:
@@ -257,11 +488,13 @@ class _CircuitBreakerExporter(SpanExporter):
         if result == SpanExportResult.SUCCESS:
             with self._lock:
                 self._retry_at = 0.0
+            _trace_export_down = False
             return result
         with self._lock:
             self._retry_at = stamp + self._cooldown
+        _trace_export_down = True
         log_event(logging.getLogger(__name__), logging.WARNING, "trace_export_unavailable",
-                  component="tracing", retry_after_seconds=int(self._cooldown))
+                  component="tracing")
         return SpanExportResult.FAILURE
 
     def force_flush(self, timeout_millis=30000):
@@ -354,21 +587,13 @@ def span(name, *, run_id=None, root=False, headers=None, kind=trace.SpanKind.INT
             try:
                 yield current
             except BaseException as exc:
-                current.set_attribute("error.type", type(exc).__name__)
-                current.set_status(trace.StatusCode.ERROR, type(exc).__name__)
-                try:
-                    current.add_event("exception", {
-                        "exception.type": type(exc).__name__,
-                    })
-                except Exception:
-                    pass
+                recorded = record_span_exception(exc, span_obj=current)
+                if not recorded:
+                    try:
+                        current.set_attribute("error.type", type(exc).__name__)
+                        current.set_status(trace.StatusCode.ERROR, type(exc).__name__)
+                    except Exception:
+                        pass
                 raise
-            finally:
-                try:
-                    if current.is_recording() and getattr(current, "start_time", None):
-                        current.set_attribute(
-                            "duration_ms", round(max(0.0, (time.time_ns() - current.start_time) / 1_000_000), 3))
-                except Exception:
-                    pass
     finally:
         _run.reset(run_token)

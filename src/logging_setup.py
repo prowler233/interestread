@@ -7,14 +7,14 @@ import os
 from pathlib import Path
 import sys
 
-from src.tracing import redact
+from src.tracing import exception_details, redact
 
 ROOT = Path(__file__).resolve().parents[1]
 _configured = set()
 
 
 class StructuredFormatter(logging.Formatter):
-    """结构化日志已由 log_event 输出 JSON，普通日志补充时间、组件与脱敏。"""
+    """日志文件保留统一字段及仅文件可见的 span_id。"""
 
     def __init__(self, component):
         super().__init__()
@@ -29,26 +29,35 @@ class StructuredFormatter(logging.Formatter):
             except (TypeError, ValueError):
                 pass
         data = {
-            "ts": datetime.now(timezone.utc).isoformat(),
+            "timestamp": datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             "level": record.levelname,
-            "logger": record.name,
             "component": self.component,
-            "message": redact(message),
+            "event": redact(message),
         }
         if record.exc_info:
-            data["stack"] = redact(self.formatException(record.exc_info))
+            error = record.exc_info[1]
+            if error is not None:
+                if getattr(error, "__traceback__", None) is None and record.exc_info[2] is not None:
+                    error = error.with_traceback(record.exc_info[2])
+                for key, value in exception_details(error).items():
+                    if value is not None and value != "":
+                        data[key] = redact(value)
         return json.dumps(data, ensure_ascii=False, default=str)
 
 
 class ConsoleFormatter(logging.Formatter):
+    """终端输出与文件相同的简略字段，但不输出仅日志文件保留的 span_id。"""
+
     def format(self, record):
         message = record.getMessage()
         if message.startswith("{"):
-            return redact(message)
-        line = f"{datetime.now().strftime('%H:%M:%S')} {record.levelname} {record.name}: {message}"
-        if record.exc_info:
-            line += "\n" + redact(self.formatException(record.exc_info))
-        return line
+            try:
+                data = json.loads(message)
+                data.pop("span_id", None)
+                return redact(json.dumps(data, ensure_ascii=False, default=str))
+            except (TypeError, ValueError):
+                pass
+        return redact(message)
 
 
 def _env_int(name, default):
@@ -69,12 +78,9 @@ def _attach(logger, handler, path):
 
 def configure_logging(component="app", *, level=logging.INFO, stream=False):
     """幂等配置：JSON 文件日志按大小轮转，控制台可选。"""
-    key = (os.getpid(), component)
     root = logging.getLogger()
     if level is not None:
-        root.setLevel(min(root.level or level, level) if root.level else level)
-        if not root.level:
-            root.setLevel(level)
+        root.setLevel(min(root.level, level) if root.level else level)
     directory = Path(os.environ.get("INTERESTREAD_LOG_DIR", str(ROOT / ".state" / "logs")))
     try:
         directory.mkdir(parents=True, exist_ok=True)
@@ -97,4 +103,4 @@ def configure_logging(component="app", *, level=logging.INFO, stream=False):
         console._interestread_console = True
         console.setFormatter(ConsoleFormatter())
         root.addHandler(console)
-    _configured.add(key)
+    _configured.add((os.getpid(), component))

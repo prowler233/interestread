@@ -17,6 +17,9 @@ def snapshot_settings(crawl, settings):
 
 def restore_crawl_settings(snapshot, crawl):
     """直接校验来源快照字段，避免 BaseSettings 重新应用环境变量改写任务来源。"""
+    # 旧任务快照可能保留已废弃的字段：读取时忽略，迁移到当前默认行为。
+    retired = {"history_min_content_chars", "scan_budget_ratio", "min_scan_budget"}
+    snapshot = {key: value for key, value in snapshot.items() if key not in retired}
     if snapshot.keys() - CrawlSettings.model_fields.keys():
         raise ValueError("采集快照包含未知字段")
     restored_crawl = crawl.model_copy(update={key: TypeAdapter(CrawlSettings.model_fields[key].annotation).validate_python(value)
@@ -27,11 +30,16 @@ def restore_crawl_settings(snapshot, crawl):
 
 
 def restore_settings(snapshot, crawl, settings):
-    if snapshot["filter"].keys() - FilterSettings.model_fields.keys():
+    filter_snapshot = {key: value for key, value in snapshot["filter"].items()
+                       if key != "hybrid_enabled"}
+    if "hybrid_dense_weight" not in filter_snapshot or "hybrid_sparse_weight" not in filter_snapshot:
+        # 旧快照的 hybrid_threshold 是稠密-only 余弦阈值；新语义筛选的融合分阈值改用当前默认。
+        filter_snapshot = {**filter_snapshot, "hybrid_threshold": settings.hybrid_threshold}
+    if filter_snapshot.keys() - FilterSettings.model_fields.keys():
         raise ValueError("任务快照包含已移除的筛选配置，请按当前配置新建任务")
     restored_crawl = restore_crawl_settings(snapshot["crawl"], crawl)
     restored = settings.model_copy(update={
-        **snapshot["filter"],
-        "keyword": type(settings.keyword).model_validate(snapshot["filter"]["keyword"]),
+        **filter_snapshot,
+        "keyword": type(settings.keyword).model_validate(filter_snapshot["keyword"]),
     })
     return restored_crawl, restored

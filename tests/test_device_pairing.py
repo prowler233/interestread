@@ -69,8 +69,9 @@ class DevicePairingTests(AccountDatabaseFixture):
         self.assertNotIn("本机自动名称", by_id[zhihu]["name"])
         self.assertTrue(by_id[zhihu]["available"])
         self.assertTrue(by_id["zhihu"]["available"])
-        self.assertFalse(by_id[weibo]["available"])
-        self.assertEqual(by_id[weibo]["unavailable_reason"], "not_logged_in")
+        self.assertTrue(by_id[weibo]["available"])
+        self.assertEqual(by_id[weibo]["login_status"], "not_logged_in")
+        self.assertIsNone(by_id[weibo]["unavailable_reason"])
         saved = await self.client.put("/api/me/preferences", headers=headers,
                                       json={"source_ids": [zhihu]})
         self.assertEqual(saved.status_code, 200, saved.text)
@@ -82,7 +83,7 @@ class DevicePairingTests(AccountDatabaseFixture):
         offline = (await self.client.get("/api/me/settings", headers=headers)).json()
         offline_source = next(row for row in offline["sources"] if row["id"] == zhihu)
         self.assertFalse(offline_source["available"])
-        self.assertEqual(offline_source["unavailable_reason"], "device_offline")
+        self.assertEqual(offline_source["unavailable_reason"], "connection_failed")
         self.assertIn(zhihu, offline["effective"]["source_ids"])
         keep = await self.client.put("/api/me/preferences", headers=headers,
                                      json={"source_ids": [zhihu]})

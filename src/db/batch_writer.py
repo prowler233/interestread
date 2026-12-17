@@ -180,9 +180,7 @@ class NewsBatchWriter:
                     raise self.error
         log_exception_once(
             logger, "batch_write_failed", last, run_id=self.run_id, level=logging.WARNING,
-            stage="store", request_target=f"run:{self.run_id}", retry_count=self.retries,
-            duration_ms=round((perf_counter() - started) * 1000, 3),
-            context={"component": "batch_writer", "items": len(batch)},
+            stage="store", request_target=f"run:{self.run_id}", attempts=self.retries + 1,
         )
         raise PendingWriteError("入选资讯批量写入失败") from last
 
@@ -248,7 +246,3 @@ class NewsBatchWriter:
                     pending.done.set()
                 self.queue.task_done()
             raise
-
-
-# 兼容简写导入。
-BatchWriter = NewsBatchWriter

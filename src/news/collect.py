@@ -5,21 +5,22 @@ import asyncio
 from contextlib import nullcontext
 import json
 import logging
-import re
 from time import perf_counter
 from collections import Counter
 from datetime import datetime
-from src.tracing import log_event, log_exception_once, redact
+from typing import Callable
+from src.tracing import annotate_span, log_event, log_exception_once, redact
 from typing import Literal
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
-from config.crawl_settings import CrawlSettings, NewsNowSource, RAJSource
+from config.crawl_settings import CrawlSettings, NewsNowSource, RAJSource, PlatformSource
 from src.db.failures import ProcessingError
-from src.service.workflow_stage_service import current_stage, DevicePending
+from src.service.workflow.stage import current_stage, DevicePending
 from src.news.parse import (
-    Channel, NewsItem, OpenCliAuthError, OpenCliError, ParseStats, SourceError,
+    Channel, NewsItem, NoValidItemsError, OpenCliAuthError, OpenCliError, ParseStats, SourceError,
+    opencli_auth_failure,
     _published_at, normalize_url, parse_source,
 )
 
@@ -90,10 +91,7 @@ async def _run_opencli(settings, *args):
             exit_code = await process.wait()
             if exit_code != 0:
                 detail = error_output.decode("utf-8", "replace").strip()
-                if re.search(
-                    r"(?i)(not logged|未登录|请先登录|login required|sign in|unauthori[sz]ed|forbidden|"
-                    r"401|403|auth.*(?:fail|expire)|登录.*(?:失效|过期))", detail,
-                ):
+                if opencli_auth_failure(detail):
                     raise OpenCliAuthError("OpenCLI 未登录或登录已失效")
                 raise OpenCliError(f"OpenCLI 命令执行失败（退出码 {exit_code}）")
             return output
@@ -232,38 +230,206 @@ class CollectionResult(BaseModel):
     source_results: list[CollectionSourceResult] = Field(default_factory=list)
     max_items_limited_count: int = 0
     unique_url_count: int = 0
+    balance_limited_count: int = 0
+    stop_reason: str | None = None
 
 
 class CollectionCoordinator:
-    """并发来源共享的全局采集上限与规范化 URL 去重计数。"""
+    """并发来源共享的采集配额：目标、单来源/分类公平配额。
 
-    def __init__(self, max_items: int | None = None):
+    未提供任何公平参数时保持原有行为：只按目标条数和规范化 URL 去重。
+    开启公平配额后，每个来源、每个分类都有上限；达到上限只丢弃超出部分，
+    不等待也不回滚已经通过的条目。所有状态都可由 collect_result 持久化到检查点。
+    """
+
+    def __init__(self, max_items: int | None = None, qualifies=None, *,
+                 outcome_of=None, source_limit: int | None = None,
+                 source_scan_limit: int | None = None,
+                 source_scan_limits: dict[str, int] | None = None,
+                 tag_limit: int | None = None, final_filter=False):
+        self.final_filter = final_filter
+        self.tags_by_url = {}
         self.max_items = max_items
+        self.qualifies = qualifies
+        self.outcome_of = outcome_of
+        self.filtering = final_filter or qualifies is not None or outcome_of is not None
+        self.source_limit = source_limit
+        self.source_scan_limit = source_scan_limit
+        self.source_scan_limits = source_scan_limits
+        self.tag_limit = tag_limit
+        self.fair = any(value is not None for value in (
+            outcome_of, source_limit, source_scan_limit, source_scan_limits, tag_limit))
+        self.qualified: set[str] = set()
         self.seen: set[str] = set()
         self.accepted_unique = 0
         self.limited_count = 0
+        self.balance_limited_count = 0
+        self.source_kept: Counter = Counter()
+        self.source_scanned: Counter = Counter()
+        self.tag_kept: Counter = Counter()
+        self.stop_reason: str | None = None
         self._lock = asyncio.Lock()
 
-    def reached(self) -> bool:
-        return self.max_items is not None and self.accepted_unique >= self.max_items
+    def _target_count(self) -> int:
+        return len(self.qualified) if self.filtering else self.accepted_unique
 
-    async def admit(self, items):
+    def reached(self) -> bool:
+        if self.stop_reason is not None:
+            return True
+        if self.max_items is not None and self._target_count() >= self.max_items:
+            self.stop_reason = "target_reached"
+            return True
+        return False
+
+    def source_exhausted(self, source_id: str) -> bool:
+        """该来源是否已达到本轮允许进入筛选的条数或收录配额。"""
+        if self.source_limit is not None and self.source_kept[source_id] >= self.source_limit:
+            return True
+        limit = self._scan_limit_for(source_id)
+        return limit is not None and self.source_scanned[source_id] >= limit
+
+    def reset_kept(self, rows):
+        """恢复时以数据库已提交的观察为准，旧初筛配额不带入新阶段。"""
+        self.qualified.clear()
+        self.source_kept.clear()
+        self.tag_kept.clear()
+        self.tags_by_url.clear()
+        self.stop_reason = None
+        for url, source_id, tags in rows:
+            self.qualified.add(url)
+            self.source_kept[source_id] += 1
+            tag_set = set(tags or ())
+            self.tags_by_url[url] = tag_set
+            self.tag_kept.update(tag_set)
+
+    def keep(self, url, source_id, tags):
+        """将最终通过复排、去重的结果计入配额，满额分类不影响其他分类。"""
+        if not self.final_filter:
+            return tags
+        existing = url in self.qualified
+        if not existing and (self.reached() or (
+                self.source_limit is not None and self.source_kept[source_id] >= self.source_limit)):
+            return []
+        previous = self.tags_by_url.get(url, set())
+        allowed = [tag for tag in dict.fromkeys(tags) if tag in previous or
+                   self.tag_limit is None or self.tag_kept[tag] < self.tag_limit]
+        if allowed:
+            new_tags = set(allowed) - previous
+            self.tags_by_url[url] = previous | new_tags
+            self.tag_kept.update(new_tags)
+            if not existing:
+                self.qualified.add(url)
+                self.source_kept[source_id] += 1
+        return allowed
+
+    def tags_full(self, tags):
+        return bool(tags and self.tag_limit is not None
+                    and all(self.tag_kept[tag] >= self.tag_limit for tag in tags))
+
+    def _scan_limit_for(self, source_id: str | None):
+        if source_id is not None and self.source_scan_limits and source_id in self.source_scan_limits:
+            return self.source_scan_limits[source_id]
+        return self.source_scan_limit
+
+    def export_state(self):
+        return {
+            "seen": list(self.seen), "qualified": list(self.qualified),
+            "limited": self.limited_count, "balance_limited": self.balance_limited_count,
+            "source_kept": dict(self.source_kept), "source_scanned": dict(self.source_scanned),
+            "tag_kept": dict(self.tag_kept), "stop_reason": self.stop_reason,
+        }
+
+    def restore_state(self, saved):
+        self.seen.update(saved.get("seen", []))
+        self.qualified.update(saved.get("qualified", []))
+        self.accepted_unique = len(self.seen)
+        self.limited_count = saved.get("limited", 0)
+        self.balance_limited_count = saved.get("balance_limited", 0)
+        self.source_kept.update(saved.get("source_kept", {}))
+        self.source_scanned.update(saved.get("source_scanned", {}))
+        self.tag_kept.update(saved.get("tag_kept", {}))
+        self.stop_reason = saved.get("stop_reason")
+
+    async def admit(self, items, source_id: str | None = None):
         accepted = []
         dropped = 0
         async with self._lock:
+            if not self.fair:
+                for item in items:
+                    key = normalize_url(str(item.url))
+                    matches = self.qualifies(item) if self.qualifies is not None else True
+                    counted = key in (self.qualified if self.qualifies is not None else self.seen)
+                    if matches and not counted and self.reached():
+                        dropped += 1
+                        self.limited_count += 1
+                        continue
+                    self.seen.add(key)
+                    self.accepted_unique = len(self.seen)
+                    if matches:
+                        self.qualified.add(key)
+                    accepted.append(item)
+                return accepted, dropped
             for item in items:
                 key = normalize_url(str(item.url))
-                if key in self.seen:
-                    # 不同来源/查询重复的同一 URL 保留为各自观察，但不重复占用全局名额。
-                    accepted.append(item)
-                elif self.max_items is None or self.accepted_unique < self.max_items:
-                    self.seen.add(key)
-                    self.accepted_unique += 1
-                    accepted.append(item)
-                else:
+                if self.stop_reason is not None:
                     dropped += 1
-                    self.limited_count += 1
-        return accepted, dropped
+                    continue
+                new_url = key not in self.seen
+                counted = key in self.qualified if self.filtering else not new_url
+                outcome = self.outcome_of(item) if self.outcome_of is not None and not counted else None
+                if outcome is not None:
+                    matches = outcome.status == "kept"
+                    tags = list(outcome.tags)
+                else:
+                    matches = self.qualifies(item) if self.qualifies is not None and not counted else True
+                    tags = []
+                if self.max_items is not None and self._target_count() >= self.max_items:
+                    self.stop_reason = "target_reached"
+                    dropped += 1
+                    if matches and not counted:
+                        self.limited_count += 1
+                    continue
+                if self.final_filter:
+                    scan_limit = self._scan_limit_for(source_id)
+                    if new_url and scan_limit is not None and self.source_scanned[source_id] >= scan_limit:
+                        self.balance_limited_count += 1
+                        dropped += 1
+                        continue
+                elif matches and not counted:
+                    if (source_id is not None and self.source_limit is not None
+                            and self.source_kept[source_id] >= self.source_limit):
+                        self.balance_limited_count += 1
+                        dropped += 1
+                        continue
+                    if (self.tag_limit is not None
+                            and any(self.tag_kept[tag] >= self.tag_limit for tag in tags)):
+                        self.balance_limited_count += 1
+                        dropped += 1
+                        continue
+                    scan_limit_here = self._scan_limit_for(source_id)
+                    if (new_url and source_id is not None and scan_limit_here is not None
+                            and self.source_scanned[source_id] >= scan_limit_here):
+                        self.balance_limited_count += 1
+                        dropped += 1
+                        continue
+                    self.qualified.add(key)
+                    if source_id is not None:
+                        self.source_kept[source_id] += 1
+                    for tag in set(tags):
+                        self.tag_kept[tag] += 1
+                elif (new_url and source_id is not None and self._scan_limit_for(source_id) is not None
+                        and self.source_scanned[source_id] >= self._scan_limit_for(source_id)):
+                    self.balance_limited_count += 1
+                    dropped += 1
+                    continue
+                self.seen.add(key)
+                self.accepted_unique = len(self.seen)
+                accepted.append(item)
+                if source_id is not None and new_url:
+                    self.source_scanned[source_id] += 1
+                if self.max_items is not None and self._target_count() >= self.max_items:
+                    self.stop_reason = "target_reached"
+            return accepted, dropped
 
 
 def _channel_for(source):
@@ -309,11 +475,8 @@ def _failure_reason(exc):
     return type(exc).__name__
 
 
-failure_reason = _failure_reason
-
-
 async def _collect_source(client, settings, source, opencli_lock, on_error=None, *,
-                          coordinator=None, emit=None, local_collection=False) -> _CollectedSource:
+                          coordinator=None, emit=None, local_collection=False, query_tags=()) -> _CollectedSource:
     started = perf_counter()
     attempts = 1
     stage = "fetch"
@@ -334,6 +497,10 @@ async def _collect_source(client, settings, source, opencli_lock, on_error=None,
             items = parse_source(source, body, base_url, stats=stats)
     except DevicePending:
         raise
+    except NoValidItemsError:
+        # 返回了条目但都被校验/基础筛选剔除：这是正常排除，不是来源故障。
+        log_event(logger, logging.DEBUG, "source_all_items_invalid", source_id=source.id,
+                  skipped_count=stats.skipped_count)
     except Exception as exc:
         if isinstance(exc, FetchFailed):
             attempts = exc.attempts
@@ -345,28 +512,33 @@ async def _collect_source(client, settings, source, opencli_lock, on_error=None,
                   else f"newsnow:{source.id}" if isinstance(source, NewsNowSource)
                   else f"opencli:{source.site} {source.command}")
         elapsed = round((perf_counter() - started) * 1000, 3)
-        context = {"component": "collector", "source_id": source.id, "channel": channel,
-                   "attempts": attempts}
+        http_status = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
         # 本地设备已完整记录根因；服务端仅保留来源失败摘要，避免同一异常重复刷屏。
         remote_failure = type(error).__name__ in (
             "LocalCollectionFailed", "LocalCollectionUnavailable",
             "LocalFetchFailed", "LocalFetchUnavailable")
         if remote_failure or not log_exception_once(
             logger, "source_failed", error, level=logging.WARNING, stage=stage,
-            request_target=target, duration_ms=elapsed,
-            retry_count=max(0, attempts - 1), context=context,
+            source_id=source.id, attempts=attempts, http_status=http_status,
+            request_target=target,
         ):
+            annotate_span(stage=stage, source_id=source.id, request_target=target,
+                          http_status=http_status, attempts=attempts,
+                          error_type=type(error).__name__, failed=True)
             log_event(logger, logging.WARNING, "source_failed", source_id=source.id,
-                      stage=stage, attempts=attempts, error_type=type(error).__name__,
-                      request_target=target, duration_ms=elapsed, context=context)
+                      stage=stage, attempts=attempts, error_type=type(error).__name__)
         failure = CollectionFailure(
             source_id=source.id, channel=channel, stage=stage, attempts=attempts,
             error_type=type(error).__name__, reason=reason,
-            http_status=error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None,
+            http_status=http_status,
         )
 
+    if failure is None and isinstance(source, PlatformSource) and source.needs_query and (source.query or "").strip():
+        # Attach provenance after parsing, never from a device-provided item.
+        items = [item.model_copy(update={"search_query": source.query,
+                                        "search_tags": list(query_tags)}) for item in items]
     if failure is None and coordinator is not None:
-        items, max_items_limited = await coordinator.admit(items)
+        items, max_items_limited = await coordinator.admit(items, source.id)
         if emit is not None and items:
             await emit(items)
 
@@ -390,13 +562,10 @@ async def _collect_source(client, settings, source, opencli_lock, on_error=None,
         raw_unknown_count=int(stats.raw_count is None),
         unexamined_count_known=max(0, (stats.raw_count or 0) - stats.examined_count),
         max_items_limited_count=max_items_limited,
-        skipped_reason="max_items" if status == "skipped" else None,
+        skipped_reason=("max_items" if coordinator is None or coordinator.stop_reason == "target_reached"
+                        else coordinator.stop_reason or "balance_limited") if status == "skipped" else None,
     )
     if on_error:
-        for position, reasons in stats.issues:
-            await on_error(ProcessingError(stage="parse", source_id=source.id,
-                item_positions=[position], error_type="InvalidItem",
-                reason="、".join(reasons), key=f"item:{position}"))
         if failure:
             await on_error(ProcessingError(stage=failure.stage, source_id=source.id,
                 error_type=failure.error_type, reason=failure.reason,
@@ -405,7 +574,8 @@ async def _collect_source(client, settings, source, opencli_lock, on_error=None,
 
 
 async def _collect_search_source(client, settings, source, lock, queries, on_error, *,
-                                 coordinator=None, emit=None, local_collection=False):
+                                 coordinator=None, emit=None, local_collection=False, query_tags=None,
+                                 query_labels=None):
     if not queries:
         summary = CollectionSourceResult(source_id=source.id, channel="opencli", status="failed",
             raw_count=None, valid_count=0, skipped_count=0, skip_reasons={}, raw_unknown_count=1)
@@ -422,43 +592,65 @@ async def _collect_search_source(client, settings, source, lock, queries, on_err
     items = []
     seen = {tuple(pair) for pair in saved.get("seen", [])}
     duplicates, limited, capped, previous = (saved.get(k, 0) for k in ("duplicates", "limited", "capped", "count"))
+    accepted_urls = set(saved.get("accepted_urls", ()))
+    legacy_count = saved.get("legacy_count", 0) if "accepted_urls" in saved else previous
     for number, query in enumerate(queries):
         if number < len(results):
             continue
-        if coordinator is not None and coordinator.reached():
+        if coordinator is not None and (
+                coordinator.reached() or coordinator.source_exhausted(source.id)):
             break
+        tags = (query_tags or {}).get(query, ())
+        if coordinator and coordinator.final_filter and coordinator.tags_full(
+                [query_labels.get(tag, tag) for tag in tags] if query_labels else tags):
+            results.append(_CollectedSource(items=[], failure=None, summary=CollectionSourceResult(
+                source_id=source.id, channel="opencli", status="skipped", raw_count=0,
+                valid_count=0, skipped_count=0, skip_reasons={}, skipped_reason="category_limit")))
+            continue
+
         async def report(error):
             if on_error:
                 await on_error(error.model_copy(update={"key": f"query:{number}:{error.key}"}))
         result = await _collect_source(client, settings,
             source.model_copy(update={"query": query}), lock, report,
-            local_collection=local_collection)
+            local_collection=local_collection, query_tags=(query_tags or {}).get(query, ()))
         results.append(result)
+        if result.failure and result.failure.error_type in ("OpenCliAuthError", "OpenCliCommandUnavailable"):
+            break
         candidates = []
+        page_urls = set()
         for item in result.items:
-            key = (normalize_url(str(item.url)), item.title)
+            url = normalize_url(str(item.url))
+            key = (url, item.title, query)
             if key in seen:
                 duplicates += 1
             else:
                 seen.add(key)
-                if previous + len(items) + len(candidates) < source.limit:
+                if (url in accepted_urls or url in page_urls
+                        or legacy_count + len(accepted_urls) + len(page_urls) < source.limit):
+                    if url not in accepted_urls:
+                        page_urls.add(url)
                     candidates.append(item)
                 else:
                     limited += 1
         added = []
         if candidates and coordinator is not None:
-            added, dropped = await coordinator.admit(candidates)
+            added, dropped = await coordinator.admit(candidates, source.id)
             capped += dropped
         elif candidates:
             added = candidates
         items.extend(added)
+        accepted_urls.update(normalize_url(str(item.url)) for item in added)
         if added and emit is not None:
             await emit(added)
         if stage:
             stage.search[source.id] = dict(
                 pages=[dict(r.model_dump(mode="json", exclude={"items"}), items=[]) for r in results],
-                seen=list(seen), duplicates=duplicates, limited=limited, capped=capped, count=previous + len(items))
-        if previous + len(items) >= source.limit or (coordinator is not None and coordinator.reached()):
+                seen=list(seen), duplicates=duplicates, limited=limited, capped=capped, count=previous + len(items),
+                accepted_urls=list(accepted_urls), legacy_count=legacy_count)
+        if (legacy_count + len(accepted_urls) >= source.limit
+                or (coordinator is not None and (
+                    coordinator.reached() or coordinator.source_exhausted(source.id)))):
             break
     if stage:
         stage.search.pop(source.id, None)
@@ -479,30 +671,96 @@ async def _collect_search_source(client, settings, source, lock, queries, on_err
         raw_unknown_count=sum(r.summary.raw_unknown_count for r in results),
         unexamined_count_known=sum(r.summary.unexamined_count_known for r in results),
         max_items_limited_count=capped,
-        skipped_reason="max_items" if status == "skipped" else None)
+        skipped_reason=("max_items" if coordinator is None or coordinator.stop_reason == "target_reached"
+                        else coordinator.stop_reason or "balance_limited") if status == "skipped" else None)
     return _CollectedSource(items=items, summary=summary, failure=failures[0] if failures else None)
+
+
+def _interleave(groups):
+    """按轮次交错多个来源分组：每轮每组各取一个，避免依赖配置顺序的来源霸占预算。"""
+    result, round_index = [], 0
+    while True:
+        added = False
+        for group in groups:
+            if round_index < len(group):
+                result.append(group[round_index])
+                added = True
+        if not added:
+            return result
+        round_index += 1
+
+
+def _rotate_queries(queries, query_tags, position):
+    """让不同搜索来源从不同小标题的第一条查询开始，轮转查询而不是总从第一段开始。"""
+    queries = list(queries)
+    if position <= 0 or len(queries) <= 1 or not query_tags:
+        return queries
+    buckets = []
+    for query in queries:
+        tags = query_tags.get(query) or ()
+        key = tags[0] if tags else None
+        if buckets and buckets[-1][0] == key:
+            buckets[-1][1].append(query)
+        else:
+            buckets.append((key, [query]))
+    if len(buckets) <= 1:
+        return queries
+    ordered = [query for _, bucket in buckets for query in bucket]
+    bucket_index = position % len(buckets)
+    bucket = buckets[bucket_index][1]
+    first = bucket[(position // len(buckets)) % len(bucket)]
+    start = ordered.index(first)
+    return ordered[start:] + ordered[:start]
 
 
 async def collect_result(settings: CrawlSettings | None = None, *, transport=None, on_error=None,
                          search_queries=None, on_source=None, on_items=None,
-                         max_items: int | None = None, local_collection=False) -> CollectionResult:
+                         max_items: int | None = None, local_collection=False, qualifies=None,
+                         initial_qualified=(), query_tags=None, outcome_of=None,
+                         source_limit: int | None = None, source_scan_limit: int | None = None,
+                         source_scan_limits: dict[str, int] | None = None,
+                         tag_limit: int | None = None, coordinator=None, kept_rows=(),
+                         query_labels=None) -> CollectionResult:
     """返回本轮可用资讯、最终失败及无可用条目的来源。"""
     settings = settings or CrawlSettings.load()
     sources = [source for source in settings.iter_sources() if source.enabled]
-    coordinator = CollectionCoordinator(max_items)
+    coordinator = coordinator or CollectionCoordinator(
+        max_items, qualifies, outcome_of=outcome_of, source_limit=source_limit,
+        source_scan_limit=source_scan_limit, source_scan_limits=source_scan_limits,
+        tag_limit=tag_limit)
     stage = current_stage.get()
     saved = stage.state.get("collection", {}) if stage else {}
-    coordinator.seen.update(saved.get("seen", []))
+    coordinator.restore_state(saved)
+    if coordinator.final_filter:
+        coordinator.reset_kept(kept_rows)
+    coordinator.qualified.update(initial_qualified)
+    coordinator.seen.update(initial_qualified)
     coordinator.accepted_unique = len(coordinator.seen)
-    coordinator.limited_count = saved.get("limited", 0)
     completed = saved.get("completed", {})
     feeds = []
-    other_sources = []
+    searchable_platform = []
+    fixed_platform = []
+    newsnow = []
     for index, source in enumerate(sources):
         if source.id in completed:
             continue
-        group = feeds if isinstance(source, RAJSource) else other_sources
+        if isinstance(source, RAJSource):
+            group = feeds
+        elif isinstance(source, PlatformSource) and source.needs_query:
+            group = searchable_platform
+        elif isinstance(source, PlatformSource):
+            group = fixed_platform
+        else:
+            group = newsnow
         group.append((index, source))
+    # 搜索来源、固定平台来源和热榜轮流进入采集，不让配置顺序靠前的固定来源先耗尽预算。
+    other_sources = _interleave([searchable_platform, fixed_platform, newsnow])
+    # 位置按完整来源列表计算并跨阶段唤醒保持稳定，已完成来源不能让其余来源的查询轮转漂移。
+    query_positions = {
+        index: position for position, index in enumerate(
+            index for index, source in enumerate(sources)
+            if search_queries is not None and source.id in search_queries)
+    }
     results = {index: _CollectedSource.model_validate(completed[source.id])
                for index, source in enumerate(sources) if source.id in completed}
     opencli_lock = asyncio.Lock()
@@ -529,13 +787,17 @@ async def collect_result(settings: CrawlSettings | None = None, *, transport=Non
 
                 try:
                     if queries is not None and source.id in queries:
+                        source_queries = _rotate_queries(
+                            queries[source.id], query_tags, query_positions.get(index, 0))
                         results[index] = await _collect_search_source(
-                            client, settings, source, opencli_lock, queries[source.id], on_error,
-                            coordinator=coordinator, emit=emit, local_collection=local_collection)
+                            client, settings, source, opencli_lock, source_queries, on_error,
+                            coordinator=coordinator, emit=emit, local_collection=local_collection,
+                            query_tags=query_tags, query_labels=query_labels)
                     else:
                         results[index] = await _collect_source(client, settings, source, opencli_lock, on_error,
                                                               coordinator=coordinator, emit=emit,
-                                                              local_collection=local_collection)
+                                                              local_collection=local_collection,
+                                                              query_tags=(query_tags or {}).get(getattr(source, "query", None), ()))
                 except DevicePending:
                     # 一个未回传来源占一个设备并发名额，其他来源继续消费。
                     return
@@ -561,7 +823,9 @@ async def collect_result(settings: CrawlSettings | None = None, *, transport=Non
             summary = CollectionSourceResult(
                 source_id=source.id, channel=_channel_for(source), status="skipped",
                 raw_count=None, valid_count=0, skipped_count=0, skip_reasons={},
-                raw_unknown_count=1, skipped_reason="max_items")
+                raw_unknown_count=1,
+                skipped_reason=("max_items" if coordinator.stop_reason == "target_reached"
+                                else coordinator.stop_reason or "max_items"))
             results[index] = _CollectedSource(items=[], summary=summary, failure=None)
             missing_due_to_limit.append((index, source))
     for index, source in missing_due_to_limit:
@@ -572,9 +836,11 @@ async def collect_result(settings: CrawlSettings | None = None, *, transport=Non
         stage.collection = dict(
             completed={sources[i].id: dict(row.model_dump(mode="json", exclude={"items"}), items=[])
                        for i, row in results.items()},
-            seen=list(coordinator.seen), limited=coordinator.limited_count)
+            **coordinator.export_state())
     batch = CollectionResult(max_items_limited_count=coordinator.limited_count,
-                             unique_url_count=coordinator.accepted_unique)
+                             unique_url_count=coordinator.accepted_unique,
+                             balance_limited_count=coordinator.balance_limited_count,
+                             stop_reason=coordinator.stop_reason)
     for index in sorted(results):
         result = results[index]
         batch.items.extend(result.items)
@@ -584,12 +850,3 @@ async def collect_result(settings: CrawlSettings | None = None, *, transport=Non
         elif result.summary.status == "empty":
             batch.empty_source_ids.append(result.summary.source_id)
     return batch
-
-
-async def collect(settings: CrawlSettings | None = None, *, transport=None) -> list[NewsItem]:
-    return (await collect_result(settings, transport=transport)).items
-
-
-async def collect_json(settings: CrawlSettings | None = None, *, transport=None) -> str:
-    items = await collect(settings, transport=transport)
-    return json.dumps([item.model_dump(mode="json") for item in items], ensure_ascii=False, indent=2) + "\n"

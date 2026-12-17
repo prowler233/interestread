@@ -44,7 +44,7 @@ class CandidateCache:
     async def put(self, key, batch):
         async def write(client):
             async with client.pipeline(transaction=True) as pipe:
-                pipe.hsetnx(self.prefix, key, batch.model_dump_json())
+                pipe.hsetnx(self.prefix, key, batch.model_dump_json(exclude_none=True, exclude_defaults=True))
                 pipe.expire(self.prefix, self.ttl)
                 pipe.hget(self.prefix, key)
                 values = await pipe.execute()
@@ -62,3 +62,28 @@ class CandidateCache:
 
     async def clear(self):
         await self._call(lambda client: client.delete(self.prefix))
+
+
+class PayloadCache(CandidateCache):
+    """设备原始回传只存 Redis，数据库仅存完成状态和缓存引用。"""
+
+    async def save(self, key, payload):
+        import json
+        cache_key = f"{self.prefix}:payload:{key}"
+        await self._call(lambda client: client.set(cache_key, json.dumps(payload, ensure_ascii=False), ex=self.ttl))
+        return {"ok": payload.get("ok", False), "cache_key": cache_key,
+                **({"error_type": payload["error_type"]} if payload.get("error_type") else {})}
+
+    async def clear(self):
+        async def remove(client):
+            async for key in client.scan_iter(f"{self.prefix}:payload:*"):
+                await client.delete(key)
+        await self._call(remove)
+
+    @staticmethod
+    async def resolve(payload):
+        import json
+        if not payload or "cache_key" not in payload:
+            return payload
+        raw = await PayloadCache("device")._call(lambda client: client.get(payload["cache_key"]))
+        return json.loads(raw) if raw else {"ok": False, "error_type": "ContentCacheExpired"}

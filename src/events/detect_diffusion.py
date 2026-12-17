@@ -16,9 +16,9 @@ def canonical_url(value):
 
 
 def links_in(evidence):
-    text = "\n".join(evidence[k] for k in ("source_excerpt", "content"))
+    text = "\n".join(evidence.get(k, "") for k in ("source_excerpt", "content"))
     return {u for raw in re.findall(r'https?://[^\s<>"\x27)\]，。；]+', text)
-            if (u := canonical_url(raw))}
+            if (u := canonical_url(raw))} | set(evidence.get("links", []))
 
 
 def detect_diffusion(entries):

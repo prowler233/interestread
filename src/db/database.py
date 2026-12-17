@@ -20,7 +20,9 @@ def now():
 
 async def guard(session, run_id, version):
     row = (await session.execute(select(processing_runs).where(
-        processing_runs.c.id == run_id).with_for_update())).mappings().one()
+        processing_runs.c.id == run_id).with_for_update())).mappings().one_or_none()
+    if row is None:
+        raise ExecutionLost("批次已删除或执行权已失效")
     if (row["status"] != "running" or row["execution_version"] != version
             or row["lease_expires_at"] <= now()):
         raise ExecutionLost("批次已取消或执行权已失效")

@@ -2,3 +2,16 @@
 # 个人关键词通过 PUT /api/me/preferences 写入 PostgreSQL user_preferences。
 search_max_terms: 4
 search_max_chars: 200
+# 可选：近期 SimHash 近似去重参数（缺省即下列值）。
+# simhash_max_distance: 3
+# simhash_window_days: 30
+# simhash_recent_limit: 2000
+# 自带本地 BGE-M3：有明确主题时直接做稠密 + 稀疏语义筛选。
+# embedding_model_path: .state/bge-m3/model_quantized.onnx
+# embedding_tokenizer_path: .state/bge-m3/tokenizer.json
+# embedding_model_version: bge-m3-int8-v1
+# hybrid_threshold: 0.56
+# hybrid_dense_threshold: 0.8
+# hybrid_dense_weight: 0.6
+# hybrid_sparse_weight: 0.4
+# embedding_onnx_threads: 2

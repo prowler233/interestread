@@ -153,9 +153,9 @@ class ContentService:
             if completed is not None:
                 return completed
         item, library_ids = await self._resolve_item(args)
-        from src.news.semantic import hydrate, candidates
-        if store.snapshot.get("semantic_v1") and not args.refresh:
-            item, = await hydrate([item],store.sessions,store.owner_id)
+        from src.news.content_cache import hydrate
+        if not args.refresh:
+            item, = await hydrate([item], store.owner_id)
         method = "existing"
         if args.refresh or not item.content.strip():
             public_url(item.url)
@@ -199,15 +199,12 @@ class ContentService:
                     raise ValueError("来源未返回可用正文")
                 item = item.model_copy(update={"content": page.content, "observed_at": now()})
                 method = "public_web"
-        accepted, excerpts = await candidates(store,[item],store.snapshot.get("question"))
-        if not accepted:
-            raise ValueError("正文未达到调查问题的相关性阈值")
-        item = accepted[0]
+        excerpt = item.content[:3000]
         output = {"news_item_id": str(item_identity(item, store.owner_id)), "url": str(item.url),
                   "title": item.title, "source_excerpt": item.source_excerpt[:500],
-                  "content": excerpts.get(str(item.url),item.content[:3000]), "content_length": len(item.content),
+                  "content": excerpt, "content_length": len(item.content),
                   "author": item.author, "published_at": item.published_at.isoformat() if item.published_at else None,
-                  "version_summary": item.version_summary[:3000], "has_more": len(item.content) > len(excerpts.get(str(item.url),item.content[:3000])),
+                  "version_summary": item.version_summary[:3000], "has_more": len(item.content) > len(excerpt),
                   "retrieval_method": method,
                   "scope": "当前已取得的正文和详情，可能不完整；公开网页读取不具有平台登录权限。"}
         await store.retain_candidate_evidence([item], library_ids=library_ids if method == "existing" else (),

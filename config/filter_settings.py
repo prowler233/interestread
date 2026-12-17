@@ -37,8 +37,13 @@ class KeywordSettings(BaseModel):
 
     name: Label = "Workflow"
     topics: list[Topic] = Field(default_factory=list, max_length=30)
-    # 混合向量（稠密 0.6 + 稀疏 0.4）校准后的默认阈值。
-    threshold: float = Field(default=0.48, ge=0, le=1)
+    @model_validator(mode="before")
+    @classmethod
+    def ignore_retired_threshold(cls, value):
+        # 旧偏好和任务快照仍可读取；阈值不再参与筛选或向外返回。
+        if isinstance(value, dict) and "threshold" in value:
+            value = {key: item for key, item in value.items() if key != "threshold"}
+        return value
 
     @field_validator("exclude")
     @classmethod
@@ -61,8 +66,8 @@ class KeywordSettings(BaseModel):
     @model_serializer(mode="wrap")
     def serialize(self, handler):
         data = handler(self)
-        if not self.topics and self.name == "Workflow" and self.threshold == 0.48:
-            for key in ("name", "topics", "threshold"):
+        if not self.topics and self.name == "Workflow":
+            for key in ("name", "topics"):
                 data.pop(key, None)
         return data
 
@@ -100,6 +105,23 @@ class FilterSystemSettings(BaseSettings):
     )
     search_max_terms: int = Field(default=4, ge=1, le=20)
     search_max_chars: int = Field(default=200, ge=32, le=512)
+    title_weight: float = Field(default=2.0, gt=0, le=20)
+    bm25_k1: float = Field(default=1.5, gt=0, le=10)
+    bm25_b: float = Field(default=0.75, ge=0, le=1)
+    bm25_min_score: float = Field(default=0.5, ge=0)
+    simhash_max_distance: int = Field(default=3, ge=0, le=64)
+    simhash_window_days: int = Field(default=30, ge=1, le=3650)
+    simhash_recent_limit: int = Field(default=2000, ge=1, le=100000)
+    embedding_model_path: str = str(ROOT.parent / ".state/bge-m3/model_quantized.onnx")
+    embedding_tokenizer_path: str = str(ROOT.parent / ".state/bge-m3/tokenizer.json")
+    embedding_model_version: str = "bge-m3-int8-v1"
+    hybrid_threshold: float = Field(default=0.56, ge=-1, le=1)
+    hybrid_dense_threshold: float = Field(default=0.8, gt=-1, le=1)
+    hybrid_dense_weight: float = Field(default=0.6, gt=0, le=1)
+    hybrid_sparse_weight: float = Field(default=0.4, gt=0, le=1)
+    # 旧任务快照可能带有该字段；语义筛选改为全量混合评分后不再使用。
+    hybrid_rescue_threshold: float = Field(default=0.63, ge=-1, le=1)
+    embedding_onnx_threads: int = Field(default=2, ge=1, le=8)
 
     @classmethod
     def settings_customise_sources(
@@ -110,6 +132,9 @@ class FilterSystemSettings(BaseSettings):
     @classmethod
     def load(cls, path: Path = ROOT / "filter.yaml"):
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            # 向量复排是自带的固定流程；兼容旧本地配置里曾用过的开关。
+            data.pop("hybrid_enabled", None)
         if not isinstance(data, dict) or data.keys() - cls.model_fields.keys():
             raise ValueError("筛选 YAML 格式错误或包含未知字段")
         return cls(**data)
@@ -122,6 +147,23 @@ class FilterSettings(BaseModel):
     keyword: KeywordSettings = Field(default_factory=KeywordSettings)
     search_max_terms: int = Field(default=4, ge=1, le=20)
     search_max_chars: int = Field(default=200, ge=32, le=512)
+    title_weight: float = Field(default=2.0, gt=0, le=20)
+    bm25_k1: float = Field(default=1.5, gt=0, le=10)
+    bm25_b: float = Field(default=0.75, ge=0, le=1)
+    bm25_min_score: float = Field(default=0.5, ge=0)
+    simhash_max_distance: int = Field(default=3, ge=0, le=64)
+    simhash_window_days: int = Field(default=30, ge=1, le=3650)
+    simhash_recent_limit: int = Field(default=2000, ge=1, le=100000)
+    embedding_model_path: str = str(ROOT.parent / ".state/bge-m3/model_quantized.onnx")
+    embedding_tokenizer_path: str = str(ROOT.parent / ".state/bge-m3/tokenizer.json")
+    embedding_model_version: str = "bge-m3-int8-v1"
+    hybrid_threshold: float = Field(default=0.56, ge=-1, le=1)
+    hybrid_dense_threshold: float = Field(default=0.8, gt=-1, le=1)
+    hybrid_dense_weight: float = Field(default=0.6, gt=0, le=1)
+    hybrid_sparse_weight: float = Field(default=0.4, gt=0, le=1)
+    # 旧任务快照可能带有该字段；语义筛选改为全量混合评分后不再使用。
+    hybrid_rescue_threshold: float = Field(default=0.63, ge=-1, le=1)
+    embedding_onnx_threads: int = Field(default=2, ge=1, le=8)
 
     @model_validator(mode="after")
     def validate_keywords(self):

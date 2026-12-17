@@ -27,11 +27,10 @@ from src.db.tables import collection_observations, metadata, news_items, process
 from src.news.collect import OpenCliAuthError, collect_result
 from src.news.enrich import item_identity
 from src.news.parse import NewsItem, normalize_url
-from src.news.semantic import workflow_bodies
 from src.schemas import RunCreate, UserPreferencesBody, VerifyCode
 from src.service import recovery_service
 from src.service.account_service import InvalidSession
-from src.service.extraction_service import prepare_run
+from src.service.workflow.pipeline import prepare_run
 from src.service.run_service import begin_run, require_run, submit_run
 from src.worker import execute_run
 from test_accounts import AccountDatabaseFixture
@@ -77,8 +76,8 @@ class ImprovementUnitTests(unittest.IsolatedAsyncioTestCase):
         )
         with (
             patch.object(recovery_service, "ConnectSettings", return_value=settings),
-            patch("src.service.recovery_service.smtplib.SMTP_SSL") as smtp,
-            patch("src.service.recovery_service.ssl.create_default_context"),
+            patch("src.service.mail_service.smtplib.SMTP_SSL") as smtp,
+            patch("src.service.mail_service.ssl.create_default_context"),
         ):
             recovery_service.send_code("user@example.org", "03821", "reset")
             server = smtp.return_value.__enter__.return_value
@@ -94,7 +93,7 @@ class ImprovementUnitTests(unittest.IsolatedAsyncioTestCase):
             KeywordSettings(exclude=[" "])
         body = UserPreferencesBody(keyword={"exclude": [" alpha ", "alpha", "beta"]})
         self.assertEqual(body.keyword.exclude, ["alpha", "beta"])
-        source = (ROOT / "frontend/src/Account.vue").read_text(encoding="utf-8")
+        source = (ROOT / "frontend/src/features/account/Account.vue").read_text(encoding="utf-8")
         self.assertIn('id="excludeKeywords"', source)
         self.assertEqual(source.count("<textarea"), 2)  # 包含关键词（旧格式）与排除关键词各一个。
         self.assertIn(r".split(/[\r\n,，;；]+/)", source)
@@ -109,11 +108,11 @@ class ImprovementUnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("minmax(0, 1fr) auto auto", bar.group(1))
         self.assertNotIn("28px", bar.group(1))
         self.assertIn("white-space: nowrap", css)
-        sources = (ROOT / "frontend/src/Sources.vue").read_text(encoding="utf-8")
+        sources = (ROOT / "frontend/src/features/sources/Sources.vue").read_text(encoding="utf-8")
         self.assertIn("@media (max-width: 680px)", sources)
         self.assertIn("flex-wrap: wrap", sources)
         self.assertIn("source-bar", sources)
-        bulk = (ROOT / "frontend/src/BulkSelect.vue").read_text(encoding="utf-8")
+        bulk = (ROOT / "frontend/src/shared/BulkSelect.vue").read_text(encoding="utf-8")
         self.assertIn("bulk-select", bulk)
         self.assertIn('class="soft bulk-select"', bulk)
 
@@ -179,53 +178,6 @@ class ImprovementUnitTests(unittest.IsolatedAsyncioTestCase):
         failure = result.failures[0]
         self.assertEqual((failure.stage, failure.error_type), ("fetch", "OpenCliAuthError"))
         self.assertIn("未登录", failure.reason)
-
-    async def test_workflow_bodies_reports_content_failures_and_ssrf_block(self):
-        crawl = CrawlSettings(
-            _env_file=None, newsnow=NewsNowSettings(enabled=False),
-            RAJ=RAJSettings(enabled=False), platforms=PlatformSettings(enabled=False),
-            interval=0, public_content_cache_ttl=0,
-        )
-        item = NewsItem(channel="feed", source="wire", title="A",
-                        url="https://public.example/a", content="")
-        private = NewsItem(channel="feed", source="wire", title="Private",
-                           url="http://127.0.0.1/private", content="")
-        reported = []
-
-        async def report(error):
-            reported.append(error)
-
-        async def fake_hydrate(items, sessions, owner):
-            return items
-
-        async def fake_check():
-            return None
-
-        async def timeout(url, settings):
-            raise httpx.ReadTimeout("slow", request=httpx.Request("GET", str(url)))
-
-        async def must_not_fetch(url, settings):
-            raise AssertionError("SSRF 地址不应发起请求")
-
-        with (
-            patch("src.news.semantic.hydrate", fake_hydrate),
-            patch("src.news.public_feed.download_feed", timeout),
-        ):
-            result = await workflow_bodies([item], None, None, crawl, fake_check, on_error=report)
-        self.assertEqual(result[0].content, "")
-        error = reported[0]
-        self.assertEqual((error.stage, error.source_id), ("content", "wire"))
-        self.assertEqual(error.error_type, "ReadTimeout")
-        self.assertIn("超时", error.reason)
-        reported.clear()
-        with (
-            patch("src.news.semantic.hydrate", fake_hydrate),
-            patch("src.news.public_feed.download_feed", must_not_fetch),
-        ):
-            result = await workflow_bodies([private], None, None, crawl, fake_check, on_error=report)
-        self.assertEqual(result[0].content, "")
-        self.assertEqual(reported[0].stage, "content")
-        self.assertIsInstance(reported[0].error_type, str)
 
     async def test_platform_search_and_max_items_stop_new_requests(self):
         source = PlatformSource(
@@ -307,7 +259,7 @@ class ImprovementUnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.source_results[2].skipped_reason, "max_items")
 
     def test_diagnostics_do_not_misclassify_normal_exclusions_as_failures(self):
-        from src.service.extraction_service import build_diagnostics
+        from src.service.workflow.pipeline import build_diagnostics
         from src.news.collect import CollectionResult, CollectionSourceResult
         from src.news.filter import FilterOutcome
 
@@ -429,7 +381,7 @@ class WorkflowDeliveryTests(AccountDatabaseFixture):
                 RAJSource(id="other", name="Other", url="https://other.example/feed", limit=100),
             ]),
         )
-        self.enterContext(patch("src.service.extraction_service.CrawlSettings.load", return_value=self.crawl))
+        self.enterContext(patch("src.service.workflow.pipeline.CrawlSettings.load", return_value=self.crawl))
 
     def feed_handler(self, wire_items, other_items=None):
         def handler(request):

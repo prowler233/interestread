@@ -20,12 +20,14 @@ import httpx
 from config.crawl_settings import CrawlSettings, NewsNowSource, RAJSource
 from src.news.page_fetch import fetch_http_resource, fetch_url_page, validate_public_url
 from src.news.collect import _run_opencli
-from src.news.parse import ParseStats, normalize_url, parse_source
+from src.news.parse import (OpenCliAuthError, OpenCliCommandUnavailable, SourceError, ParseStats,
+                            normalize_url, opencli_auth_failure, parse_source)
 from src.schemas import DeviceExchange, LocalItem
 from src.tracing import (
     current_traceparent, log_event, log_exception_once, redact, span,
 )
 from src.logging_setup import configure_logging
+from src.service.device_diagnostics_service import ConnectionJournal, connection_reason
 
 FETCH_URL_CAPABILITY = "fetch_url"
 HTTP_COLLECT_CAPABILITY = "http_collect"
@@ -34,6 +36,13 @@ HTTP_SLOT_CONCURRENCY = 4
 
 
 logger = logging.getLogger(__name__)
+
+
+def record_connection_failure(journal, reason, **details):
+    try:
+        journal.record(reason, **details)
+    except (OSError, ValueError):
+        logger.warning("connection_journal_write_failed")
 
 
 def default_device_name():
@@ -137,7 +146,7 @@ async def pair_device(server, identity, *, open_browser=True, timeout=600, poll_
     """通过已登录的 InterestRead 网页一次性确认，自动取得设备凭证。"""
     async with httpx.AsyncClient(base_url=server, trust_env=False, timeout=20) as client:
         started = await client.post("/api/device/pair/start", json={
-            "client_id": identity["client_id"], "name": identity["name"]})
+            "client_id": identity["client_id"], "name": identity["name"], "local": True})
         started.raise_for_status()
         data = started.json()
         request_id, secret = data["request_id"], data["secret"]
@@ -163,15 +172,28 @@ async def pair_device(server, identity, *, open_browser=True, timeout=600, poll_
     raise PairingUnavailable("设备配对等待超时，请确认网页已登录后重新启动本机客户端")
 
 
-async def bridge_status(settings):
+def probe_error(exc):
+    # Never persist CLI output or exception messages: they may contain credentials.
+    return "timeout" if isinstance(exc, TimeoutError) else "cli_missing" if isinstance(exc, FileNotFoundError) else "command_failed" if isinstance(exc, SourceError) else "invalid_response" if isinstance(exc, (ValueError, KeyError, TypeError, AttributeError)) else "command_failed"
+
+
+async def bridge_status(settings, errors=None):
     """读取 OpenCLI 诊断结果，忽略浏览器配置、身份等其他字段。"""
     try:
         result = json.loads(await _run_opencli(settings, "doctor"))
         data = result["data"]
         if result.get("ok") is not True or data.get("daemonRunning") is not True:
+            if errors is not None:
+                errors["bridge"] = "daemon_stopped" if data.get("daemonRunning") is False else "command_failed"
             return "error"
-        return "connected" if data.get("extensionConnected") is True else "disconnected"
-    except (OSError, TimeoutError, ValueError, KeyError, TypeError, AttributeError):
+        if data.get("extensionConnected") is not True:
+            if errors is not None:
+                errors["bridge"] = "extension_disconnected"
+            return "disconnected"
+        return "connected"
+    except (OSError, TimeoutError, ValueError, KeyError, TypeError, AttributeError) as exc:
+        if errors is not None:
+            errors["bridge"] = probe_error(exc)
         return "error"
 
 
@@ -206,7 +228,7 @@ async def discover(settings):
     raise ValueError("OpenCLI 目录分页异常")
 
 
-async def login_states(settings, capabilities, public_cache=None):
+async def login_states(settings, capabilities, public_cache=None, errors=None):
     """只传递状态枚举，绝不上传 OpenCLI 返回的身份、错误详情或登录材料。"""
     states = {key: ("public" if key in BUILTIN_CAPABILITIES else "unknown") for key in capabilities}
     platform_capabilities = [key for key in capabilities if key not in BUILTIN_CAPABILITIES]
@@ -217,9 +239,13 @@ async def login_states(settings, capabilities, public_cache=None):
         result = json.loads(await _run_opencli(settings, "auth", "status", "--site", ",".join(sites),
             "--timeout", "4", "--concurrency", "5", "-f", "json"))
         if result.get("ok") is not True or not isinstance(result.get("data"), list):
+            if errors is not None:
+                errors["auth"] = "invalid_response"
             return states
         statuses = {row["site"]: row["status"].replace("-", "_") for row in result["data"]}
-    except (OSError, ValueError, TimeoutError, AttributeError, KeyError, TypeError):
+    except (OSError, ValueError, TimeoutError, AttributeError, KeyError, TypeError) as exc:
+        if errors is not None:
+            errors["auth"] = probe_error(exc)
         return {**states, **{key: "error" for key in platform_capabilities}}
     # 没有登录适配器时，只开放命令元数据明确标为不依赖浏览器的只读能力。
     cache = public_cache if public_cache is not None else {}
@@ -245,6 +271,10 @@ async def login_states(settings, capabilities, public_cache=None):
             states[key] = value
         elif site not in statuses and key in cache.get(site, set()):
             states[key] = "public"
+    if errors is not None:
+        for key in platform_capabilities:
+            if states[key] in ("unknown", "error"):
+                errors[key] = "no_login_probe" if key.split()[0] not in statuses else "status_unknown" if states[key] == "unknown" else "command_failed"
     return states
 
 
@@ -359,7 +389,7 @@ async def execute_job(settings, allowed, task):
     return {"items": await execute(settings, allowed, task)}
 
 
-async def execute(settings, allowed, task):
+async def execute(settings, allowed, task, *, login_status=None, bridge=None, specs=None):
     key = task["capability"]
     if key not in allowed and not (key == HTTP_COLLECT_CAPABILITY and FETCH_URL_CAPABILITY in allowed):
         raise ValueError("本机没有此只读能力")
@@ -377,30 +407,43 @@ async def execute(settings, allowed, task):
         if not isinstance(descriptor, dict):
             raise ValueError("本机 HTTP 采集任务无效")
         return await collect_http_source(settings, descriptor)
-    if (await login_states(settings, [key]))[key] not in ("logged_in", "public"):
-        raise ValueError("平台登录状态不可用")
+    status = login_status if login_status is not None else (await login_states(settings, [key]))[key]
+    if status not in ("logged_in", "not_logged_in", "public"):
+        raise OpenCliCommandUnavailable("平台登录状态不可用")
     site, command = key.split()
-    spec = json.loads(await _run_opencli(settings, site, command, "--help", "-f", "json"))
+    spec = specs.get(key) if specs is not None else None
+    if spec is None:
+        spec = json.loads(await _run_opencli(settings, site, command, "--help", "-f", "json"))
+        if specs is not None:
+            specs[key] = spec
     if (spec.get("access") != "read" or spec.get("site") != site or spec.get("name") != command
             or any(option.get("required") for option in spec.get("command_options", []))):
-        raise ValueError("本地命令不兼容")
+        raise OpenCliCommandUnavailable("本地命令不兼容")
+    if spec.get("browser") is True and bridge not in (None, "connected"):
+        raise OpenCliCommandUnavailable("此命令需要已连接的浏览器扩展")
     args = []
     positional = spec.get("positionals", [])
     if command == "search":
         query = (task.get("query") or "").strip()
+        if len(positional) != 1 or positional[0].get("name") not in ("keyword", "query", "keywords", "q", "term"):
+            raise OpenCliCommandUnavailable("当前命令不支持单关键词站内搜索")
         if (not query or len(query) > 500 or query.startswith(("-", "/", "~", "@", "\\"))
-                or not query.isprintable() or len(positional) != 1
-                or positional[0].get("name") not in ("keyword", "query", "keywords", "q", "term")):
+                or not query.isprintable()):
             raise ValueError("不支持的搜索参数")
         args.append(query)
     elif any(arg.get("required") for arg in positional):
-        raise ValueError("列表需要额外参数")
+        raise OpenCliCommandUnavailable("列表命令需要额外参数")
     limit = max(1, min(int(task["limit"]), 100))
     if any(option.get("name") == "limit" for option in spec.get("command_options", [])):
         args.extend(["--limit", str(limit)])
-    payload = json.loads(await _run_opencli(settings, site, command, *args, "-f", "json"))
-    if payload.get("ok") is not True or not isinstance(payload.get("data"), list):
-        raise ValueError("平台未返回列表")
+    try:
+        payload = json.loads(await _run_opencli(settings, site, command, *args, "-f", "json"))
+    except json.JSONDecodeError:
+        raise OpenCliCommandUnavailable("平台未返回可解析的列表") from None
+    if not isinstance(payload, dict) or payload.get("ok") is not True or not isinstance(payload.get("data"), list):
+        if opencli_auth_failure(json.dumps(payload, ensure_ascii=False)):
+            raise OpenCliAuthError("OpenCLI 未登录或登录已失效")
+        raise OpenCliCommandUnavailable("平台未返回可解析的列表")
     items = []
     for row in payload["data"][:limit]:
         if not isinstance(row, dict):
@@ -408,14 +451,17 @@ async def execute(settings, allowed, task):
         fields = {field: row[field] for field in LocalItem.model_fields if isinstance(row.get(field), str)}
         fields.setdefault("title", row.get("name"))
         fields.setdefault("url", row.get("link"))
+        if not fields.get("source_excerpt"):
+            fields["source_excerpt"] = next(
+                (value.strip()[:4000] for key in ("summary", "snippet", "description", "excerpt", "abstract")
+                 if isinstance((value := row.get(key)), str) and value.strip()), "")
         try:
             item = LocalItem.model_validate(fields)
             if not item.url.username and not item.url.password:
                 items.append(item.model_dump(mode="json"))
         except ValueError:
             continue
-    if payload["data"] and not items:
-        raise ValueError("没有带标题与原文链接的资讯")
+    # 返回了列表但条目都不合格（缺标题/链接等）属于正常过滤，按空结果回传，不报采集错误。
     return items
 
 
@@ -449,15 +495,33 @@ def _job_context(job):
 async def _run_connected(server, token, settings, allowed, bridge, has_cli, catalog_ok):
     async with httpx.AsyncClient(base_url=server, headers={"Authorization": "Bearer " + token},
                                  trust_env=False, timeout=20) as client:
+        journal = ConnectionJournal(credential_path(), server)
         async def exchange(**kwargs):
-            data = DeviceExchange(**kwargs).model_dump(mode="json", exclude_none=True)
-            result = await client.post("/api/device/exchange", json=data)
-            if result.status_code == 401:
-                raise DeviceTokenInvalid("设备令牌无效或已解绑")
-            result.raise_for_status()
-            return result.json()
+            try:
+                pending_events = journal.pending()[:50]
+            except (OSError, ValueError):
+                pending_events = []
+                logger.warning("connection_journal_read_failed")
+            data = DeviceExchange(**kwargs, connection_events=pending_events).model_dump(mode="json", exclude_none=True)
+            try:
+                result = await client.post("/api/device/exchange", json=data)
+                result.raise_for_status()
+                response = result.json()
+            except (httpx.HTTPError, OSError, ValueError, TimeoutError) as exc:
+                status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+                record_connection_failure(journal, connection_reason(exc), http_status=status)
+                if status == 401:
+                    raise DeviceTokenInvalid("设备令牌无效或已解绑") from None
+                raise
+            if pending_events:
+                try:
+                    journal.acknowledge(pending_events)
+                except (OSError, ValueError):
+                    logger.warning("connection_journal_ack_failed")
+            return response
 
-        state = {"allowed": allowed, "public_cache": {}, "force_check": False}
+        state = {"allowed": allowed, "public_cache": {}, "force_check": False,
+                 "states": {}, "checked": 0, "auth_failed": {}, "specs": {}}
         network_errors = (httpx.TransportError, httpx.HTTPStatusError, OSError, ValueError, TimeoutError)
 
         async def sync_loop():
@@ -483,20 +547,34 @@ async def _run_connected(server, token, settings, allowed, bridge, has_cli, cata
                                     discovered.append(capability)
                             state["allowed"] = discovered
                         state["public_cache"].clear()
+                        state["specs"].clear()
                         next_sync = time.monotonic() + (600 if catalog_ok else 30)
                         next_check = 0
                     if time.monotonic() >= next_check or state["force_check"]:
                         current = state["allowed"]
-                        states = await login_states(settings, current, state["public_cache"])
-                        if previous is not None:
-                            bridge = await bridge_status(settings) if has_cli else "missing"
+                        errors = {}
+                        states = await login_states(settings, current, state["public_cache"], errors)
+                        stamp = time.monotonic()
+                        for capability, until in list(state["auth_failed"].items()):
+                            if until > stamp and capability in states:
+                                states[capability] = "not_logged_in"
+                                errors[capability] = "login_required"
+                            elif until <= stamp:
+                                del state["auth_failed"][capability]
+                        state.update(states=states, checked=stamp)
+                        bridge = await bridge_status(settings, errors) if has_cli else "missing"
+                        if not has_cli:
+                            errors["bridge"] = "cli_missing"
                         if has_cli and not catalog_ok:
                             bridge = "error"
-                        if bridge != "connected":
-                            states = {k: "unknown" if v == "logged_in" else v for k, v in states.items()}
-                        await exchange(capabilities=current, login_status=states, bridge=bridge)
+                        if not catalog_ok:
+                            errors["catalog"] = "catalog_failed"
+                        await exchange(capabilities=current, login_status=states, bridge=bridge, connection_errors=errors)
                         if previous != (bridge, states):
-                            available = sum(s in ("logged_in", "public") for s in states.values())
+                            available = sum(
+                                status in ("logged_in", "not_logged_in", "public")
+                                and errors.get(key) != "login_required"
+                                for key, status in states.items())
                             print(f"OpenCLI {bridge}，已同步 {len(current)} 项能力，可用 {available} 项", flush=True)
                             previous = (bridge, states)
                         else:
@@ -546,11 +624,17 @@ async def _run_connected(server, token, settings, allowed, bridge, has_cli, cata
                             else:
                                 # 单一 platform slot + 浏览器会话锁：OpenCLI 始终串行。
                                 async with opencli_lock:
-                                    items = await execute(settings, state["allowed"], job)
+                                    stamp = time.monotonic()
+                                    status = state["states"].get(capability) if stamp - state["checked"] < 90 else None
+                                    if state["auth_failed"].get(capability, 0) > stamp:
+                                        raise OpenCliAuthError("此平台命令要求登录")
+                                    items = await execute(settings, state["allowed"], job,
+                                                          login_status=status, bridge=bridge, specs=state["specs"])
                                 pending.update(items=items, ok=True)
                             pending["traceparent"] = current_traceparent()
                         except Exception as exc:
-                            if not builtin:
+                            if not builtin and isinstance(exc, OpenCliAuthError):
+                                state["auth_failed"][capability] = time.monotonic() + 90
                                 state["force_check"] = True
                             elapsed = round((time.perf_counter() - started) * 1000, 3)
                             context = {
@@ -562,7 +646,8 @@ async def _run_connected(server, token, settings, allowed, bridge, has_cli, cata
                                 logger, "local_collect_failed", exc, run_id=job.get("run_id"),
                                 level=logging.ERROR, stage="local_collect",
                                 request_target=_job_target(job), duration_ms=elapsed,
-                                retry_count=int(getattr(exc, "_interestread_retries", 0) or 0),
+                                attempts=int(getattr(exc, "_interestread_retries", 0) or 0) + 1,
+                                http_status=getattr(getattr(exc, "response", None), "status_code", None),
                                 context=context,
                             ):
                                 log_event(logger, logging.WARNING, "local_collect_failed",
@@ -570,6 +655,9 @@ async def _run_connected(server, token, settings, allowed, bridge, has_cli, cata
                                           duration_ms=elapsed)
                             pending.update(items=[], ok=False,
                                            error_type=type(exc).__name__,
+                                           error_reason=redact(str(exc) or (
+                                               "本机采集请求超时" if isinstance(exc, (TimeoutError, httpx.TimeoutException))
+                                               else type(exc).__name__))[:1000],
                                            traceparent=current_traceparent())
                 except DeviceTokenInvalid:
                     raise
@@ -623,6 +711,7 @@ async def run(server, list_only=False, *, open_browser=True):
         raise SystemExit("远程连接须使用 HTTPS")
     identity = load_device_identity()
     save_device_identity(identity)
+    journal = ConnectionJournal(credential_path(), server)
     while True:
         if not identity.get("token"):
             try:
@@ -630,8 +719,10 @@ async def run(server, list_only=False, *, open_browser=True):
             except (PairingUnavailable, httpx.HTTPError, OSError) as exc:
                 log_event(logger, logging.WARNING, "device_pair_failed",
                           error_type=type(exc).__name__)
-                print(f"本机设备尚未连接：{exc}", flush=True)
-                return
+                record_connection_failure(journal, "pairing_failed")
+                print("本机设备尚未连接，5 秒后重新尝试配对。", flush=True)
+                await asyncio.sleep(5)
+                continue
             identity.update(token=paired["token"], device_id=paired.get("device_id"), server=server)
             save_device_identity(identity)
         try:
@@ -645,6 +736,26 @@ async def run(server, list_only=False, *, open_browser=True):
             print("设备凭证已失效，正在重新连接…", flush=True)
 
 
+async def run_resilient(server, list_only=False, *, open_browser=True):
+    """Recover unexpected coroutine failures even when launched without ./start."""
+    failures = 0
+    journal = ConnectionJournal(credential_path(), server)
+    while True:
+        started = time.monotonic()
+        try:
+            return await run(server, list_only, open_browser=open_browser)
+        except Exception:
+            if list_only:
+                raise
+            failures = 0 if time.monotonic() - started >= 60 else failures
+            failures += 1
+            delay = min(60, 2 ** min(failures - 1, 6))
+            record_connection_failure(journal, "worker_crashed")
+            logger.error("local_worker_unexpected_failure")
+            print(f"本机客户端运行异常，{delay} 秒后重新连接。", flush=True)
+            await asyncio.sleep(delay)
+
+
 if __name__ == "__main__":
     configure_logging("local_worker", stream=True)
     parser = argparse.ArgumentParser()
@@ -652,4 +763,4 @@ if __name__ == "__main__":
     parser.add_argument("--list", action="store_true")
     parser.add_argument("--no-browser", action="store_true")
     options = parser.parse_args()
-    asyncio.run(run(options.server, options.list, open_browser=not options.no_browser))
+    asyncio.run(run_resilient(options.server, options.list, open_browser=not options.no_browser))

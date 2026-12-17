@@ -10,6 +10,13 @@ from src.db.tables import processing_runs
 
 
 def version(snapshot):
+    if not snapshot.get("semantic"):
+        if "analysis" in snapshot:
+            a = snapshot["analysis"]
+            scope = ["agent-direct-v1", a.get("question"), a.get("investigation_scope"), a.get("collection")]
+        else:
+            scope = ["workflow-keyword-v1", snapshot.get("filter"), snapshot.get("crawl")]
+        return sha256(json.dumps(scope, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
     semantic = snapshot.get("semantic") or {}
     suffix = f"{semantic.get('model_version', 'hybrid-v1')}:{semantic.get('dense_weight', 0.6)}:" \
              f"{semantic.get('sparse_weight', 0.4)}:{semantic.get('default_threshold', 0.48)}"

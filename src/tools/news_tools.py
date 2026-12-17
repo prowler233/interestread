@@ -46,7 +46,7 @@ class SearchArgs(LegacySearchArgs):
     limit: int = Field(default=5, ge=1, le=10, description="每页条数，默认 5，最多 10。")
     offset: int = Field(default=0, ge=0, le=10000, description="跳过的结果条数；下一页使用 offset + limit。")
     search_field: Literal["title", "content", "all"] = Field(default="all",
-        description="匹配字段：title 仅标题，content 仅正文，all 为标题、来源摘要与正文。")
+        description="匹配字段：title 仅标题；content 仅有效缓存正文；all 为库内标题、摘要及有效缓存正文。")
     source_id: str | None = Field(default=None, min_length=1, max_length=200,
         description="限定已采集来源 ID；null 表示不限定来源。")
     published_after: AwareDatetime | None = Field(default=None, description="发布时间下界，含端点，须带时区；未知发布时间不命中。")
@@ -117,14 +117,9 @@ class NewsTools(ToolRegistry):
                 owner_id=self.owner_id)
             excerpts = {}
             if self.store is not None:
-                from src.news.semantic import candidates as semantic_candidates
                 items = [NewsItem.model_validate({
                     **row,"source":row["source_id"],"observed_at":row.get("last_seen_at")
                 }) for row in page["items"]]
-                if self.store.snapshot.get("semantic_v1") and items:
-                    items,excerpts = await semantic_candidates(self.store,items,args.query)
-                    by_id = {str(row["id"]):row for row in page["items"]}
-                    page["items"] = [by_id[str(item_identity(i,self.owner_id))] for i in items]
                 await self.store.retain_candidate_evidence(items,origin="candidate",library_ids={
                     str(row["id"]) for row in page["items"] if row["filter_status"] != "candidate"})
             hits = [search_hit(row,page["terms"],search_fields(args.search_field),content_only=self.content_only)
@@ -163,7 +158,7 @@ class NewsTools(ToolRegistry):
         page = await get_news_history(self.sessions, args.news_item_id, source_id=args.source_id,
                                      limit=args.limit, offset=args.offset, owner_id=self.owner_id)
         fields = ("run_id", "source_id", "observed_at", "rank", "source_position", "content_hash")
-        return {**page, "items": [{k: row[k] for k in fields} for row in page["items"]],
+        return {**page, "items": [{k: {**row, **row["source_details"]}.get(k) for k in fields} for row in page["items"]],
                 "scope": "采集观察时间不等于发布时间；正文指纹不能还原历史正文"}
 
     async def paper(self, args):
@@ -187,15 +182,27 @@ class NewsTools(ToolRegistry):
             return {}, True
         available = True
         try:
-            items = await CandidateCache(self.store.session_id).items(owner_id=self.owner_id)
+            cache = CandidateCache(self.store.session_id)
+            batches = await cache.batches()
+            items = {}
+            from src.news.enrich import item_identity
+            for batch_key, batch in batches.items():
+                if batch_key.startswith("body:"):
+                    continue
+                for item in batch.items:
+                    key = str(item_identity(item, self.owner_id))
+                    if key not in items or item.content.strip() or not items[key].content.strip():
+                        items[key] = item
         except CACHE_UNAVAILABLE:
             items = {}
+            batches = {}
             available = False
         state = await self.store.state()
         for key, value in state["evidence"].items():
             snapshot = value.get("library_snapshot") or value.get("snapshot")
             if snapshot and (not for_search or value.get("snapshot")):
-                item = NewsItem.model_validate(snapshot)
+                frozen = batches.get(snapshot.get("cache_key"))
+                item = frozen.items[0] if frozen and frozen.items else NewsItem.model_validate(snapshot)
                 if not item.content.strip() and value.get("snapshot"):
                     item = NewsItem.model_validate(value["snapshot"])
                 if key not in items or item.content.strip() or not items[key].content.strip():
@@ -205,7 +212,11 @@ class NewsTools(ToolRegistry):
     async def news_row(self, news_item_id):
         item = (await self.candidate_items()).get(str(news_item_id))
         if item is None:
-            return await require_news_item(self.sessions, news_item_id, owner_id=self.owner_id)
+            from src.news.parse import NewsItem
+            from src.news.content_cache import hydrate
+            row = await require_news_item(self.sessions, news_item_id, owner_id=self.owner_id)
+            item, = await hydrate([NewsItem.model_validate({**row, "source": row["source_id"]})], self.owner_id)
+            return {**row, "content": item.content, "content_length": len(item.content)}
         await self.store.retain_candidate_evidence([item], origin="existing")
         return {**item.model_dump(), "id": news_item_id, "url": str(item.url),
             "content_length": len(item.content), "first_seen_at": item.observed_at}

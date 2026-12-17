@@ -12,7 +12,7 @@ from redis.asyncio import Redis
 from config.api_settings import QueueSettings
 from config.connect_settings import DatabaseSettings
 from src.db.database import ExecutionLost, now
-from src.service.extraction_service import run_pipeline
+from src.service.workflow.pipeline import run_pipeline
 from src.service.run_service import (RunInProgress, fail_unclaimed, get_run_execution,
     next_dispatch, record_dispatch, reconcile_runs, lock_dispatcher)
 from src.service.dispatch_service import DispatchAdmission
@@ -163,7 +163,9 @@ async def serve():
     sessions = async_sessionmaker(engine)
     redis = Redis.from_url(settings.redis_url.get_secret_value(), socket_timeout=2, socket_connect_timeout=2)
     admission = DispatchAdmission(redis, settings)
+    from src.service.notification_service import notification_loop
     retention = asyncio.create_task(retention_loop(sessions))
+    notifications = asyncio.create_task(notification_loop(sessions))
     wake = asyncio.Event()
     listener = asyncio.create_task(listen_for_workflow(engine, wake))
     next_reconcile = 0
@@ -204,7 +206,8 @@ async def serve():
     finally:
         retention.cancel()
         listener.cancel()
-        await asyncio.gather(retention, listener, return_exceptions=True)
+        notifications.cancel()
+        await asyncio.gather(retention, listener, notifications, return_exceptions=True)
         await redis.aclose()
         await engine.dispose()
 

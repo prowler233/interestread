@@ -12,7 +12,7 @@ from sqlalchemy.dialects.postgresql import insert
 
 from src.db.database import ExecutionLost, fetch_page, guard, now
 from src.db.tables import processing_errors
-from src.tracing import current_span_id, log_event, trace
+from src.tracing import annotate_span, log_event, redact
 
 logger = logging.getLogger(__name__)
 
@@ -73,18 +73,17 @@ async def save_run_failure(sessions, run_id, version, error):
 
 def failure_context(run_id, error):
     """首次报告时记录时间和关联标识，补存时不重复发出错误事件。"""
-    stamp, span_id = now(), current_span_id(run_id)
+    stamp = now()
     stage = error.key if error.stage == "run" and error.key else error.stage
-    if span_id:
-        current = trace.get_current_span()
-        current.set_attribute("error.type", error.error_type)
-        current.set_status(trace.StatusCode.ERROR)
+    annotate_span(stage=stage, source_id=error.source_id, http_status=error.http_status,
+                  attempts=error.attempts, error_type=error.error_type, failed=True)
     reason = error.reason
     if error.source_id and not reason.startswith(f"来源 {error.source_id}"):
         # processing_errors 保持精简五字段，同时把来源写入可读原因，避免丢失来源。
         reason = f"来源 {error.source_id}：{reason}"
+    reason = redact(reason)[:300]
     log_event(logger, logging.WARNING, "pipeline.failure", run_id=run_id, stage=stage,
-              error_type=error.error_type, attempts=error.attempts, http_status=error.http_status)
+              source_id=error.source_id, error_type=error.error_type, attempts=error.attempts)
     return ErrorRead(run_id=run_id, stage=stage, error_type=error.error_type, reason=reason,
                      occurred_at=stamp)
 

@@ -19,7 +19,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from config.api_settings import APISettings
 from config.connect_settings import DatabaseSettings
 from src.db.database import initialize_database
-from src.router import account_router, router
+from src.api import router
 
 logger = logging.getLogger(__name__)
 configure_logging("api")
@@ -47,7 +47,6 @@ def create_app(*, session_factory=None, api_settings=None):
     app = FastAPI(title="InteretRead API", version="0.1.0", lifespan=lifespan,
                   description="按 task_type 选择固定采集流程或 Agent 调查分析，查询任务、资讯、历史及分析追踪。")
     app.include_router(router)
-    app.include_router(account_router)
 
     @app.middleware("http")
     async def request_timing(request: Request, call_next):

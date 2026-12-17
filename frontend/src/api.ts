@@ -8,11 +8,14 @@ export type Key = {
   updated_at: string;
 };
 export type Settings = {
+  preferences: { hybrid_threshold: number | null };
+  defaults: { hybrid_threshold: number };
   effective: {
     default_task_type: "agent" | "workflow";
     keyword: Workflow;
     source_ids: string[];
     notification_email: string | null;
+    hybrid_threshold: number;
   };
   devices: {
     id: string;
@@ -34,6 +37,8 @@ export type Settings = {
     enabled: boolean;
     authorized: boolean;
     unavailable_reason: string | null;
+    failure_reason?: string | null;
+    login_status?: string | null;
     available?: boolean;
   }[];
   server: {
@@ -171,7 +176,7 @@ export async function submit(path: string, body: object) {
   const run_id = pending.get(key) ?? crypto.randomUUID();
   pending.set(key, run_id);
   try {
-    const result = await api<{ run_id: string; event_id?: string }>(
+      const result = await api<{ run_id: string; event_id?: string; resolved_mode?: "agent" | "workflow" }>(
       path,
       "POST",
       { ...body, run_id },
@@ -203,14 +208,13 @@ export type Section = { id: string; title: string; keywords: string[] };
 export type Topic = { id: string; title: string; sections: Section[] };
 export type Workflow = {
   name: string;
-  threshold: number;
   topics: Topic[];
   include: string[];
   exclude: string[];
 };
 export function workflow(value?: Workflow): Workflow {
   return Object.assign(
-    { name: "Workflow", threshold: 0.48, topics: [], include: [], exclude: [] },
+    { name: "Workflow", topics: [], include: [], exclude: [] },
     value ? JSON.parse(JSON.stringify(value)) : {},
   );
 }

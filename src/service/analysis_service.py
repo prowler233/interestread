@@ -56,9 +56,12 @@ def build_analysis_hooks(limits):
 def build_analysis_tools(sessions, store=None):
     """在业务服务组装首批工具，循环本身不依赖资讯或事件业务。"""
     owner_id = store.owner_id if store else None
-    registries = (NewsTools(sessions, store if store and store.snapshot.get("collection") is not None else None,
+    registries = (NewsTools(sessions, store if store and (store.snapshot.get("collection") is not None
+                            or store.snapshot.get("investigation_scope")) else None,
                             owner_id=owner_id, search_protocol=store.snapshot.get(
-                                "news_search_protocol", "literal_v1") if store else "terms_v2"), EventTools(sessions, owner_id=owner_id))
+                                "news_search_protocol", "literal_v1") if store else "terms_v2"),)
+    if store is None or store.snapshot.get("tool_result_protocol") != "direct_v1":
+        registries = (*registries, EventTools(sessions, owner_id=owner_id))
     if store is not None and store.snapshot.get("collection") is not None:
         for registry in registries:
             for tool in registry.tools.values():
@@ -73,6 +76,9 @@ def build_analysis_tools(sessions, store=None):
         from src.tools.screening_tools import ScreeningTools
         registries = (*registries, ScreeningTools(store))
     tools = ToolRegistry(tool for registry in registries for tool in registry.tools.values())
+    if store is not None and store.snapshot.get("investigation_scope") == "library":
+        from src.service.investigation_policy import EXTERNAL_TOOLS
+        tools = ToolRegistry(tool for name, tool in tools.tools.items() if name not in EXTERNAL_TOOLS)
     for name in ("collect_news", "refresh_sources", "search_sources", "read_news", "fetch_news_content",
                  "search_news", "list_screening"):
         if name in tools.tools:
@@ -89,6 +95,15 @@ async def execute_analysis(sessions, run_id, snapshot, *, client=None, tools=Non
     async with maintain_run_lease(sessions, run_id, version) as check:
         with span("agent.execute"):
             await _execute_claimed_analysis(sessions, run_id, snapshot, version, check, client, tools, hooks)
+    if snapshot.get("event_id"):
+        from uuid import UUID
+        from sqlalchemy import update
+        from src.db.tables import events
+        async with sessions.begin() as session:
+            run = (await session.execute(select(processing_runs).where(processing_runs.c.id == run_id))).mappings().one_or_none()
+            if run and run["status"] in ("success", "partial"):
+                await session.execute(update(events).where(events.c.id == UUID(snapshot["event_id"]),
+                    events.c.owner_id == run["owner_id"]).values(updated_at=now()))
 
 
 async def _execute_claimed_analysis(sessions, run_id, snapshot, version, check, client, tools, hooks):
@@ -179,7 +194,7 @@ async def analysis_state(sessions, run_id, *, owner_id=None):
 
 async def analysis_result(sessions, run_id, *, run=None, owner_id=None):
     run = run or await require_run(sessions, run_id, owner_id=owner_id)
-    if run["status"] in ("queued", "running"):
+    if run["status"] in ("queued", "running", "paused"):
         raise RunResultUnavailable("分析尚未结束，请继续查询状态")
     state = await analysis_state(sessions, run_id, owner_id=owner_id)
     analysis = state["final_result"] if state and run["status"] in ("success", "partial") else None

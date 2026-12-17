@@ -16,7 +16,6 @@ from src.db.save_run_results import save_kept_batch
 from src.db.tables import collection_observations, news_items, user_devices
 from src.news.filter import FilterOutcome
 from src.news.parse import NewsItem
-from src.news.semantic import UserContentCache
 from src.service.run_service import begin_run, get_run_record, submit_run
 from src.worker import execute_run
 from test_accounts import AccountDatabaseFixture
@@ -46,9 +45,9 @@ class LocalStreamingFixture(AccountDatabaseFixture):
                 RAJSource(id="other", name="Other", url="https://other.example/feed", limit=100),
             ]),
             interval=0, timeout=10, local_collect_timeout=10, local_fetch_timeout=10,
-            user_content_cache_ttl=120, history_min_content_chars=1,
+            user_content_cache_ttl=120,
         )
-        self.enterContext(patch("src.service.extraction_service.CrawlSettings.load", return_value=self.crawl))
+        self.enterContext(patch("src.service.workflow.pipeline.CrawlSettings.load", return_value=self.crawl))
         self.fetch_url_calls = []
         self.http_jobs = []
         self.stop_device = asyncio.Event()
@@ -143,50 +142,6 @@ class LocalStreamingFixture(AccountDatabaseFixture):
 
 
 class LocalStreamingTests(LocalStreamingFixture):
-    async def test_same_source_slow_body_does_not_hold_up_commit_or_progress(self):
-        from src.service.run_service import workflow_progress
-        release = asyncio.Event()
-        waiting = asyncio.Event()
-
-        async def collect(_):
-            return [{"title": "KEEP", "url": f"https://news.example/{name}"}
-                    for name in ("slow", "fast")]
-
-        async def fetch(url):
-            if url.endswith("slow"):
-                waiting.set()
-                await release.wait()
-            return {"title": "KEEP", "url": url, "content": "KEEP body"}
-
-        run = await self.create_workflow({"include": ["KEEP"], "exclude": []})
-        task = asyncio.create_task(self.execute_with_device(run, collect, fetch))
-        try:
-            await asyncio.wait_for(waiting.wait(), 5)
-
-            async def committed():
-                data = await workflow_progress(self.sessions, self.owner)
-                return data["active"][str(run)]["stored"] == 1
-
-            await self.wait_for(committed, timeout=6)
-            self.assertFalse(task.done())
-            current = (await workflow_progress(self.sessions, self.owner))["active"][str(run)]
-            self.assertEqual((current["collected"], current["resolved"], current["filtered"]), (2, 1, 1))
-            from src.router import stream_workflow_progress
-            from unittest.mock import AsyncMock, Mock
-            request = Mock(is_disconnected=AsyncMock(return_value=False))
-            request.app.state.sessions = self.sessions
-            request.state.owner_id = self.owner
-            response = await stream_workflow_progress(request)
-            self.assertEqual(response.media_type, "text/event-stream")
-            frame = await anext(response.body_iterator)
-            await response.body_iterator.aclose()
-            self.assertEqual(json.loads(frame.removeprefix("data: "))["active"][str(run)]["stored"], 1)
-            self.assertNotIn(str(run), (await workflow_progress(self.sessions, None))["active"])
-        finally:
-            release.set()
-            await task
-        self.assertNotIn(str(run), (await workflow_progress(self.sessions, self.owner))["active"])
-
     async def test_large_selection_and_device_state(self):
         ids = [f"feed-{i}" for i in range(251)]
         response = await self.client.put("/api/me/preferences", headers=self.web_headers,
@@ -245,6 +200,18 @@ class LocalStreamingTests(LocalStreamingFixture):
             self.assertEqual(mid_obs[0]["source_id"], "wire")
             self.assertIn("wire-keep", mid_news[0]["normalized_url"])
             self.assertNotIn("drop wire", [row["title"] for row in mid_news])
+            from src.service.run_service import workflow_progress
+            from src.api.tasks import stream_workflow_progress
+            from unittest.mock import AsyncMock, Mock
+            request = Mock(is_disconnected=AsyncMock(return_value=False))
+            request.app.state.sessions = self.sessions
+            request.state.owner_id = self.owner
+            response = await stream_workflow_progress(request)
+            self.assertEqual(response.media_type, "text/event-stream")
+            frame = await anext(response.body_iterator)
+            await response.body_iterator.aclose()
+            self.assertEqual(json.loads(frame.removeprefix("data: "))["active"][str(run)]["stored"], 1)
+            self.assertNotIn(str(run), (await workflow_progress(self.sessions, None))["active"])
         finally:
             release_other.set()
             await task
@@ -259,7 +226,7 @@ class LocalStreamingTests(LocalStreamingFixture):
         self.assertEqual(len(observations), 2)
         self.assertEqual({o["filter_status"] for o in observations}, {"kept"})
         self.assertEqual({n["title"] for n in news}, {"KEEP wire", "other KEEP"})
-        self.assertNotIn("drop raw body must not be stored", [n["content"] for n in news])
+        self.assertTrue(all("content" not in n for n in news))
         summary = row["summary"]
         self.assertEqual(summary["filter"]["kept"], 2)
         self.assertEqual(summary["filter"]["excluded"], 1)
@@ -272,74 +239,7 @@ class LocalStreamingTests(LocalStreamingFixture):
         self.assertIn("KEEP wire", report.text)
         self.assertNotIn("drop wire", report.text)
 
-    async def test_pg_history_reused_and_redis_backfilled_before_local_url_fetch_for_semantic_refilter(self):
-        history_url = "https://news.example/history-article"
-        topic = {"threshold": 0.48, "name": "历史主题", "exclude": [], "topics": [{
-            "id": str(uuid4()), "title": "主题A",
-            "sections": [{"id": str(uuid4()), "title": "小标题", "keywords": ["KEEP"]}],
-        }]}
-
-        async def seed_http(descriptor):
-            return [{"title": "历史文章", "url": history_url,
-                     "content": "历史完整正文 KEEP 内容"}]
-        run1 = await self.create_workflow({"include": ["KEEP"], "exclude": []})
-        await self.execute_with_device(run1, seed_http)
-        async with self.sessions() as session:
-            news = (await session.execute(select(news_items).where(
-                news_items.c.owner_id == self.owner))).mappings().one()
-            news_id = news["id"]
-            self.assertIn("历史完整正文", news["content"])
-
-        async def empty_http(descriptor):
-            return [{"title": "新标题", "url": history_url, "content": ""}]
-        async def unrelated_url(url):
-            return {"title": "新标题", "url": url, "content": "无关的新获取正文"}
-        before_calls = len(self.fetch_url_calls)
-        self.fetch_url_calls.clear()
-        fetched_pages = []
-
-        def fake_rank(items, owner, run_id, groups, threshold, excludes=(), *, require_body=False,
-                      details=False, topic_groups=None, **kwargs):
-            section = next(iter(groups))
-            results, detail_rows = [], []
-            for item in items:
-                # 历史正文含 KEEP 才会通过；若错误地重新抓取无关正文则被过滤。
-                hit = "KEEP" in item.content
-                results.append((item, [section] if hit else [], item.content, 0.9 if hit else 0.1))
-                detail_rows.append({"duplicate": False, "missing_body": not item.content.strip(),
-                                    "exclude_hit": False})
-            return (results, detail_rows) if details else results
-
-        with patch("src.news.semantic.rank", side_effect=fake_rank):
-            run2 = await self.create_workflow(topic)
-            await self.execute_with_device(run2, empty_http, unrelated_url)
-        self.assertEqual(self.fetch_url_calls, [], "PG 历史完整正文复用时不应再请求本机 URL 读取")
-        row = await get_run_record(self.sessions, run2, owner_id=self.owner)
-        self.assertEqual(row["status"], "success", row.get("summary"))
-        async with self.sessions() as session:
-            news = (await session.execute(select(news_items).where(
-                news_items.c.owner_id == self.owner))).mappings().one()
-            observations = (await session.execute(select(collection_observations).where(
-                collection_observations.c.run_id == run2))).mappings().all()
-        self.assertEqual(news["id"], news_id)
-        self.assertEqual(len(observations), 1)
-        self.assertEqual(observations[0]["filter_status"], "kept")
-        self.assertIn("历史完整正文 KEEP", news["content"])
-        self.assertEqual(news["title"], "新标题")
-        cache = UserContentCache()
-        try:
-            page = await cache.get(self.owner, history_url)
-        finally:
-            await cache.close()
-        self.assertIsNotNone(page)
-        self.assertIn("历史完整正文 KEEP", page["content"])
-        report = await self.client.get(f"/api/runs/{run2}/report", headers=self.web_headers)
-        self.assertEqual(report.status_code, 200, report.text)
-        self.assertIn("新标题", report.text)
-        self.assertIn("主题A", report.text)
-        self.assertIn("小标题", report.text)
-
-    async def test_excluded_round_does_not_change_history_and_other_owner_history_is_not_reused(self):
+    async def test_excluded_round_does_not_change_history(self):
         url = "https://news.example/keep-history"
         async def keep_http(descriptor):
             return [{"title": "历史 KEEP 标题", "url": url, "content": "历史 KEEP 正文"}]
@@ -358,66 +258,13 @@ class LocalStreamingTests(LocalStreamingFixture):
             run2_obs = (await session.execute(select(collection_observations).where(
                 collection_observations.c.run_id == run2))).mappings().all()
         self.assertEqual(after["id"], before["id"])
-        self.assertEqual(after["content"], before["content"])
+        self.assertEqual(after["source_excerpt"], before["source_excerpt"])
         self.assertEqual(after["filter_status"], "kept")
         self.assertEqual(run2_obs, [])
         report = await self.client.get(f"/api/runs/{run2}/report", headers=self.web_headers)
         self.assertEqual(report.status_code, 200, report.text)
         self.assertNotIn("历史 KEEP 标题", report.text)
         self.assertEqual(self.fetch_url_calls, [])
-
-        # 另一个用户有相同 URL 的历史正文也不能被 Alice 复用。
-        bob = await self.register("bob")
-        bob_id = UUID(bob["id"])
-        other_url = "https://news.example/bob-only"
-        bob_headers = self.headers(await self.login("bob"))
-        bob_device = (await self.client.post("/api/me/devices", headers=bob_headers,
-                                             json={"name": "Bob PC"})).json()
-        bob_auth = self.headers(bob_device["token"])
-        await self.client.post("/api/device/exchange", headers=bob_auth,
-            json={"capabilities": ["fetch_url", "http_collect"],
-                  "login_status": {"fetch_url": "public", "http_collect": "public"}})
-        await self.client.put(f"/api/me/devices/{bob_device['id']}", headers=bob_headers,
-                              json={"authorized": ["fetch_url", "http_collect"]})
-        # 直接用 Bob 的第一次本机采集写入历史正文。
-        alice_auth = self.device_headers
-        self.device_headers = bob_auth
-        # create_workflow 用 Alice 的 headers，这里直接为 Bob 建任务。
-        response = await self.client.post("/api/runs", headers=bob_headers,
-            json={"task_type": "workflow", "source_ids": ["wire"],
-                  "keyword": {"include": ["BOB"], "exclude": []}})
-        run_bob = UUID(response.json()["run_id"])
-        await self.execute_with_device(run_bob, lambda descriptor: asyncio.sleep(0, result=[
-            {"title": "BOB 历史", "url": other_url, "content": "BOB KEEP 专属正文"}]))
-        self.device_headers = alice_auth
-        run_alice = await self.create_workflow({"threshold": 0.48, "name": "T", "exclude": [],
-            "topics": [{"id": str(uuid4()), "title": "主题", "sections": [
-                {"id": str(uuid4()), "title": "节", "keywords": ["KEEP"]}]}]})
-        def fake_rank(items, owner, run_id, groups, threshold, excludes=(), *, require_body=False,
-                      details=False, topic_groups=None, **kwargs):
-            section = next(iter(groups))
-            result, detail = [], []
-            for item in items:
-                hit = "ALICE" in item.content
-                result.append((item, [section] if hit else [], item.content, 0.8 if hit else 0.1))
-                detail.append({"duplicate": False, "missing_body": not item.content.strip(),
-                               "exclude_hit": False})
-            return (result, detail) if details else result
-        with patch("src.news.semantic.rank", side_effect=fake_rank):
-            await self.execute_with_device(
-                run_alice,
-                lambda descriptor: asyncio.sleep(0, result=[
-                    {"title": "Alice 新标题", "url": other_url, "content": ""}]),
-                lambda url: asyncio.sleep(0, result={"title": "Alice 新标题", "url": url,
-                                                      "content": "ALICE KEEP 本机正文"}),
-            )
-        self.assertEqual(len(self.fetch_url_calls), 1, "不能复用 Bob 的历史正文，应本机重新读取")
-        async with self.sessions() as session:
-            alice_news = (await session.execute(select(news_items).where(
-                news_items.c.owner_id == self.owner,
-                news_items.c.normalized_url == other_url))).mappings().one()
-        self.assertIn("ALICE KEEP", alice_news["content"])
-        self.assertNotIn("BOB", alice_news["content"])
 
     async def test_device_offline_fails_explicitly_without_server_collection_or_url_fallback(self):
         async with self.sessions.begin() as session:

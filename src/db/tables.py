@@ -4,8 +4,8 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import (
-    Table, Column, CheckConstraint, Computed, DateTime, ForeignKey, Index, Integer,
-    Text, UniqueConstraint, Uuid, text, func,
+    Table, Column, CheckConstraint, DateTime, ForeignKey, Index, Integer,
+    Text, String, UniqueConstraint, Uuid, text, func, BigInteger,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -111,21 +111,16 @@ class NewsItem(Base):
     normalized_url: Mapped[str] = mapped_column(Text, nullable=False)
     channel: Mapped[str] = mapped_column(Text, nullable=False)
     source_id: Mapped[str] = mapped_column(Text, nullable=False)
-    source_item_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     source_excerpt: Mapped[str] = mapped_column(Text, nullable=False)
-    content: Mapped[str] = mapped_column(Text, nullable=False)
-    content_length: Mapped[int] = mapped_column(Integer, Computed('char_length(content)', persisted=True), nullable=False)
-    author: Mapped[str | None] = mapped_column(Text, nullable=True)
+    simhash: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    source_details: Mapped[Any] = mapped_column(JSONB, nullable=False, server_default='{}')
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    rank: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    source_position: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    source_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    version_summary: Mapped[str] = mapped_column(Text, nullable=False, server_default='')
     filter_status: Mapped[str] = mapped_column(Text, nullable=False)
     filter_reason: Mapped[str] = mapped_column(Text, nullable=False)
     tags: Mapped[Any] = mapped_column(JSONB, nullable=False)
     ai_summary: Mapped[str | None] = mapped_column(Text, nullable=True)
-    last_run_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('processing_runs.id'), nullable=False)
+    last_run_id: Mapped[UUID | None] = mapped_column(
+        Uuid, ForeignKey('processing_runs.id', ondelete='SET NULL'), nullable=True)
     first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     purged_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -133,6 +128,7 @@ class NewsItem(Base):
     __table_args__ = (
         CheckConstraint("filter_status IN ('kept','excluded','insufficient','failed')", name='ck_news_filter_status'),
         Index('ix_news_items_last_seen_at', 'last_seen_at'),
+        Index('ix_news_items_owner_last_seen', 'owner_id', 'last_seen_at'),
         Index('ix_news_items_filter_published', 'filter_status', 'published_at'),
         Index('uq_news_items_owner_normalized_url', 'owner_id', 'normalized_url', unique=True,
               postgresql_where=text('owner_id IS NOT NULL')),
@@ -155,9 +151,7 @@ class CollectionObservation(Base):
     news_item_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('news_items.id'), nullable=False)
     channel: Mapped[str] = mapped_column(Text, nullable=False)
     source_id: Mapped[str] = mapped_column(Text, nullable=False)
-    source_item_id: Mapped[str | None] = mapped_column(Text, nullable=True)
-    rank: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    source_position: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    source_details: Mapped[Any] = mapped_column(JSONB, nullable=False, server_default='{}')
     filter_status: Mapped[str] = mapped_column(Text, nullable=False)
     filter_reason: Mapped[str] = mapped_column(Text, nullable=False)
     tags: Mapped[Any] = mapped_column(JSONB, nullable=False)
@@ -182,21 +176,14 @@ FIELD_COMMENTS = {'news_items': {'id': '用户范围内按规范化 URL 生成 U
                 'normalized_url': '统一规范化后的 URL：去 fragment 和追踪参数，保留路径大小写与业务参数；与归属共同确定身份。',
                 'channel': '最近一次观察的采集渠道：newsnow、feed 或 opencli。',
                 'source_id': '最近一次观察的配置来源 ID；不是资讯唯一身份。',
-                'source_item_id': '最近一次观察时来源提供的原始 ID，没有则为空。',
                 'source_excerpt': '来源提供的最新非空摘要或描述；不是 AI 摘要。',
-                'content': '来源提供的最新非空正文；不保证全文，不保存逐轮旧正文。',
-                'content_length': '当前正文字符数，由数据库自动计算；0 表示未取得正文，不代表采集失败。',
-                'author': '最新非空作者信息。',
+                'simhash': '标题+描述生成的 64 位 SimHash（16 位十六进制），用于近期近似去重；不存正文。',
                 'published_at': '来源提供的最新非空发布时间；未知为空，不使用采集时间代填。',
-                'rank': '最近一次观察的来源内部排名；不能直接当作全网热度。',
-                'source_position': '最近一次观察在来源原始列表中的位置，从 1 开始；不是热度排名。',
-                'source_updated_at': '来源声明的最新非空更新时间；未知为空，不等于本站采集时间。',
-                'version_summary': '来源提供的最新非空版本或更新说明，非本站推断。',
                 'filter_status': '最近一次观察的筛选结果：kept 保留、excluded 排除、insufficient 信息不足、failed 筛选失败。',
                 'filter_reason': '最近一次筛选判断的原因；执行错误的完整原因见 processing_errors。',
-                'tags': '最近一次筛选返回的标签；关键词筛选通常为空。',
+                'tags': '累计命中的分类；同一资讯可属于多个分类，每轮分类保留在采集观察中。',
                 'ai_summary': '最近一次筛选返回的 AI 摘要；未使用 AI 或未保留时可为空。',
-                'last_run_id': '提供最近一次观察的运行 ID；正文等非空信息可能沿用更早来源。',
+                'last_run_id': '提供最近一次筛选结果的运行 ID；非空来源详情可能沿用更早来源。',
                 'first_seen_at': '本站最早成功解析到该资讯的时间；既有无观察时间的数据沿用原记录时间。',
                 'last_seen_at': '本站最近成功解析到该资讯的时间，不是最终入库时间。'},
  'collection_observations': {'run_id': '所属采集处理运行 ID。',
@@ -206,9 +193,6 @@ FIELD_COMMENTS = {'news_items': {'id': '用户范围内按规范化 URL 生成 U
                              'news_item_id': '关联完整资讯主表的身份 ID。',
                              'channel': '本次观察的采集渠道。',
                              'source_id': '本次观察的配置来源 ID。',
-                             'source_item_id': '本次来源提供的原始条目 ID，没有则为空。',
-                             'rank': '本次来源内部排名，未知为空；跨来源排名不直接比较。',
-                             'source_position': '本次在来源原始列表中的位置，从 1 开始；不是排名。',
                              'filter_status': '本次筛选结果，和主表的当前结果可以不同；只保存通过筛选的资讯。',
                              'filter_reason': '本次筛选判断的原因。',
                              'tags': '本次筛选返回的标签。',
@@ -216,6 +200,7 @@ FIELD_COMMENTS = {'news_items': {'id': '用户范围内按规范化 URL 生成 U
 for table in (news_items, collection_observations):
     for name, description in FIELD_COMMENTS[table.name].items():
         table.c[name].comment = description
+    table.c.source_details.comment = '可选来源信息，仅保存实际提供的值；作者、排名、来源条目 ID 或版本说明。'
 
 
 class ProcessingRun(Base):
@@ -235,7 +220,7 @@ class ProcessingRun(Base):
     source_failures: Mapped[Any] = mapped_column(JSONB, nullable=False, server_default='[]')
 
     __table_args__ = (
-        CheckConstraint("status IN ('queued','running','success','partial','failed','cancelled')", name='ck_processing_run_status'),
+        CheckConstraint("status IN ('queued','running','paused','success','partial','failed','cancelled')", name='ck_processing_run_status'),
     )
 
 
@@ -253,6 +238,20 @@ class ReportReview(Base):
 
 
 report_reviews = ReportReview.__table__
+
+
+class ReportArchive(Base):
+    """任务删除前冻结的报告 HTML；任务可移除而报告仍按原任务 ID 读取。"""
+    __tablename__ = 'report_archives'
+
+    run_id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, nullable=False)
+    owner_id: Mapped[UUID | None] = mapped_column(
+        Uuid, ForeignKey('users.id', ondelete='CASCADE'), nullable=True, index=True)
+    html: Mapped[str] = mapped_column(Text, nullable=False)
+    generated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+report_archives = ReportArchive.__table__
 
 
 class ProcessingError(Base):
@@ -289,7 +288,8 @@ class EventNews(Base):
     event_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('events.id'), primary_key=True, nullable=False)
     news_item_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('news_items.id'), primary_key=True, nullable=False)
     fingerprint: Mapped[str] = mapped_column(Text, primary_key=True, nullable=False)
-    run_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('processing_runs.id'), nullable=False)
+    run_id: Mapped[UUID | None] = mapped_column(
+        Uuid, ForeignKey('processing_runs.id', ondelete='SET NULL'), nullable=True)
     analyzed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     evidence: Mapped[Any] = mapped_column(JSONB, nullable=False)
     decision: Mapped[Any] = mapped_column(JSONB, nullable=False)
@@ -318,6 +318,16 @@ class TaskOutbox(Base):
 task_outbox = TaskOutbox.__table__
 
 
+run_notification_outbox = Table(
+    "run_notification_outbox", metadata,
+    Column("run_id", Uuid, ForeignKey("processing_runs.id", ondelete="CASCADE"), primary_key=True),
+    Column("execution_version", Integer, primary_key=True),
+    Column("status", Text, nullable=False),
+    Column("available_at", DateTime(timezone=True), nullable=False, index=True),
+    Column("attempts", Integer, nullable=False, server_default="0"),
+)
+
+
 class AnalysisSession(Base):
     __tablename__ = 'analysis_sessions'
 
@@ -339,7 +349,7 @@ class AnalysisSession(Base):
     plan_state: Mapped[Any | None] = mapped_column(JSONB, nullable=True)
 
     __table_args__ = (
-        CheckConstraint("status IN ('running','success','partial','failed','cancelled')", name='ck_analysis_status'),
+        CheckConstraint("status IN ('running','paused','success','partial','failed','cancelled')", name='ck_analysis_status'),
     )
 
 
@@ -440,9 +450,23 @@ user_devices = Table("user_devices", metadata,
     Column("name", Text, nullable=False), Column("digest", Text, unique=True, nullable=False),
     Column("capabilities", JSONB, nullable=False), Column("authorized", JSONB, nullable=False),
     Column("login_status", JSONB, nullable=False, server_default="{}"),
+    Column("connection_diagnostics", JSONB, nullable=False, server_default="{}"),
     Column("checked_at", DateTime(timezone=True)),
     Column("seen_at", DateTime(timezone=True)),
     UniqueConstraint("user_id", "client_id", name="uq_user_devices_user_client"))
+
+device_connection_events = Table("device_connection_events", metadata,
+    Column("device_id", Uuid, ForeignKey("user_devices.id", ondelete="CASCADE"), primary_key=True),
+    Column("event_id", Uuid, primary_key=True),
+    Column("reason", Text, nullable=False),
+    Column("first_at", DateTime(timezone=True), nullable=False),
+    Column("last_at", DateTime(timezone=True), nullable=False),
+    Column("attempts", Integer, nullable=False),
+    Column("http_status", Integer),
+    Column("exit_code", BigInteger),
+    Column("received_at", DateTime(timezone=True), nullable=False),
+    Index("ix_device_connection_events_last_at", "device_id", "last_at"))
+
 
 device_pairings = Table("device_pairings", metadata,
     Column("id", Uuid, primary_key=True),

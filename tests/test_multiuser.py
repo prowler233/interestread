@@ -21,8 +21,6 @@ from src.db.analysis_store import AnalysisStore
 from src.db.database import ExecutionLost, now
 from src.db.save_run_results import save_collected_news
 from src.db.tables import processing_runs, task_outbox
-from src.event_client import EventClient
-from src.schemas import TrackInvestigation
 from src.news.enrich import item_identity
 from src.news.filter import FilterOutcome, load_filter_settings
 from src.news.parse import NewsItem
@@ -55,11 +53,11 @@ class MultiUserTests(AccountDatabaseFixture):
                 site="reddit", command="search", args=["{query}"], fields={"title": "title", "url": "url"})]),
             RAJ=RAJSettings(feeds=[RAJSource(id="wire", name="Wire", url="https://wire.example/feed"),
                                   RAJSource(id="other", name="Other", url="https://other.example/feed")]))
-        self.enterContext(patch("src.service.extraction_service.CrawlSettings.load", return_value=self.crawl))
+        self.enterContext(patch("src.service.workflow.pipeline.CrawlSettings.load", return_value=self.crawl))
         for headers in (self.ah, self.bh):
             await self.client.put("/api/me/preferences", headers=headers,
                 json={"default_task_type": "workflow", "source_ids": ["wire", "other"], "keyword": {"include": [], "exclude": []}})
-        self.enterContext(patch("src.service.extraction_service.load_filter_settings",
+        self.enterContext(patch("src.service.workflow.pipeline.load_filter_settings",
                                 side_effect=lambda **kw: load_filter_settings(self.filter_path, **kw)))
 
     async def new_run(self, headers=None, **body):
@@ -184,38 +182,6 @@ class MultiUserTests(AccountDatabaseFixture):
         await execute_analysis(self.sessions,run,snapshot,client=model)
         self.assertEqual((await require_run(self.sessions,run,owner_id=owner))["status"],"success")
         return run
-
-    async def test_event_client_retries_after_commit_once_per_action(self):
-        self.settings.active_runs = 4
-        news_id, *_ = await self.seed(self.aid)
-        origin = await self.investigation(self.aid,news_id)
-        submitted = []
-
-        async def deliver(request):
-            response = await self.client.post(request.url.path,content=request.content,
-                headers={**self.ah,"Content-Type":"application/json"})
-            self.assertIn(response.status_code,(201,202),response.text)
-            submitted.append(response.json().get("run_id") or response.json()["event_id"])
-            if len(submitted)==1:
-                raise httpx.ReadTimeout("提交成功后响应丢失",request=request)
-            if len(submitted)==3:
-                return httpx.Response(504)
-            return httpx.Response(response.status_code,json=response.json())
-
-        with patch("config.agent_settings.load_agent_snapshot",side_effect=lambda q:{"question":q}):
-            async with httpx.AsyncClient(base_url="http://test",transport=httpx.MockTransport(deliver)) as http:
-                client = EventClient(http)
-                created = await client.create(TrackInvestigation(investigation_id=origin))
-                event_id = UUID(created["event_id"])
-                refreshed = await client.refresh(event_id)
-                await client.refresh(event_id,run_id=UUID(refreshed["run_id"]))
-        self.assertEqual(submitted,[str(event_id)]*2+[refreshed["run_id"]]*3)
-        row = await require_run(self.sessions,UUID(refreshed["run_id"]),owner_id=self.aid)
-        self.assertEqual(row["config_snapshot"]["tracking"]["previous"],str(origin))
-        self.assertIn(str(news_id),row["config_snapshot"]["analysis"]["question"])
-        async with self.sessions() as session:
-            self.assertEqual(await session.scalar(select(func.count()).select_from(task_outbox).where(
-                task_outbox.c.run_id==row["id"])),1)
 
     async def test_user_limits_are_atomic_and_idempotent(self):
         self.settings.active_runs = self.settings.daily_runs = 1

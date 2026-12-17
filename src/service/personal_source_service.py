@@ -23,12 +23,19 @@ def is_platform_capability(capability):
 
 
 def usable_keys(device):
-    """掉线、旧客户端和过期状态均不能继续放行，保留用户原授权以便重新登录。"""
+    """允许当前可用的登录或访客命令；明确要求登录的命令等下次检查。"""
     if (not device["seen_at"] or device["seen_at"] < now() - timedelta(minutes=2)
             or not device["checked_at"] or device["checked_at"] < now() - timedelta(minutes=4)):
         return set()
-    return {key for key in device["capabilities"]
-            if device["login_status"].get(key) in ("logged_in", "public")}
+    statuses = device["login_status"]
+    browser_ready = statuses.get("_bridge") not in ("disconnected", "missing", "error")
+    diagnostics = (device.get("connection_diagnostics") or {}).get("current", {})
+    return {
+        key for key in device["capabilities"]
+        if diagnostics.get(key) != "login_required"
+        and (statuses.get(key) == "public" or (
+            browser_ready and statuses.get(key) in ("logged_in", "not_logged_in")))
+    }
 
 
 def device_source(device, capability):
@@ -44,19 +51,22 @@ async def directory(sessions, owner):
         feeds = (await session.execute(select(user_feeds).where(user_feeds.c.user_id == owner)
             .order_by(user_feeds.c.verified_at))).mappings().all()
         devices = (await session.execute(select(user_devices.c.id, user_devices.c.name, user_devices.c.seen_at,
-            user_devices.c.login_status, user_devices.c.checked_at,
+            user_devices.c.login_status, user_devices.c.checked_at, user_devices.c.connection_diagnostics,
             user_devices.c.capabilities, user_devices.c.authorized).where(user_devices.c.user_id == owner)
             .order_by(user_devices.c.id))).mappings().all()
     return feeds, devices
 
 
-def merge_directory(crawl, personal):
+def merge_directory(crawl, personal, *, include_unavailable_devices=False):
     if personal is None:
         return crawl
     feeds, devices = personal
     added = [RAJSource(id="feed-usr-" + row["id"].hex, name=row["name"], url=row["url"]) for row in feeds]
-    platforms = [device_source(device, key) for device in devices for valid in [usable_keys(device)]
-                 for key in device["authorized"] if key in valid and is_platform_capability(key)]
+    platforms = []
+    for device in devices:
+        allowed = set(device["capabilities"]) if include_unavailable_devices else usable_keys(device)
+        platforms.extend(device_source(device, key) for key in device["authorized"]
+                         if key in allowed and is_platform_capability(key))
     merged = crawl.model_copy(update={
         "RAJ": crawl.RAJ.model_copy(update={"feeds": [*crawl.RAJ.feeds, *added]}),
         "platforms": crawl.platforms.model_copy(update={"sources": platforms, "web_read_hosts": []})})

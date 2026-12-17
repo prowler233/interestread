@@ -19,7 +19,7 @@ from src.db.database import ExecutionLost, guard, now
 from src.db.analysis_store import AnalysisStore
 from src.db.tables import metadata, processing_runs, processing_errors, task_outbox
 from src.service.dispatch_service import DispatchAdmission, DispatchDecision
-from src.service.run_service import begin_run, cancel_run, heartbeat, reconcile_runs, resume_run, submit_run
+from src.service.run_service import begin_run, cancel_run, heartbeat, pause_run, reconcile_runs, resume_run, submit_run
 from src.worker import dispatch_one, execute_run
 
 
@@ -95,6 +95,37 @@ class DispatchPostgresTests(unittest.IsolatedAsyncioTestCase):
             return (await session.execute(select(processing_runs).where(
                 processing_runs.c.id == run_id))).mappings().one()
 
+    async def test_analysis_can_resume_after_long_pause_without_using_retry_budget(self):
+        snapshot = {
+            "execution": {"resolved_mode": "agent"},
+            "analysis": {"question": "核实事件", "limits": {
+                "deadline_seconds": 180, "trace_retention_days": 1, "max_resumes": 0}},
+        }
+        run_id = await submit_run(self.sessions, snapshot)
+        version, _ = await begin_run(self.sessions, run_id, snapshot)
+        store = AnalysisStore(self.sessions, run_id, version, snapshot["analysis"])
+        await store.open()
+        self.assertEqual((await pause_run(self.sessions, run_id))["status"], "paused")
+        self.assertEqual((await store.state())["status"], "paused")
+        with self.assertRaises(ExecutionLost):
+            await heartbeat(self.sessions, run_id, version)
+        old_pause = now() - timedelta(hours=2)
+        from src.db.tables import analysis_sessions
+        async with self.sessions.begin() as session:
+            await session.execute(update(processing_runs).where(processing_runs.c.id == run_id)
+                                  .values(lease_expires_at=old_pause))
+            await session.execute(update(analysis_sessions).where(analysis_sessions.c.run_id == run_id)
+                                  .values(deadline_at=old_pause + timedelta(seconds=90)))
+
+        self.assertEqual(await resume_run(self.sessions, run_id), "queued")
+        new_version, _ = await begin_run(self.sessions, run_id, snapshot)
+        recovered = AnalysisStore(self.sessions, run_id, new_version, snapshot["analysis"])
+        await recovered.open()
+        state = await recovered.state()
+        self.assertEqual(state["resume_count"], 0)
+        self.assertGreater(state["deadline_at"], now() + timedelta(seconds=85))
+        self.assertEqual(state["status"], "running")
+
     async def test_analysis_renews_during_setup_and_failure_write(self):
         from src.service.analysis_service import execute_analysis
         from src.service.run_service import mark_terminated
@@ -124,7 +155,7 @@ class DispatchPostgresTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.run_row(run_id))["status"], "failed")
 
     async def test_workflow_heartbeat_failure_during_owner_lookup_is_recoverable(self):
-        from src.service.extraction_service import run_pipeline
+        from src.service.workflow.pipeline import run_pipeline
         run_id = await submit_run(self.sessions, {})
 
         async def delayed_lookup(*args):
@@ -132,9 +163,9 @@ class DispatchPostgresTests(unittest.IsolatedAsyncioTestCase):
 
         with (patch("src.service.run_service.HEARTBEAT_SECONDS", 0.05),
               patch("src.service.run_service.heartbeat", side_effect=ConnectionError),
-              patch("src.service.extraction_service.CrawlSettings.load", return_value=object()),
-              patch("src.service.extraction_service.restore_settings", return_value=(None, None)),
-              patch("src.service.extraction_service.get_run_execution", delayed_lookup)):
+              patch("src.service.workflow.pipeline.CrawlSettings.load", return_value=object()),
+              patch("src.service.workflow.pipeline.restore_settings", return_value=(None, None)),
+              patch("src.service.workflow.pipeline.get_run_execution", delayed_lookup)):
             with self.assertRaises(ExecutionLost):
                 await run_pipeline(session_factory=self.sessions, run_id=run_id, prepared_snapshot={})
         self.assertEqual((await self.run_row(run_id))["status"], "running")

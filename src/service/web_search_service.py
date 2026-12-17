@@ -106,11 +106,9 @@ class ProviderWebSearch:
             if identity not in seen:
                 seen.add(identity)
                 items.append(item)
-        from src.news.semantic import candidates
-        items, excerpts = await candidates(store,items,args.query)
         output = {"provider": "deepseek", "retrieval_scope": "public_web", "query": args.query, "items": [{
             "news_item_id": str(item_identity(item, store.owner_id)), "url": str(item.url), "title": item.title[:1000],
-            "source_excerpt": item.source_excerpt[:1000], "content": excerpts.get(str(item.url),item.content[:3000]) if item.content else "", "source_id": item.source,
+            "source_excerpt": item.source_excerpt[:1000], "content": item.content[:3000], "source_id": item.source,
             "channel": item.channel, "published_at": item.published_at.isoformat() if item.published_at else None,
             **({} if store.snapshot.get("content_output_protocol") == "content_only_v1"
                else {"content_available": bool(item.content)})} for item in items],

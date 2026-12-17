@@ -14,7 +14,7 @@ from typing import Literal
 from urllib.parse import quote, unquote_plus, urljoin, urlsplit, urlunsplit
 
 import feedparser
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, HttpUrl, ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, HttpUrl, ValidationError, model_validator
 
 from config.crawl_settings import NewsNowSource, PlatformSource, RAJSource, Source
 
@@ -29,6 +29,16 @@ class OpenCliError(SourceError):
 
 class OpenCliAuthError(OpenCliError):
     """OpenCLI 未登录或登录态失效。"""
+
+
+class OpenCliCommandUnavailable(OpenCliError):
+    """当前命令或输出格式不可用，继续换关键词也无法运行。"""
+
+
+def opencli_auth_failure(detail):
+    return bool(re.search(
+        r"(?i)(not logged|未登录|请先登录|login required|sign in|unauthori[sz]ed|"
+        r"\b401\b|auth.*(?:fail|expire)|登录.*(?:失效|过期))", detail))
 
 
 logger = logging.getLogger(__name__)
@@ -97,11 +107,21 @@ class ParseStats(BaseModel):
 
 
 class NewsItem(BaseModel):
+    @model_validator(mode="before")
+    @classmethod
+    def unpack_source_details(cls, value):
+        if hasattr(value, "get") and value.get("source_details"):
+            return {**dict(value), **value["source_details"]}
+        return value
+
     channel: Channel
     source: str
     title: str = Field(min_length=1)
     url: HttpUrl
     source_item_id: str | None = None
+    # Server-attached query provenance; device payloads cannot set these fields.
+    search_query: str | None = None
+    search_tags: list[str] = Field(default_factory=list)
     source_excerpt: str = ""
     content: str = ""
     author: str | None = None
@@ -317,7 +337,7 @@ def parse_opencli(source: PlatformSource, payload, *, stats: ParseStats | None =
                 detail = json.dumps(payload, ensure_ascii=False).casefold()
             except (TypeError, ValueError):
                 detail = ""
-        if re.search(r"not logged|未登录|请先登录|login|unauthori[sz]ed|forbidden|401|403|登录.*(?:失效|过期)", detail):
+        if opencli_auth_failure(detail):
             raise OpenCliAuthError("OpenCLI 未登录或登录已失效")
         raise SourceError("OpenCLI 未返回成功状态和条目列表")
 

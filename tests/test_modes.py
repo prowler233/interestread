@@ -17,7 +17,7 @@ from config.filter_settings import FilterSettings, KeywordSettings
 from src.db.tables import metadata, processing_runs, task_outbox
 from src.main import create_app
 from src.schemas import RunCreate
-from src.service.extraction_service import prepare_run
+from src.service.workflow.pipeline import prepare_run
 from src.service.run_service import begin_run, mark_terminated, require_run, submit_run
 from src.worker import execute_run
 
@@ -54,7 +54,7 @@ class ModeAdmissionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(field.get("default"))
         self.assertIsNone(RunCreate().task_type)
         # 无效请求应在访问数据库或来源配置之前被拒绝。
-        with patch("src.service.extraction_service.CrawlSettings.load", side_effect=AssertionError("source config read")):
+        with patch("src.service.workflow.pipeline.CrawlSettings.load", side_effect=AssertionError("source config read")):
             async with client_for(object()) as client:
                 response = await client.post("/api/runs", json={"task_type": "agent"})
                 self.assertEqual(response.status_code, 422, response.text)
@@ -82,8 +82,8 @@ class ModePostgresTests(unittest.IsolatedAsyncioTestCase):
             newsnow=NewsNowSettings(enabled=False), platforms=PlatformSettings(enabled=False), interval=0,
             RAJ=RAJSettings(feeds=[RAJSource(id="wire", name="Wire", url="https://wire.example/feed")]))
         self.filters = FilterSettings(keyword=KeywordSettings(include=["Nova -> 科技"]))
-        self.source_patch = patch("src.service.extraction_service.CrawlSettings.load", return_value=self.crawl)
-        self.filter_patch = patch("src.service.extraction_service.load_filter_settings", return_value=self.filters)
+        self.source_patch = patch("src.service.workflow.pipeline.CrawlSettings.load", return_value=self.crawl)
+        self.filter_patch = patch("src.service.workflow.pipeline.load_filter_settings", return_value=self.filters)
         self.source_patch.start()
         self.filter_patch.start()
         self.addCleanup(self.source_patch.stop)
@@ -155,7 +155,7 @@ class ModePostgresTests(unittest.IsolatedAsyncioTestCase):
         snapshot = prepare_run(RunCreate(task_type="workflow"))
         snapshot["execution"].update(task_type="agent", resolved_mode="agent")
         run_id = await submit_run(self.sessions, snapshot)
-        with patch("src.service.extraction_service.select_news", side_effect=AssertionError("workflow executed")) as lookup:
+        with patch("src.service.workflow.pipeline.select_news", side_effect=AssertionError("workflow executed")) as lookup:
             await execute_run(run_id, session_factory=self.sessions)
             lookup.assert_not_called()
         row = await require_run(self.sessions, run_id)

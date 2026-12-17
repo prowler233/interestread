@@ -21,14 +21,33 @@ class LocalLoginTests(unittest.IsolatedAsyncioTestCase):
         ]):
             self.assertEqual(await local_worker.login_states(None, list(expected)), expected)
 
-    async def test_refuse_before_search_on_logout_or_probe_failure(self):
-        for result in (json.dumps({"ok": True, "data": [{"site": "a", "status": "not_logged_in"}]}),
+    async def test_refuse_before_search_on_unknown_status_or_probe_failure(self):
+        for result in (json.dumps({"ok": True, "data": [{"site": "a", "status": "unknown"}]}),
                        "invalid"):
             with patch.object(local_worker, "_run_opencli", return_value=result) as run:
                 with self.assertRaisesRegex(ValueError, "登录状态不可用"):
                     await local_worker.execute(None, ["a search"], {"capability": "a search"})
                 self.assertEqual(run.await_count, 1)
                 self.assertEqual(run.await_args.args[1:3], ("auth", "status"))
+
+    async def test_signed_out_can_search_until_the_platform_requires_login(self):
+        task = {"capability": "a search", "query": "关键词", "limit": 5}
+        spec = {"site": "a", "name": "search", "access": "read", "browser": True,
+                "positionals": [{"name": "keyword"}]}
+        for result in (
+            {"ok": True, "data": [{"title": "访客可见的信息", "url": "https://example.org/a"}]},
+            {"ok": False, "error": "login required"},
+        ):
+            with patch.object(local_worker, "_run_opencli", side_effect=[json.dumps(spec), json.dumps(result)]) as run:
+                if result["ok"]:
+                    items = await local_worker.execute(None, ["a search"], task,
+                                                       login_status="not_logged_in", bridge="connected")
+                    self.assertEqual(items[0]["title"], "访客可见的信息")
+                else:
+                    with self.assertRaises(local_worker.OpenCliAuthError):
+                        await local_worker.execute(None, ["a search"], task,
+                                                   login_status="not_logged_in", bridge="connected")
+                self.assertEqual(run.await_args.args[1:], ("a", "search", "关键词", "-f", "json"))
 
     async def test_local_http_collect_retries_timeout_with_bounded_attempt_timeout(self):
         from config.crawl_settings import CrawlSettings, RAJSource
@@ -52,3 +71,28 @@ class LocalLoginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(calls), 2)
         self.assertTrue(all(0 < timeout <= settings.timeout for timeout in calls))
         self.assertEqual(items[0]["title"], "One")
+
+
+class ConnectionDiagnosticTests(unittest.IsolatedAsyncioTestCase):
+    async def test_extension_disconnect_has_safe_reason(self):
+        errors = {}
+        with patch.object(local_worker, "_run_opencli", return_value=json.dumps({
+            "ok": True, "data": {"daemonRunning": True, "extensionConnected": False,
+                                   "identity": "private"}})):
+            self.assertEqual(await local_worker.bridge_status(None, errors), "disconnected")
+        self.assertEqual(errors, {"bridge": "extension_disconnected"})
+
+    async def test_timeout_does_not_upload_exception_text(self):
+        errors = {}
+        with patch.object(local_worker, "_run_opencli", side_effect=TimeoutError("secret-cookie")):
+            states = await local_worker.login_states(None, ["a search"], errors=errors)
+        self.assertEqual(states, {"a search": "error"})
+        self.assertEqual(errors, {"auth": "timeout"})
+
+    async def test_explicit_logged_in_survives_separate_bridge_failure(self):
+        errors = {}
+        with patch.object(local_worker, "_run_opencli", return_value=json.dumps({
+            "ok": True, "data": [{"site": "a", "status": "logged_in"}]})):
+            states = await local_worker.login_states(None, ["a search"], errors=errors)
+        self.assertEqual(states, {"a search": "logged_in"})
+        self.assertEqual(errors, {})

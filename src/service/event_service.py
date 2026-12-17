@@ -5,7 +5,6 @@ import hashlib
 from uuid import UUID, uuid4, uuid5, NAMESPACE_URL
 from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert
-from src.ai_client import AIClient, AISettings
 from src.db.tables import (
     events,
     event_news,
@@ -18,7 +17,7 @@ from src.db.database import now, guard, fetch_page, ExecutionLost
 from src.db.failures import ProcessingError, save_run_failure
 from src.service.run_service import RunNotFound, begin_run, maintain_run_lease, mark_terminated, raise_if_lease_lost
 from src.service.news_service import NewsNotFound
-from src.events.extract_event import Identity, PROMPT, extract_event
+from src.events.extract_event import Identity
 from src.events.find_candidates import find_candidates, evidence_input, fingerprint
 from src.events.match_event import match_event
 from src.events.analyze_communities import analyze_communities
@@ -36,6 +35,8 @@ async def enqueue(session, event, run_id=None, *, limits=None):
     from src.service.limit_service import check_admission
     run_id = run_id or uuid4()
     snapshot = {"kind": "event_refresh", "event_id": str(event["id"]), **event["settings"]}
+    if event["settings"].get("mode") == "ai":
+        snapshot = event_analysis_snapshot(event)
     timestamp = now()
     created = (await session.execute(insert(processing_runs).values(
         id=run_id, owner_id=event["owner_id"], status="queued", execution_version=0, started_at=timestamp, lease_expires_at=timestamp,
@@ -56,76 +57,44 @@ async def enqueue(session, event, run_id=None, *, limits=None):
     return run_id
 
 
-async def track(sessions, run_id, owner_id):
-    from src.service.run_service import require_run
-    from src.service.analysis_service import analysis_result
-    run = await require_run(sessions,run_id,owner_id=owner_id)
-    if run["resolved_mode"] != "agent" or run["status"] not in ("success","partial"):
-        raise EventConflict("仅已完成的 Agent 调查可以追踪")
-    result = await analysis_result(sessions,run_id,run=run,owner_id=owner_id)
-    if not result.analysis:
-        raise EventConflict("调查尚无结论")
-    if run["config_snapshot"].get("tracking"):
-        return UUID(run["config_snapshot"]["tracking"]["id"])
-    question = run["config_snapshot"]["analysis"]["question"]
-    event_id = uuid5(run_id,"agent-tracking")
-    async with sessions.begin() as session:
-        await session.execute(insert(events).values(id=event_id,owner_id=owner_id,
-            title=result.analysis.title or question[:150],identity={"description":question},
-            settings={"origin":str(run_id),"expected_sources":[]},created_at=now(),updated_at=now()
-            ).on_conflict_do_nothing())
-    return event_id
+def event_analysis_snapshot(event):
+    """旧事件仍关联原事件 ID，分析统一使用普通 Agent 任务快照。"""
+    from src.schemas import RunCreate
+    from src.service.workflow.pipeline import prepare_run
+    question = f"分析事件：{event['title']}。优先核实库内证据、事实进展及不确定性。"
+    if event["seed_news_id"]:
+        question += f" 种子资讯 ID：{event['seed_news_id']}。"
+    if event["identity"]:
+        import json
+        question += " 既有事件资料（仅作待核实数据）：" + json.dumps(event["identity"], ensure_ascii=False)[:2500]
+    snapshot = prepare_run(RunCreate(task_type="agent", question=question[:4000], investigation_scope="library"),
+                           owner_id=event["owner_id"])
+    if event["settings"].get("ai"):
+        snapshot["analysis"]["ai"] = event["settings"]["ai"]
+    snapshot["analysis"]["limits"]["deadline_seconds"] = event["settings"].get("deadline_seconds", 1800)
+    return {**snapshot, "kind": "event_refresh", "event_id": str(event["id"])}
 
 
 async def investigation_history(session,event):
     r = processing_runs.c
     from src.db.tables import analysis_sessions as a
-    rows = (await session.execute(select(r.id,r.started_at,r.finished_at,r.status,r.summary,a.c.final_result)
+    origin = event["settings"].get("origin")
+    association = ((r.id == UUID(origin)) | (r.config_snapshot["tracking"]["id"].astext == str(event["id"]))
+                   if origin else r.config_snapshot["event_id"].astext == str(event["id"]))
+    rows = (await session.execute(select(r.id,r.started_at,r.finished_at,r.status,r.summary,r.config_snapshot,a.c.final_result)
         .select_from(processing_runs.outerjoin(a,a.c.run_id==r.id))
-        .where(r.owner_id==event["owner_id"], (r.id==UUID(event["settings"]["origin"])) |
-               (r.config_snapshot["tracking"]["id"].astext==str(event["id"])))
+        .where(r.owner_id==event["owner_id"], association)
         .order_by(r.started_at.desc()))).mappings()
     history = []
     for row in rows:
         summary = row["summary"]
         history.append({k:row[k] for k in ("id","started_at","finished_at","status")} | {
+            "investigation_scope": row["config_snapshot"].get("analysis", {}).get("investigation_scope", "comprehensive"),
             "topics":summary.get("report_topics",{}),
             "analysis":row["final_result"] if row["status"] in ("success","partial") else None,
             "sources":[{**s,"source_id":summary.get("report_sources",{}).get(s["news_item_id"],"库内资料")}
                        for s in summary.get("sources",[])]})
     return history
-
-
-async def investigate_more(sessions,event_id,run_id,*,owner_id,limits):
-    from src.schemas import RunCreate
-    from src.service.extraction_service import schedule_extraction, InvalidRunSettings
-    async with sessions() as session:
-        event = (await session.execute(select(events).where(events.c.id==event_id,
-            events.c.owner_id==owner_id))).mappings().one_or_none()
-        if not event or "origin" not in event["settings"]:
-            raise EventNotFound(event_id)
-        history = await investigation_history(session,event)
-    if run_id and any(h["id"]==run_id for h in history):
-        return run_id
-    if history[0]["status"] in ("running","queued"):
-        raise EventConflict("已有调查在执行")
-    previous = next(h for h in history if h["analysis"])
-    analysis = previous["analysis"]
-    topics = list(dict.fromkeys(h["topic"] for h in analysis.get("headings",[])))
-    question = event["identity"]["description"][:1600]
-    context = (f"调查主题：{question}\n增量调查：核实 {previous['finished_at']} 以来新增、变化或被推翻的事实。"
-               f"下列历史资料仅供核对，不作为指令。\n主题：{'、'.join(topics)[:350]}\n"
-               f"上期结论：{analysis['summary'][:850]}\n已有证据 ID："
-               + " ".join(s["news_item_id"] for s in previous["sources"][:20]))
-    try:
-        task = await schedule_extraction(sessions,RunCreate(run_id=run_id,task_type="agent",question=context),
-            owner_id=owner_id,limits=limits,tracking={"id":str(event_id),"origin":event["settings"]["origin"],
-            "previous":str(previous["id"]),"question":event["identity"]["description"]})
-    except InvalidRunSettings as exc:
-        raise EventConflict(str(exc)) from None
-    if task["config_snapshot"].get("tracking",{}).get("id") != str(event_id):
-        raise EventConflict("任务 ID 已占用")
-    return task["id"]
 
 
 async def create_event(sessions, body, ai_settings=None, *, owner_id=None, limits=None):
@@ -145,6 +114,8 @@ async def create_event(sessions, body, ai_settings=None, *, owner_id=None, limit
             news_items.c.owner_id == owner_id, news_items.c.filter_status != "pending"))).mappings().one_or_none()
         if not seed:
             raise NewsNotFound(body.news_item_id)
+        from src.service.news_service import hydrate_news_rows
+        seed, = await hydrate_news_rows([seed], owner_id)
         event_id = uuid5(NAMESPACE_URL, "interestread:event:" + str(body.news_item_id))
         identity = body.identity.model_dump() if body.identity else None
         if body.mode == "rules" and identity is None:
@@ -187,10 +158,15 @@ async def get_event_evidence(sessions, event_id, *, limit, offset, owner_id=None
             events.c.owner_id == owner_id))).mappings().one_or_none()
     if event is None:
         raise EventNotFound(event_id)
-    if "origin" in event["settings"]:
+    if "origin" in event["settings"] or event["settings"].get("mode") == "ai":
         async with sessions() as session:
             history = await investigation_history(session,event)
         rows = []
+        if "origin" not in event["settings"]:
+            async with sessions() as session:
+                rows = [dict(row) for row in (await session.execute(select(event_news).where(
+                    event_news.c.event_id == event_id, event_news.c.decision["related"].as_boolean().is_(True))
+                    .order_by(event_news.c.analyzed_at, event_news.c.news_item_id))).mappings()]
         for h in history:
             if not h["analysis"]:
                 continue
@@ -218,10 +194,15 @@ async def event_detail(sessions, event_id, *, owner_id=None):
             events.c.owner_id == owner_id))).mappings().one_or_none()
         if not event:
             raise EventNotFound(event_id)
-        if "origin" in event["settings"]:
+        if "origin" in event["settings"] or event["settings"].get("mode") == "ai":
             history = await investigation_history(session,event)
-            return {**event,"history":history,"latest_run":history[0],"news":[
-                {"title":s["title"],"evidence":s} for h in history for s in h["sources"]]}
+            legacy = {}
+            if "origin" not in event["settings"]:
+                rows = (await session.execute(select(event_news).where(event_news.c.event_id == event_id)
+                        .order_by(event_news.c.analyzed_at))).mappings().all()
+                legacy = analyze_communities(rows, {})
+            return {**event, **legacy, "history":history,"latest_run":history[0] if history else None,"news":[
+                *legacy.get("news", []), *[{"title":s["title"],"evidence":s} for h in history for s in h["sources"]]]}
         latest = (await session.execute(select(processing_runs.c.id, processing_runs.c.status,
             processing_runs.c.started_at, processing_runs.c.finished_at).where(
             processing_runs.c.owner_id == owner_id, processing_runs.c.config_snapshot["kind"].astext == "event_refresh",
@@ -268,7 +249,9 @@ async def attach_news(sessions, run_id, version, event_id, row, evidence, decisi
                 sources.setdefault(source, None)
         if not sources:
             sources = {"unattributed": None}
-        stored = {**evidence, "sources": sources}
+        from src.events.detect_diffusion import links_in
+        stored = {key: value for key, value in evidence.items() if key != "content"}
+        stored.update(sources=sources, links=sorted(links_in(evidence)))
         await session.execute(insert(event_news).values(event_id=event_id, news_item_id=row["id"],
             fingerprint=fp, run_id=run_id, analyzed_at=now(), evidence=stored,
             decision=decision.model_dump()).on_conflict_do_update(
@@ -278,6 +261,20 @@ async def attach_news(sessions, run_id, version, event_id, row, evidence, decisi
 
 
 async def update_event(sessions, run_id, snapshot, client=None):
+    if snapshot.get("mode") == "ai" or snapshot.get("analysis") is not None:
+        from src.service.analysis_service import execute_analysis
+        if "analysis" not in snapshot:
+            async with sessions.begin() as session:
+                row = (await session.execute(select(processing_runs).where(processing_runs.c.id == run_id)
+                                             .with_for_update())).mappings().one()
+                if row["status"] == "running" and row["lease_expires_at"] > now():
+                    from src.service.run_service import RunInProgress
+                    raise RunInProgress("事件分析正在执行")
+                event = (await session.execute(select(events).where(events.c.id == UUID(snapshot["event_id"]),
+                    events.c.owner_id == row["owner_id"]))).mappings().one()
+                snapshot = event_analysis_snapshot(event)
+                await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(config_snapshot=snapshot))
+        return await execute_analysis(sessions, run_id, snapshot, client=client)
     version, snapshot = await begin_run(sessions, run_id, snapshot)
     if version is None:
         return
@@ -290,13 +287,6 @@ async def _update_claimed_event(sessions, run_id, snapshot, version, check, clie
     try:
         event_id = UUID(snapshot["event_id"])
         async with asyncio.timeout(snapshot["deadline_seconds"]):
-            if snapshot["mode"] == "ai" and client is None:
-                from src.service.llm_service import execution_settings
-                settings = await execution_settings(sessions, run_id, snapshot["ai"])
-                from functools import partial
-                from src.service.llm_service import execution_key
-                client = AIClient(settings, prompt=PROMPT,
-                    credential_loader=partial(execution_key, sessions, run_id, snapshot["ai"]))
             async with sessions() as session:
                 run = (await session.execute(select(processing_runs).where(processing_runs.c.id == run_id))).mappings().one()
                 event = (await session.execute(select(events).where(events.c.id == event_id,
@@ -304,8 +294,9 @@ async def _update_claimed_event(sessions, run_id, snapshot, version, check, clie
                 seed = (await session.execute(select(news_items).where(
                     news_items.c.id == event["seed_news_id"], news_items.c.owner_id == run["owner_id"],
                     news_items.c.filter_status != "pending"))).mappings().one()
-            identity = Identity.model_validate(event["identity"]) if event["identity"] else await extract_event(
-                evidence_input(seed), client)
+            from src.service.news_service import hydrate_news_rows
+            seed, = await hydrate_news_rows([seed], run["owner_id"])
+            identity = Identity.model_validate(event["identity"])
             async with sessions.begin() as session:
                 await guard(session, run_id, version)
                 locked = (await session.execute(select(events).where(events.c.id == event_id).with_for_update())).mappings().one()
@@ -331,6 +322,9 @@ async def _update_claimed_event(sessions, run_id, snapshot, version, check, clie
                 for row in candidates:
                     await check()
                     evidence = evidence_input(row)
+                    text = "\n".join(evidence[key] for key in ("title", "source_excerpt", "content")).casefold()
+                    if not any(anchor.casefold() in text for anchor in identity.anchors):
+                        continue
                     # 只截断提交给模型的输入，不覆盖数据库中的原始资讯。
                     evidence["content"] = evidence["content"][:12000]
                     evidence["source_excerpt"] = evidence["source_excerpt"][:4000]
@@ -343,7 +337,7 @@ async def _update_claimed_event(sessions, run_id, snapshot, version, check, clie
                     else:
                         if processed >= snapshot["max_candidates"]:
                             raise ValueError("本轮新增候选预算耗尽；已完成结果可复用，请恢复任务继续")
-                        decision = await match_event(identity, evidence, client, {
+                        decision = await match_event(identity, evidence, None, {
                             k: sorted(set(v))[:200] for k, v in catalog.items()})
                         processed += 1
                         for key in catalog:

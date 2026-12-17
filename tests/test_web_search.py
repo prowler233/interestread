@@ -149,7 +149,7 @@ class WebSearchPostgresTests(AccountDatabaseFixture):
         self.assertEqual((await require_run(self.sessions, run, owner_id=self.owner))["status"], "success")
         self.assertEqual(len(self.requests), 2)
         saved = (await self.client.get(f"/api/news/{identity}", headers=self.headers)).json()
-        self.assertEqual(saved["content"], body)
+        self.assertNotIn("content", saved)
         self.assertEqual(saved["title"], self.item.title)
         async with self.sessions() as session:
             calls = (await session.execute(select(analysis_tool_calls).join(analysis_sessions).where(

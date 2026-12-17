@@ -233,11 +233,11 @@ class AccountPostgresTests(AccountDatabaseFixture):
         bob = await self.register("bob")
         alice_token, bob_token = await self.login(), await self.login("bob")
         alice_headers, bob_headers = self.headers(alice_token), self.headers(bob_token)
-        empty = {"default_task_type": None, "source_ids": None, "keyword": None, "notification_email": None}
-        neutral = {"default_task_type": "agent", "source_ids": ["zhihu"], "keyword": {"include": [], "exclude": []}, "notification_email": None}
+        empty = {"default_task_type": None, "source_ids": None, "keyword": None, "notification_email": None, "hybrid_threshold": None}
+        neutral = {"default_task_type": "agent", "source_ids": ["zhihu"], "keyword": {"include": [], "exclude": []}, "notification_email": None, "hybrid_threshold": None}
         self.assertEqual((await self.client.get("/api/me/preferences", headers=bob_headers)).json(), neutral)
         body = {"default_task_type": "workflow", "source_ids": ["rss-huggingface"],
-                "keyword": {"include": ["agent -> AI"], "exclude": ["广告"]}, "notification_email": None}
+                "keyword": {"include": ["agent -> AI"], "exclude": ["广告"]}, "notification_email": None, "hybrid_threshold": None}
         saved = await self.client.put("/api/me/preferences", json=body, headers=alice_headers)
         self.assertEqual(saved.status_code, 200, saved.text)
         self.assertEqual((await self.client.get("/api/me/preferences", headers=alice_headers)).json(), body)

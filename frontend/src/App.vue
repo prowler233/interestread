@@ -1,10 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, defineAsyncComponent, onMounted, ref, watch } from "vue";
 import {
   LayoutDashboard,
   Newspaper,
   Rss,
-  Orbit,
   SlidersHorizontal,
   KeyRound,
   ShieldCheck,
@@ -26,18 +25,17 @@ import {
   signedOut,
   api,
 } from "./api";
-import Login from "./Login.vue";
-import Dashboard from "./Dashboard.vue";
-import Investigation from "./Investigation.vue";
-import Library from "./Library.vue";
-import Sources from "./Sources.vue";
-import Account from "./Account.vue";
-import Admin from "./Admin.vue";
+import Login from "./features/account/Login.vue";
+const Dashboard = defineAsyncComponent(() => import("./features/tasks/Dashboard.vue"));
+const Investigation = defineAsyncComponent(() => import("./features/tasks/Investigation.vue"));
+const Library = defineAsyncComponent(() => import("./features/library/Library.vue"));
+const Sources = defineAsyncComponent(() => import("./features/sources/Sources.vue"));
+const Account = defineAsyncComponent(() => import("./features/account/Account.vue"));
+const Admin = defineAsyncComponent(() => import("./features/admin/Admin.vue"));
 
 const nav = [
   ["tasks", "工作台", LayoutDashboard],
   ["news", "资讯库", Newspaper],
-  ["events", "事件追踪", Orbit],
   ["sources", "信息源", Rss],
   ["preferences", "个人设置", SlidersHorizontal],
   ["keys", "API 密钥", KeyRound],
@@ -46,6 +44,14 @@ const nav = [
 function investigationId() {
   return /^#investigation\/([a-f0-9-]{36})$/.exec(location.hash)?.[1];
 }
+function draftQuestion() {
+  const value = /^#tasks\/investigate\/(.+)$/.exec(location.hash)?.[1];
+  try { return value ? decodeURIComponent(value).slice(0, 4000) : undefined; }
+  catch { return undefined; }
+}
+const draft = ref(draftQuestion());
+const taskRun = ref(/^#tasks\/run\/([a-f0-9-]{36})$/.exec(location.hash)?.[1]);
+const libraryRun = ref(/^#news\/run\/([a-f0-9-]{36})$/.exec(location.hash)?.[1]);
 const investigation = ref(investigationId());
 const hash = ref(location.hash.slice(1).split("/")[0]),
   menu = ref(false),
@@ -53,6 +59,9 @@ const hash = ref(location.hash.slice(1).split("/")[0]),
 const tab = computed(() => nav.find((x) => x[0] === hash.value) ?? nav[0]);
 const pairing = ref(false);
 window.addEventListener("hashchange", () => {
+  draft.value = draftQuestion();
+  taskRun.value = /^#tasks\/run\/([a-f0-9-]{36})$/.exec(location.hash)?.[1];
+  libraryRun.value = /^#news\/run\/([a-f0-9-]{36})$/.exec(location.hash)?.[1];
   investigation.value = investigationId();
   hash.value = location.hash.slice(1).split("/")[0];
   menu.value = false;
@@ -137,7 +146,7 @@ onMounted(start);
       <a href="#tasks" class="brand"><Layers />InterestRead</a>
       <nav>
         <template v-for="([key, title, icon], i) in nav" :key="key">
-          <small v-if="i === 0 || i === 3">{{ i ? "管理" : "工作空间" }}</small>
+          <small v-if="i === 0 || i === 2">{{ i ? "管理" : "工作空间" }}</small>
           <a
             :href="'#' + key"
             :data-tab="key"
@@ -176,18 +185,19 @@ onMounted(start);
       <div
         class="card"
         v-else-if="
-          !settings && !['news', 'events', 'security'].includes(tab[0])
+          !settings && !['news', 'security'].includes(tab[0])
         "
       >
         正在读取个人配置
         <button class="soft" @click="loadSettings">重新加载</button>
       </div>
       <Sources v-else-if="tab[0] === 'sources'" />
-      <Dashboard v-else-if="tab[0] === 'tasks'" />
+      <Dashboard v-else-if="tab[0] === 'tasks'" :key="draft || taskRun || 'tasks'" :initial-question="draft" :initial-run-id="taskRun" />
       <Library
-        v-else-if="tab[0] === 'news' || tab[0] === 'events'"
-        :key="hash"
-        :events="tab[0] === 'events'"
+        v-else-if="tab[0] === 'news'"
+        :key="libraryRun || hash"
+        :run-id="libraryRun"
+        :events="false"
       />
       <Account v-else :key="tab[0]" :tab="tab[0]" :title="tab[1]" />
     </main>

@@ -7,20 +7,23 @@ from contextlib import asynccontextmanager, suppress
 from datetime import timedelta
 from uuid import uuid4
 
-from sqlalchemy import case, func, or_, select, update, text
+from sqlalchemy import case, delete, func, or_, select, update, text
 from pydantic import BaseModel
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from src.db.database import ExecutionLost, fetch_page, guard, now
 from src.service.limit_service import check_admission
 from src.db.tables import (
-    analysis_model_calls, analysis_sessions, analysis_tool_calls,
-    processing_errors, processing_runs, task_outbox, events,
+    analysis_messages, analysis_model_calls, analysis_sessions, analysis_tool_calls,
+    collection_observations, device_jobs, event_news, events, news_items,
+    processing_errors, processing_runs, report_archives, report_reviews, task_outbox,
 )
 from src.db.failures import ProcessingError, errors_for, failure_context, insert_failure, list_failures
 from src.news.collect import CollectionFailure, CollectionResult, CollectionSourceResult
 from src.schemas import PipelineResult
 from src.service.news_service import load_filter_outcomes, load_kept_news
+
+logger = logging.getLogger(__name__)
 
 
 class RunInProgress(RuntimeError):
@@ -29,6 +32,7 @@ class RunInProgress(RuntimeError):
 
 LEASE_SECONDS = 120
 HEARTBEAT_SECONDS = 30
+UNFINISHED_STATUSES = ("queued", "running", "paused")
 
 
 async def begin_run(sessions, run_id, snapshot):
@@ -40,7 +44,7 @@ async def begin_run(sessions, run_id, snapshot):
         row = (await session.execute(select(processing_runs).where(
             processing_runs.c.id == run_id).with_for_update())).mappings().one()
         # 失败任务只能先由 resume 恢复为 queued，防止旧消息越过巡检终态重新领取。
-        if row["status"] in ("success", "partial", "cancelled", "failed"):
+        if row["status"] not in ("queued", "running"):
             return None, row["config_snapshot"]
         # 等待并发事务释放行锁的时间不能占用新执行者的租期。
         timestamp = now()
@@ -49,7 +53,7 @@ async def begin_run(sessions, run_id, snapshot):
         version = row["execution_version"] + 1
         summary = row["summary"]
         progress = summary.get("progress", {})
-        if progress.get("phase") in ("waiting_device", "processing"):
+        if progress.get("phase") in ("waiting_device", "processing", "paused"):
             summary = dict(summary, progress=dict(progress, version=version, phase="processing"))
         await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
             status="running", execution_version=version, finished_at=None, summary=summary,
@@ -70,18 +74,21 @@ async def workflow_progress(sessions, owner_id):
     from src.db.tables import collection_observations
     r, o = processing_runs.c, collection_observations.c
     stored = select(func.count()).where(o.run_id == r.id, o.filter_status == "kept").scalar_subquery()
+    error_count = select(func.count()).where(processing_errors.c.run_id == r.id).scalar_subquery()
     scope = (r.owner_id == owner_id, r.config_snapshot["execution"]["task_type"].astext == "workflow")
     async with sessions() as session:
         rows = (await session.execute(select(
             r.id, r.status, r.execution_version, r.started_at,
-            r.summary["progress"], stored
-        ).where(*scope, r.status.in_(("queued", "running"))).order_by(r.id))).all()
+            r.summary["progress"], stored, error_count, r.config_snapshot["max_items"].as_integer()
+        ).where(*scope, r.status.in_(UNFINISHED_STATUSES)).order_by(r.id))).all()
         finished = await session.scalar(select(func.max(r.finished_at)).where(*scope))
     active = {}
-    for uid, status, version, started_at, counters, total in rows:
+    for uid, status, version, started_at, counters, total, errors, target in rows:
         if not counters or counters.get("version") != version:
             counters = {}
         active[str(uid)] = dict(counters, stored=total, status=status,
+                                target=target,
+                                error_count=errors, version=version,
                                 failed=counters.get("failed", 0),
                                 started_at=started_at.isoformat() if started_at else None)
     return {"active": active, "finished": finished.isoformat() if finished else None}
@@ -132,11 +139,42 @@ async def mark_terminated(sessions, run_id, version, status):
         await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
             status=status, finished_at=now()))
 
+async def pause_run(sessions, run_id, *, owner_id=None):
+    """撤销当前执行权，保留已提交的资讯与调查检查点。"""
+    async with sessions.begin() as session:
+        row = (await session.execute(select(processing_runs).where(
+            processing_runs.c.id == run_id,
+            processing_runs.c.owner_id == owner_id).with_for_update())).mappings().one_or_none()
+        if row is None:
+            raise RunNotFound(run_id)
+        if row["status"] != "paused":
+            if row["status"] not in ("queued", "running"):
+                raise RunCannotPause(run_id)
+            stamp = now()
+            version = row["execution_version"] + 1
+            summary = row["summary"]
+            if progress := summary.get("progress"):
+                summary = dict(summary, progress=dict(progress, version=version, phase="paused"))
+            await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
+                status="paused", lease_expires_at=stamp, execution_version=version, summary=summary))
+            await session.execute(update(analysis_sessions).where(analysis_sessions.c.run_id == run_id)
+                .values(status="paused", finished_at=None, termination_reason=None))
+            # 设备已经领取的旧请求不能在暂停期间回传，也不能在继续后沿用旧 claim。
+            revoked = {str(uid) for uid in await session.scalars(delete(device_jobs).where(
+                device_jobs.c.run_id == run_id, device_jobs.c.result.is_(None)).returning(device_jobs.c.id))}
+            workflow = await session.scalar(select(task_outbox.c.workflow).where(task_outbox.c.run_id == run_id))
+            if revoked and workflow and workflow.get("jobs"):
+                workflow["jobs"] = {key: uid for key, uid in workflow["jobs"].items() if uid not in revoked}
+                await session.execute(update(task_outbox).where(task_outbox.c.run_id == run_id)
+                    .values(workflow=workflow))
+    return await require_run(sessions, run_id, owner_id=owner_id)
+
+
 async def cancel_run(sessions, run_id, *, owner_id=None):
     async with sessions.begin() as session:
         row = (await session.execute(select(processing_runs).where(
             processing_runs.c.id == run_id, processing_runs.c.owner_id == owner_id).with_for_update())).mappings().one_or_none()
-        if not row or row["status"] not in ("queued", "running"):
+        if not row or row["status"] not in UNFINISHED_STATUSES:
             return False
         with span("api.cancel", run_id=run_id, kind=trace.SpanKind.SERVER):
             log_event(logging.getLogger(__name__), logging.INFO, "cancel_requested", run_id=run_id)
@@ -160,7 +198,7 @@ async def load_run(sessions, run_id):
     async with sessions() as session:
         run = (await session.execute(select(processing_runs).where(
             processing_runs.c.id == run_id))).mappings().one_or_none()
-        if not run or run["status"] in ("queued", "running"):
+        if not run or run["status"] in UNFINISHED_STATUSES:
             return None
         collection = CollectionResult()
         if run["collected_at"] is not None:
@@ -192,7 +230,7 @@ async def submit_run(sessions, snapshot, run_id=None, *, owner_id=None, limits=N
                 raise EventNotFound(event_id)
             r = processing_runs.c
             if await session.scalar(select(r.id).where(r.owner_id==owner_id,r.id!=run_id,
-                    r.config_snapshot["tracking"]["id"].astext==str(event_id),r.status.in_(("queued","running")))):
+                    r.config_snapshot["tracking"]["id"].astext==str(event_id),r.status.in_(UNFINISHED_STATUSES))):
                 raise EventConflict("已有调查在执行")
             await session.execute(update(events).where(events.c.id==event_id).values(updated_at=timestamp))
         created = (await session.execute(pg_insert(processing_runs).values(
@@ -228,25 +266,38 @@ async def resume_run(sessions, run_id, *, owner_id=None, limits=None):
         timestamp = now()
         if row["status"] == "running" and row["lease_expires_at"] > timestamp:
             return "active"
-        if row["status"] not in ("failed", "running"):
+        paused = row["status"] == "paused"
+        if not paused and row["status"] not in ("failed", "running"):
             return "terminal"
         if row["config_snapshot"].get("execution", {}).get("resolved_mode") == "agent":
             state = (await session.execute(select(analysis_sessions).where(
                 analysis_sessions.c.run_id == run_id))).mappings().one_or_none()
             limit = row["config_snapshot"]["analysis"]["limits"].get("max_resumes", 3)
-            if state and state["resume_count"] >= limit:
-                return "exhausted"
-            if state and min(state["deadline_at"], state["expires_at"]) <= timestamp:
-                return "expired"
+            if state:
+                if not paused and state["resume_count"] >= limit:
+                    return "exhausted"
+                active_until = row["lease_expires_at"] if paused else timestamp
+                if state["deadline_at"] <= active_until or state["expires_at"] <= timestamp:
+                    return "expired"
+                if paused:
+                    await session.execute(update(analysis_sessions).where(analysis_sessions.c.run_id == run_id)
+                        .values(deadline_at=state["deadline_at"] + (timestamp - active_until)))
+        version = row["execution_version"] + 1
+        summary = row["summary"]
+        if paused and (progress := summary.get("progress")):
+            summary = dict(summary, progress=dict(progress, version=version, phase="processing"))
         await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
             status="queued", finished_at=None, lease_expires_at=timestamp,
-            execution_version=row["execution_version"] + 1))
+            execution_version=version, summary=summary))
         await check_admission(session, owner_id, limits, resumed=True)
+        outbox_update = {"available_at": timestamp, "pending_since": timestamp,
+                         "dispatch_attempts": 0, "last_error": None}
+        if not paused:
+            outbox_update["workflow"] = None
         await session.execute(pg_insert(task_outbox).values(
             run_id=run_id, available_at=timestamp, pending_since=timestamp, dispatch_count=0
-        ).on_conflict_do_update(index_elements=[task_outbox.c.run_id], set_={
-            "available_at": timestamp, "pending_since": timestamp,
-            "dispatch_attempts": 0, "last_error": None, "workflow": None}))
+        ).on_conflict_do_update(index_elements=[task_outbox.c.run_id], set_=outbox_update))
+        await session.execute(text("NOTIFY interestread_workflow"))
     with span("api.resume", run_id=run_id, start_time=started, kind=trace.SpanKind.SERVER):
         return "queued"
 
@@ -270,6 +321,7 @@ def _run_query():
         processing_errors.c.run_id == processing_runs.c.id).correlate(processing_runs).scalar_subquery()
     return select(
         processing_runs, count.label("error_count"),
+        processing_runs.c.config_snapshot["max_items"].as_integer().label("target"),
         func.left(func.coalesce(processing_runs.c.config_snapshot["tracking"]["question"].astext,processing_runs.c.config_snapshot["analysis"]["question"].astext,processing_runs.c.config_snapshot["filter"]["keyword"]["name"].astext), 96).label("task_title"),
         case((processing_runs.c.config_snapshot["kind"].astext == "event_refresh",
               processing_runs.c.config_snapshot["event_id"].astext),else_=processing_runs.c.config_snapshot["tracking"]["id"].astext).label("event_id"),
@@ -311,7 +363,7 @@ async def get_run_execution(sessions, run_id):
 async def list_run_records(sessions, *, status, limit, offset, owner_id=None, active_only=False):
     conditions = [processing_runs.c.owner_id == owner_id]
     if active_only:
-        conditions.append(processing_runs.c.status.in_(("queued", "running")))
+        conditions.append(processing_runs.c.status.in_(UNFINISHED_STATUSES))
     if status is not None:
         conditions.append(processing_runs.c.status == status)
     query = _run_query().where(*conditions).order_by(processing_runs.c.started_at.desc(), processing_runs.c.id)
@@ -428,6 +480,10 @@ class RunCannotCancel(RuntimeError):
     """任务已经结束。"""
 
 
+class RunCannotPause(RuntimeError):
+    """任务已经结束。"""
+
+
 async def require_run(sessions, run_id, *, owner_id=None):
     row = await get_run_record(sessions, run_id, owner_id=owner_id)
     if row is None:
@@ -437,7 +493,7 @@ async def require_run(sessions, run_id, *, owner_id=None):
 
 async def get_completed_result(sessions, run_id, *, owner_id=None):
     row = await require_run(sessions, run_id, owner_id=owner_id)
-    if row["status"] in ("queued", "running"):
+    if row["status"] in UNFINISHED_STATUSES:
         raise RunResultUnavailable("任务尚未结束，请继续查询状态")
     if row["resolved_mode"] == "agent":
         from src.service.analysis_service import analysis_result
@@ -458,3 +514,99 @@ async def request_cancellation(sessions, run_id, *, owner_id=None):
     if row["status"] != "cancelled" and not await cancel_run(sessions, run_id, owner_id=owner_id):
         raise RunCannotCancel(run_id)
     return await require_run(sessions, run_id, owner_id=owner_id)
+
+
+async def delete_runs(sessions, run_ids, *, owner_id=None):
+    """幂等删除本人任务；先撤销活动任务执行权，保留业务资讯、事件与报告。
+
+    返回实际删除的任务 ID 列表。跨用户存在的任务直接视为不存在并拒绝，不泄露归属。
+    """
+    ids = list(dict.fromkeys(run_ids))
+    if not ids:
+        return []
+    async with sessions() as session:
+        existing = (await session.execute(select(
+            processing_runs.c.id, processing_runs.c.owner_id
+        ).where(processing_runs.c.id.in_(ids)))).mappings().all()
+    for row in existing:
+        if row["owner_id"] != owner_id:
+            raise RunNotFound(row["id"])
+    existing_ids = {row["id"] for row in existing}
+    if not existing_ids:
+        return []
+
+    # 任务报告在删除前按现有渲染器冻结，之后仍按原任务 ID 按归属读取。
+    archived = {}
+    from src.service.report_service import get_analysis_report
+    for run_id in existing_ids:
+        try:
+            archived[run_id] = await get_analysis_report(sessions, run_id, owner_id=owner_id)
+        except Exception as exc:
+            log_event(logger, logging.WARNING, "report_archive_skipped", run_id=run_id,
+                      error_type=type(exc).__name__)
+            continue
+
+    async with sessions() as session:
+        statuses = (await session.execute(select(
+            processing_runs.c.id, processing_runs.c.status
+        ).where(processing_runs.c.id.in_(existing_ids)))).all()
+    for run_id, status in statuses:
+        if status in UNFINISHED_STATUSES:
+            # 取消会递增执行版本并清理 Outbox/检查点运行态；旧 Worker 无法再提交。
+            await cancel_run(sessions, run_id, owner_id=owner_id)
+
+    deleted = []
+    session_ids = []
+    async with sessions.begin() as session:
+        rows = (await session.execute(select(
+            processing_runs.c.id, processing_runs.c.status
+        ).where(processing_runs.c.id.in_(existing_ids),
+                processing_runs.c.owner_id == owner_id).with_for_update())).mappings().all()
+        actual_ids = [row["id"] for row in rows]
+        if not actual_ids:
+            return []
+        session_ids = list((await session.execute(select(analysis_sessions.c.id).where(
+            analysis_sessions.c.run_id.in_(actual_ids)))).scalars().all())
+        for run_id, html in archived.items():
+            if run_id not in actual_ids:
+                continue
+            values = {"owner_id": owner_id, "html": html, "generated_at": now()}
+            await session.execute(pg_insert(report_archives).values(run_id=run_id, **values)
+                .on_conflict_do_update(index_elements=[report_archives.c.run_id], set_=values))
+        if session_ids:
+            await session.execute(delete(analysis_tool_calls).where(
+                analysis_tool_calls.c.session_id.in_(session_ids)))
+            await session.execute(delete(analysis_model_calls).where(
+                analysis_model_calls.c.session_id.in_(session_ids)))
+            await session.execute(delete(analysis_messages).where(
+                analysis_messages.c.session_id.in_(session_ids)))
+            await session.execute(delete(analysis_sessions).where(
+                analysis_sessions.c.id.in_(session_ids)))
+        await session.execute(delete(processing_errors).where(processing_errors.c.run_id.in_(actual_ids)))
+        await session.execute(delete(task_outbox).where(task_outbox.c.run_id.in_(actual_ids)))
+        await session.execute(delete(device_jobs).where(device_jobs.c.run_id.in_(actual_ids)))
+        await session.execute(delete(report_reviews).where(report_reviews.c.run_id.in_(actual_ids)))
+        await session.execute(delete(collection_observations).where(
+            collection_observations.c.run_id.in_(actual_ids)))
+        # 资讯与事件继续保留，仅解除对已删除任务的引用。
+        await session.execute(update(news_items).where(news_items.c.last_run_id.in_(actual_ids))
+            .values(last_run_id=None))
+        await session.execute(update(event_news).where(event_news.c.run_id.in_(actual_ids))
+            .values(run_id=None))
+        await session.execute(delete(processing_runs).where(
+            processing_runs.c.id.in_(actual_ids), processing_runs.c.owner_id == owner_id))
+        deleted = actual_ids
+
+    from src.db.candidate_cache import CandidateCache, PayloadCache, CACHE_UNAVAILABLE
+    for session_id in session_ids:
+        try:
+            await CandidateCache(session_id).clear()
+        except CACHE_UNAVAILABLE as exc:
+            log_event(logger, logging.WARNING, "candidate_cache_cleanup_failed",
+                      error_type=type(exc).__name__)
+    for run_id in deleted:
+        try:
+            await PayloadCache(run_id).clear()
+        except CACHE_UNAVAILABLE as exc:
+            log_event(logger, logging.WARNING, "device_cache_cleanup_failed", error_type=type(exc).__name__)
+    return deleted

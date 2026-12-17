@@ -13,7 +13,7 @@ from src.service.analysis_service import MODEL_FAILURE_MESSAGES, analysis_result
 from src.service.evaluation_service import evaluate, saved_review
 from src.reports.conclusion import brief_rows
 from src.reports.overview import history, overview, agent_topics
-from src.service.run_service import RunResultUnavailable, require_run
+from src.service.run_service import RunNotFound, RunResultUnavailable, require_run
 
 REPORT_ROOT = Path(__file__).resolve().parents[1] / "reports"
 
@@ -213,7 +213,21 @@ def render_analysis_report(result, *, question, generated_at=None, preview=False
 
 async def get_analysis_report(sessions, run_id, *, owner_id=None):
     """读取本人已完成报告。"""
-    run = await require_run(sessions, run_id, owner_id=owner_id)
+    try:
+        run = await require_run(sessions, run_id, owner_id=owner_id)
+    except RunNotFound:
+        from sqlalchemy import select
+        from src.db.tables import report_archives
+        scope = [report_archives.c.run_id == run_id]
+        if owner_id is None:
+            scope.append(report_archives.c.owner_id.is_(None))
+        else:
+            scope.append(report_archives.c.owner_id == owner_id)
+        async with sessions() as session:
+            archived = await session.scalar(select(report_archives.c.html).where(*scope))
+        if archived is not None:
+            return archived
+        raise
     if run["resolved_mode"] != "agent" and (run["status"] not in ("success","partial") or run["config_snapshot"].get("kind")=="event_refresh"):
         raise RunResultUnavailable("该任务尚无报告")
     prior = await history(sessions,run) if run["finished_at"] else []
@@ -235,7 +249,7 @@ async def workflow_report(sessions,run,prior):
     from sqlalchemy import select
     from src.db.tables import collection_observations as obs, news_items as news
     o,n = obs.c,news.c
-    query = select(o.position,o.source_id,o.ai_summary,o.tags,n.id,n.title,n.url).select_from(
+    query = select(o.position,o.source_id,o.ai_summary,o.tags,n.id,n.title,n.url,n.source_excerpt).select_from(
         obs.join(news,n.id==o.news_item_id)).where(o.run_id==run["id"],n.owner_id==run["owner_id"],
                                               o.filter_status=="kept").order_by(o.position)
     async with sessions() as session:
@@ -267,7 +281,7 @@ async def workflow_report(sessions,run,prior):
                 if public_link(row["url"]):
                     link = f'<a href="{escape(row["url"])}" rel="noopener noreferrer">{link} ↗</a>'
                 sections.append(f'<article class="story">{link}<small>{escape(row["source_id"])}</small>'
-                                + paragraphs(row["ai_summary"] or "")+'</article>')
+                                + paragraphs(row["ai_summary"] or row["source_excerpt"] or "")+'</article>')
         distribution.append((topic["title"],included))
         sections.append("</section>")
     items = {str(r["id"]):r["source_id"] for r in rows}

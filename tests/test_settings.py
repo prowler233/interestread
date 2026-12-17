@@ -2,7 +2,7 @@
 import asyncio
 import os
 from unittest.mock import patch
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from pydantic import SecretStr
 from sqlalchemy import func, select
@@ -14,7 +14,7 @@ from src.ai_client import ServerAISettings
 from src.db.tables import user_preferences, users
 from src.schemas import AccountCredentials, RunCreate, UserPreferencesBody
 from src.service.account_service import UsernameTaken, login, verify_password
-from src.service.extraction_service import prepare_run
+from src.service.workflow.pipeline import prepare_run
 from src.service.run_service import get_run_execution
 from src.service.settings_service import create_user_with_preferences
 from test_accounts import AccountDatabaseFixture
@@ -58,7 +58,9 @@ class SettingsTests(AccountDatabaseFixture):
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.headers["Cache-Control"], "no-store")
         data = response.json()
-        self.assertEqual(data["preferences"], data["effective"])
+        self.assertIsNone(data["preferences"]["hybrid_threshold"])
+        self.assertEqual(data["effective"], {
+            **data["preferences"], "hybrid_threshold": self.filter_settings.hybrid_threshold})
         self.assertEqual({data["origins"][key] for key in ("default_task_type", "source_ids", "keyword")}, {"user_preferences"})
         sources = {source["id"]: source for source in data["sources"]}
         self.assertFalse(sources["private"]["authorized"])
@@ -74,6 +76,16 @@ class SettingsTests(AccountDatabaseFixture):
         self.assertFalse(run["config_snapshot"]["crawl"]["platforms"]["enabled"])
         with self.assertRaises(ValueError):
             prepare_run(RunCreate(task_type="workflow", source_ids=["private"]), owner_id=user.id)
+
+    def test_workflow_without_source_override_uses_personal_sources_and_skips_unavailable(self):
+        owner = uuid4()
+        prefs = self.personal.model_copy(update={"source_ids": ["public", "private", "disabled"]})
+        snapshot = prepare_run(RunCreate(task_type="workflow"), prefs, owner_id=owner)
+        enabled = [s["id"] for s in snapshot["crawl"]["RAJ"]["feeds"] if s["enabled"]]
+        self.assertEqual(enabled, ["public"])
+        self.assertFalse(snapshot["crawl"]["platforms"]["enabled"])
+        with self.assertRaises(ValueError):
+            prepare_run(RunCreate(task_type="workflow", source_ids=["private"]), prefs, owner_id=owner)
 
     async def test_user_changes_do_not_change_server_or_other_users_and_old_snapshots_stay_frozen(self):
         user, _ = await create_user_with_preferences(self.sessions, self.credentials_model(), self.personal)
@@ -102,6 +114,44 @@ class SettingsTests(AccountDatabaseFixture):
             self.assertEqual((await self.client.get("/api/me/settings", **kwargs)).status_code, 401)
         self.assertEqual((await self.client.put("/api/me/preferences", headers=headers,
             json={"runtime": {"token_budget": 999999}})).status_code, 422)
+
+    async def test_personal_vector_threshold_isolated_resettable_and_frozen_in_workflow(self):
+        self.filter_settings.hybrid_threshold = 0.63
+        credentials = self.credentials_model()
+        await create_user_with_preferences(self.sessions, credentials, self.personal)
+        headers = await self.headers_for(credentials)
+        await self.register("bob")
+        bob_headers = self.headers(await self.login("bob"))
+        body = self.personal.model_dump(mode="json")
+
+        rejected = await self.client.put("/api/me/preferences", headers=headers,
+            json={**body, "hybrid_threshold": 1.01})
+        self.assertEqual(rejected.status_code, 422)
+        saved = await self.client.put("/api/me/preferences", headers=headers,
+            json={**body, "hybrid_threshold": 0.0})
+        self.assertEqual(saved.status_code, 200, saved.text)
+        own = (await self.client.get("/api/me/settings", headers=headers)).json()
+        other = (await self.client.get("/api/me/settings", headers=bob_headers)).json()
+        self.assertEqual(own["preferences"]["hybrid_threshold"], 0.0)
+        self.assertEqual(own["effective"]["hybrid_threshold"], 0.0)
+        self.assertEqual(own["origins"]["hybrid_threshold"], "user_preferences")
+        self.assertEqual(other["effective"]["hybrid_threshold"], 0.63)
+
+        first = await self.client.post("/api/runs", headers=headers, json={})
+        self.assertEqual(first.status_code, 202, first.text)
+        first_id = UUID(first.json()["run_id"])
+        await self.client.put("/api/me/preferences", headers=headers, json={**body, "hybrid_threshold": None})
+        reset = (await self.client.get("/api/me/settings", headers=headers)).json()
+        self.assertIsNone(reset["preferences"]["hybrid_threshold"])
+        self.assertEqual(reset["effective"]["hybrid_threshold"], 0.63)
+        self.assertEqual(reset["origins"]["hybrid_threshold"], "server_config")
+
+        second = await self.client.post("/api/runs", headers=headers, json={})
+        self.assertEqual(second.status_code, 202, second.text)
+        first_snapshot = (await get_run_execution(self.sessions, first_id))["config_snapshot"]
+        second_snapshot = (await get_run_execution(self.sessions, UUID(second.json()["run_id"])))["config_snapshot"]
+        self.assertEqual(first_snapshot["filter"]["hybrid_threshold"], 0.0)
+        self.assertEqual(second_snapshot["filter"]["hybrid_threshold"], 0.63)
 
     async def test_concurrent_bootstrap_does_not_overwrite_existing_account_or_preferences(self):
         credentials = self.credentials_model()
@@ -140,7 +190,8 @@ class SettingsTests(AccountDatabaseFixture):
             other = (await self.client.get("/api/me/settings", headers=headers)).json()
             self.assertEqual(own["effective"]["notification_email"], "owner@example.org")
             self.assertEqual(other["effective"], {"default_task_type": "agent", "source_ids": [],
-                "keyword": {"include": [], "exclude": []}, "notification_email": None})
+                "keyword": {"include": [], "exclude": []}, "notification_email": None,
+                "hybrid_threshold": self.filter_settings.hybrid_threshold})
             empty = await self.client.post("/api/runs", headers=headers, json={"task_type": "workflow"})
             self.assertEqual(empty.status_code, 422)
             self.assertIn("选择至少一个可用的 Workflow 来源", empty.json()["detail"])

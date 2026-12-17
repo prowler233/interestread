@@ -13,6 +13,8 @@ from src.service.source_service import collection_capabilities, executable_crawl
 async def check_collection_budget(store):
     """刷新、平台搜索、服务商搜索及正文补取共用父任务补采配额。"""
     async with store.transaction() as session:
+        from src.service.investigation_policy import require_external_access
+        require_external_access(store)
         from src.db.tables import analysis_tool_calls
         keys = (await session.execute(select(analysis_tool_calls.c.idempotency_key).where(
             analysis_tool_calls.c.session_id == store.session_id,
@@ -110,10 +112,8 @@ class SupplementaryCollection:
                 crawl, transport=self.transport, search_queries=queries,
                 local_collection=local_http,
             )
-        items = result.items
-        from src.news.semantic import candidates
-        accepted, excerpts = await candidates(store,items,query)
-        if not store.snapshot.get("semantic_v1"):
+        items = accepted = result.items
+        if not store.snapshot.get("semantic_v1") and store.snapshot.get("tool_result_protocol") != "direct_v1":
             accepted = [item for item in items if operation == "search" or query is None or query.casefold() in
                         " ".join((item.title,item.source_excerpt,item.content)).casefold()]
         output = {"collection_run_id": str(run_id), "operation": operation,
@@ -122,7 +122,7 @@ class SupplementaryCollection:
             ("keyword" if operation == "refresh" else "query"): query,
             "items": [{"news_item_id": str(item_identity(item, store.owner_id)), "url": str(item.url),
                 "title": item.title[:1000], "source_excerpt": item.source_excerpt[:500],
-                "content": excerpts.get(str(item.url),item.content[:1500]) if item.content else "", "source_id": item.source, "channel": item.channel,
+                "content": item.content[:1500], "source_id": item.source, "channel": item.channel,
                 "published_at": item.published_at.isoformat() if item.published_at else None,
                 "rank": item.rank} for item in accepted[:batch_size]],
             "statistics": {"fetched_count": len(items), "matched_count": len(accepted),

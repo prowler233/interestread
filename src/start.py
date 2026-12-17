@@ -108,6 +108,44 @@ def start_local_worker(launch, url):
     launch("Local Worker", "src.local_worker", url)
 
 
+class LocalWorkerSupervisor:
+    """Restart a crashed child without stopping API or task workers."""
+    def __init__(self, url):
+        from src.local_worker import credential_path
+        from src.service.device_diagnostics_service import ConnectionJournal
+        self.url = url
+        self.journal = ConnectionJournal(credential_path(), url)
+        self.started = time.monotonic()
+        self.failures = 0
+        self.restart_at = None
+
+    def check(self, children, launch):
+        from src.local_worker import record_connection_failure
+        stamp = time.monotonic()
+        local = children.get("Local Worker")
+        if local is not None and local.poll() is not None:
+            del children["Local Worker"]
+            if local.returncode == 0:
+                self.restart_at = None
+                return
+            if stamp - self.started >= 60:
+                self.failures = 0
+            self.failures += 1
+            delay = min(60, 2 ** min(self.failures - 1, 6))
+            self.restart_at = stamp + delay
+            record_connection_failure(self.journal, "worker_crashed", exit_code=local.returncode)
+            print(f"Local Worker 异常退出，{delay} 秒后重启。", flush=True)
+        if self.restart_at is not None and stamp >= self.restart_at:
+            try:
+                launch("Local Worker", "src.local_worker", self.url)
+            except OSError:
+                record_connection_failure(self.journal, "worker_crashed")
+                self.restart_at = stamp + 60
+            else:
+                self.started = stamp
+                self.restart_at = None
+
+
 def main():
     parser = argparse.ArgumentParser(description="启动 InterestRead 本机工作台、API、Celery 和任务投递器")
     device = parser.add_mutually_exclusive_group()
@@ -154,14 +192,13 @@ def main():
         launch("Celery", "celery", "-A", "src.worker:celery_app", "worker", "--loglevel=INFO")
         launch("任务投递器", "src.worker")
         print(f"工作台 {url}/  |  按 Ctrl+C 停止本次启动的服务", flush=True)
+        supervisor = None
         if not args.no_opencli:
             start_local_worker(launch, url)
+            supervisor = LocalWorkerSupervisor(url)
         while True:
-            local = children.get("Local Worker")
-            if local is not None and local.poll() is not None:
-                if local.returncode:
-                    print("Local Worker 已退出，其他服务继续运行。", flush=True)
-                del children["Local Worker"]
+            if supervisor is not None:
+                supervisor.check(children, launch)
             check_children(children)
             time.sleep(.5)
     except KeyboardInterrupt:

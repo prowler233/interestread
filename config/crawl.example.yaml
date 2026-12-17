@@ -4,6 +4,9 @@
 enabled: true                 # 采集总开关，false 时所有来源均跳过。
 concurrency: 4                # NewsNow 和 OpenCLI 共用的并发上限。
 interval: 1                   # 有来源排队时，同一采集协程切换来源前的等待时间（秒）。
+per_source_share: 0.2         # 单个来源/小标题最多贡献的收录目标比例；小目标至少 min_source_quota 条。
+min_source_quota: 3
+filter_window: 100            # 采集→筛选在途候选窗口；满则暂停采集，进入筛选一个立即补一个。
 timeout: 20                   # 单次 HTTP 请求超时（秒）。
 retries: 2                    # HTTP 可重试错误的额外重试次数，0 表示只请求一次。
 max_response_bytes: 5000000   # 单次响应体大小上限（字节）。
@@ -16,7 +19,6 @@ local_fetch_window: 8         # 每个个人 Workflow 在途正文请求上限�
 local_fetch_timeout: 15        # 等待本机 Local Worker 读取 URL 的超时秒数。
 local_fetch_fallback: false    # 兼容旧快照字段；用户任务不再回退服务器抓取。
 local_collect_timeout: 30      # 等待本机 Worker 返回 NewsNow/RSS/Atom 来源采集结果的超时秒数。
-history_min_content_chars: 1   # PostgreSQL 历史正文可直接复用的最少字符数，可按站点调高避免复用摘要。
 
 # 预留给后续来源检测流程。
 checks:

@@ -21,12 +21,12 @@ class SettingsUnavailable(ValueError):
 
 
 LOCATIONS = [
-    {"key": "default_task_type, source_ids, keyword, notification_email", "scope": "user", "storage": "PostgreSQL user_preferences",
-     "edit_via": "PUT /api/me/preferences；整体替换，null 重置为应用中性初值，不读取全局个人偏好"},
+    {"key": "default_task_type, source_ids, keyword, hybrid_threshold, notification_email", "scope": "user", "storage": "PostgreSQL user_preferences",
+     "edit_via": "PUT /api/me/preferences；整体替换，null 清除个人覆盖"},
     {"key": "source_catalog, source_enabled, collection_limits", "scope": "server", "storage": "config/crawl.yaml",
      "edit_via": "部署者修改服务端文件或 CRAWL_* 环境变量；用户选择来源不改变目录和授权"},
-    {"key": "search_limits", "scope": "server", "storage": "config/filter.yaml",
-     "edit_via": "部署者仅设置查询拆分限制；此文件不再接受关键词"},
+    {"key": "search_limits, hybrid_threshold", "scope": "server", "storage": "config/filter.yaml",
+     "edit_via": "部署者设置查询拆分限制和向量筛选默认阈值"},
     {"key": "model, agent_limits, prompts", "scope": "server", "storage": "config/agent.yaml, config/prompts/",
      "edit_via": "部署者修改服务端策略；不接受个人设置覆盖预算上限和提示词"},
     {"key": "analysis_credentials, search_credentials", "scope": "user", "storage": "PostgreSQL user_credentials（加密）",
@@ -48,9 +48,11 @@ def build_user_settings(preferences, owner_id, personal=None):
     static = crawl.platforms.sources if personal is not None else []
     feeds, devices = personal if personal is not None else ([], [])
     merged = merge_directory(crawl, personal)
-    defaults = neutral_preferences()
+    defaults = neutral_preferences().model_copy(update={"hybrid_threshold": filter_settings.hybrid_threshold})
     saved = preferences.model_dump(mode="json", exclude_none=True)
     effective = resolve_preferences(preferences)
+    if effective.hybrid_threshold is None:
+        effective.hybrid_threshold = defaults.hybrid_threshold
     allowed_ids = {source.id for source in authorized_crawl(merged, owner_id).iter_sources() if source.enabled}
     selected = set(effective.source_ids or [])
     channels = {"newsnow": "newsnow", "RAJ": "feed", "platforms": "opencli"}
@@ -78,31 +80,38 @@ def build_user_settings(preferences, owner_id, personal=None):
     for sid, (device, key) in device_meta.items():
         authorized = key in (device["authorized"] or [])
         status = device["login_status"].get(key, "unknown")
+        errors = (device.get("connection_diagnostics") or {}).get("current", {})
         if not merged.enabled or not merged.platforms.enabled:
             reason = "disabled_by_server"
-        elif not authorized:
-            reason = "not_authorized"
-        elif key in usable_keys(device):
+        elif key in usable_keys(device) and authorized:
             reason = None
         elif not device["seen_at"] or device["seen_at"] < stamp - timedelta(minutes=2):
-            reason = "device_offline"
-        elif status == "not_logged_in":
+            reason = "connection_failed"
+        elif errors.get(key) == "login_required":
             reason = "not_logged_in"
-        elif status == "error":
-            reason = "login_error"
-        elif status == "unknown":
-            reason = "login_unknown"
         else:
-            reason = "status_stale"
+            reason = "connection_failed"
+        failure = "login_required" if reason == "not_logged_in" else None
+        if reason == "connection_failed":
+            if not device["seen_at"] or device["seen_at"] < stamp - timedelta(minutes=2):
+                failure = "heartbeat_expired"
+            elif not authorized:
+                failure = "legacy_authorization_missing"
+            elif device["checked_at"] and device["checked_at"] < stamp - timedelta(minutes=4):
+                failure = "login_status_expired"
+            else:
+                failure = errors.get(key) or errors.get("auth") or errors.get("bridge") or errors.get("catalog") or "status_unknown"
         enabled = bool(merged.enabled and merged.platforms.enabled)
         sources.append(SettingsSource(
             id=sid, name=key, channel="opencli", enabled=enabled,
             authorized=authorized, selected=sid in selected,
             unavailable_reason=reason,
-            available=bool(enabled and authorized and reason is None),
+            available=bool(enabled and authorized and reason is None), failure_reason=failure,
+            login_status=status,
         ))
     origins = {field: "user_preferences" if field in saved else "application_default"
                for field in ("default_task_type", "source_ids", "keyword", "notification_email")}
+    origins["hybrid_threshold"] = "user_preferences" if "hybrid_threshold" in saved else "server_config"
     from src.service.llm_service import model_catalog
     from config.api_settings import RetentionSettings
     agent = load_agent_settings()

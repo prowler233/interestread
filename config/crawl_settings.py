@@ -153,6 +153,12 @@ class CrawlSettings(BaseSettings):
     retries: int = Field(default=2, ge=0, le=5)
     concurrency: int = Field(default=4, ge=1, le=32)
     interval: float = Field(default=1, ge=0)
+    per_source_share: float = Field(default=0.2, gt=0, le=1,
+                                    description="单个来源最多贡献的收录目标比例，避免少数来源独占名额。")
+    min_source_quota: int = Field(default=3, ge=1, le=100,
+                                  description="单个来源至少可贡献的收录条数，避免小目标被过度拆碎。")
+    filter_window: int = Field(default=100, ge=1, le=1000,
+                               description="采集到筛选之间的在途候选窗口；窗口满则暂停采集，每有一个进入筛选立即补位。")
     max_response_bytes: int = Field(default=5_000_000, ge=1024, le=20_000_000)
     user_agent: str = "InteretRead/0.1"
     public_content_cache_ttl: int = Field(default=3600, ge=0, le=604800,
@@ -169,8 +175,6 @@ class CrawlSettings(BaseSettings):
                                        description="等待本机 Worker 读取 URL 的超时秒数。")
     local_collect_timeout: float = Field(default=30.0, ge=1, le=300,
                                          description="等待用户电脑返回 HTTP/Feed 来源采集结果的超时秒数。")
-    history_min_content_chars: int = Field(default=1, ge=1, le=100000,
-                                           description="PostgreSQL 历史正文可直接复用的最少字符数。")
     local_fetch_fallback: bool = Field(default=False,
                                        description="兼容旧快照的字段；用户任务不再回退服务器抓取。")
 

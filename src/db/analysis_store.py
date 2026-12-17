@@ -79,11 +79,12 @@ class AnalysisStore:
                 await self.message(session, "user", {"question": self.snapshot["question"]})
             else:
                 current = await self.state(session)
-                if current["resume_count"] >= self.limits.get("max_resumes", 3):
+                was_paused = current["status"] == "paused"
+                if not was_paused and current["resume_count"] >= self.limits.get("max_resumes", 3):
                     raise AgentLimit("max_resumes")
                 await session.execute(update(sessions_table).where(sessions_table.c.id == self.session_id).values(
                     status="running", finished_at=None, termination_reason=None,
-                    resume_count=sessions_table.c.resume_count + 1))
+                    resume_count=current["resume_count"] + int(not was_paused)))
                 await session.execute(update(models).where(models.c.session_id == self.session_id,
                     models.c.status == "running").values(status="interrupted", finished_at=stamp,
                                                         error_type="ExecutionInterrupted"))
@@ -140,6 +141,9 @@ class AnalysisStore:
 
     async def validate_action(self, action, state=None, session=None):
         """业务校验供通用循环调用；持久化前仍在事务内再次检查。"""
+        from src.service.investigation_policy import EXTERNAL_TOOLS, require_external_access
+        if any(call.name in EXTERNAL_TOOLS for call in action.tool_calls):
+            require_external_access(self)
         if action.final is not None and self.snapshot.get("conclusion_protocol") == "brief_v1":
             from src.reports.conclusion import validate_brief_summary
             validate_brief_summary(action.final)
@@ -340,6 +344,9 @@ class AnalysisStore:
     async def start_tool(self, call, canonical, *, previous_attempt_id=None, cache_scope=None):
         """按幂等键原子领取；并发调用等待结果，重试及恢复使用新令牌隔离旧提交。"""
         async with self.transaction() as session:
+            from src.service.investigation_policy import EXTERNAL_TOOLS, require_external_access
+            if call["name"] in EXTERNAL_TOOLS:
+                require_external_access(self)
             row = (await session.execute(select(tools).where(tools.c.id == call["id"],
                 tools.c.session_id == self.session_id))).mappings().one()
             if row["name"] != call["name"] or row["arguments"] != call["arguments"]:
@@ -506,7 +513,7 @@ class AnalysisStore:
                 from src.service.statistics_service import build_presentation
                 presentation = await build_presentation(session, self.session_id, self.snapshot, state, final.final)
             if status in ("success", "partial") and state["final_result"]:
-                # 最终分析与其引用的新资讯在同一事务提交，缓存丢失时复用已使用证据的快照。
+                # 最终分析与引用资讯的元数据在同一事务提交，引用片段独立保留。
                 from src.news.parse import NewsItem
                 from src.news.filter import FilterOutcome
                 from src.db.save_run_results import save_collected_news
@@ -524,6 +531,13 @@ class AnalysisStore:
                         [FilterOutcome(index=i, status="kept", reason="最终分析引用保留",
                             tags=[topic for topic,keys in categories.items() if str(item_identity(item,self.owner_id)) in keys])
                          for i,item in enumerate(snapshots)])
+                    from src.db.tables import collection_observations
+                    for key, item in state["evidence"].items():
+                        body_hash = (item.get("snapshot") or {}).get("content_hash")
+                        if key in ids and body_hash:
+                            await session.execute(update(collection_observations).where(
+                                collection_observations.c.run_id == self.run_id,
+                                collection_observations.c.news_item_id == key).values(content_hash=body_hash))
             stamp = now()
             await session.execute(update(sessions_table).where(sessions_table.c.id == self.session_id).values(
                 status=status, termination_reason=reason, finished_at=stamp))
@@ -546,24 +560,36 @@ class AnalysisStore:
 
     async def retain_candidate_evidence(self, items, *, library_ids=(), origin="collected",
                                         content_request_key=None, content_result=None):
-        """冻结读取内容；区分新采集、缓存候选与已保存正文，只有实际采集产生观察。"""
+        """数据库仅冻结元数据；完整正文按不可变批次保存在会话缓存。"""
+        from src.db.candidate_cache import CandidateCache, CandidateBatch
         from src.news.enrich import item_identity
+        snapshots = {}
+        cache = CandidateCache(self.session_id, ttl=max(86400, self.limits.get("deadline_seconds", 0)))
+        for item in items:
+            key = str(item_identity(item, self.owner_id))
+            snapshot = item.model_dump(mode="json", exclude={"content"}, exclude_none=True, exclude_defaults=True)
+            if item.content.strip():
+                cache_key = "body:" + key_for("content", item.model_dump(mode="json"))
+                await cache.put(cache_key, CandidateBatch(items=[item], output={}))
+                snapshot["cache_key"] = cache_key
+                snapshot["content_hash"] = hashlib.sha256(" ".join(item.content.split()).encode()).hexdigest()
+            snapshots[key] = snapshot
         async with self.transaction() as session:
             state = await self.state(session)
             evidence = dict(state["evidence"])
             for item in items:
                 key = str(item_identity(item, self.owner_id))
                 saved = dict(evidence.get(key, {"title": item.title, "url": str(item.url), "texts": []}))
-                # Redis 补齐空快照后冻结正文，缓存过期仍可继续分段读取。
+                # Redis 补齐正文后只保存引用；缓存过期需重新补取正文。
                 fills_empty = content_request_key and item.content.strip() and not any(
-                    (saved.get(field) or {}).get("content", "").strip()
+                    (saved.get(field) or {}).get("cache_key")
                     for field in ("library_snapshot", "snapshot"))
                 if key in library_ids:
                     # 检索库内资讯只冻结读取内容；不生成采集观察，也不覆盖本轮真实采集快照。
-                    saved["library_snapshot"] = item.model_dump(mode="json")
+                    saved["library_snapshot"] = snapshots[key]
                 elif origin == "collected" or fills_empty or (not saved.get("snapshot") and
                         (origin == "candidate" or not saved.get("library_snapshot"))):
-                    saved["snapshot"] = item.model_dump(mode="json")
+                    saved["snapshot"] = snapshots[key]
                     saved.pop("library_snapshot", None)
                 if content_request_key is not None:
                     saved["content_fetch_results"] = {**saved.get("content_fetch_results", {}),

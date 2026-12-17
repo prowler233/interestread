@@ -10,11 +10,12 @@ from src.tracing import trace_id as run_trace_id
 
 from config.filter_settings import KeywordSettings
 from src.db.failures import ErrorRead
+from src.service.device_diagnostics_service import ConnectionEvent
 from src.news.collect import CollectionResult
 from src.news.filter import FilterOutcome
 
 
-RunStatus = Literal["queued", "running", "success", "partial", "failed", "cancelled"]
+RunStatus = Literal["queued", "running", "paused", "success", "partial", "failed", "cancelled"]
 ExecutionMode = Literal["workflow", "agent"]
 ResolvedMode = Literal["workflow", "agent"]
 FilterStatus = Literal["kept", "excluded", "insufficient", "failed", "pending"]
@@ -132,13 +133,15 @@ class CredentialRead(BaseModel):
 
 
 class UserPreferencesBody(BaseModel):
-    """个人设置仅存用户表；null 重置到应用中性值，不从文件继承个人偏好。"""
+    """个人设置仅存用户表；null 清除该项个人覆盖。"""
     model_config = ConfigDict(extra="forbid")
     default_task_type: ExecutionMode | None = None
     source_ids: list[str] | None = None
     keyword: KeywordSettings | None = None
+    hybrid_threshold: float | None = Field(default=None, ge=-1, le=1, allow_inf_nan=False,
+        description="个人 Workflow 的 BGE-M3 余弦相似度阈值；留空使用服务器默认值。")
     notification_email: str | None = Field(default=None, min_length=3, max_length=320,
-        pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$", description="个人通知收件邮箱；当前仅保存设置，通知投递尚未实现。")
+        pattern=r"^[^@\s]+@[^@\s]+\.[^@\s]+$", description="Workflow 和 AI 调查结束通知的收件邮箱。")
 
     @field_validator("source_ids")
     @classmethod
@@ -203,6 +206,8 @@ class LocalItem(BaseModel):
 
 class DeviceExchange(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    connection_events: list[ConnectionEvent] = Field(default_factory=list, max_length=50)
+    connection_errors: dict[str, Literal["extension_disconnected", "daemon_stopped", "cli_missing", "timeout", "invalid_response", "command_failed", "status_unknown", "no_login_probe", "catalog_failed", "login_required"]] = Field(default_factory=dict, max_length=303)
     bridge: Literal["connected", "disconnected", "missing", "error"] | None = None
     login_status: dict[Capability, Literal["logged_in", "not_logged_in", "unknown", "error", "public"]] = Field(default_factory=dict, max_length=300)
     capabilities: list[Capability] | None = Field(default=None, max_length=300)
@@ -214,6 +219,7 @@ class DeviceExchange(BaseModel):
     execution_version: int | None = Field(default=None, ge=0)
     url: HttpUrl | None = None
     error_type: str | None = Field(default=None, max_length=80)
+    error_reason: str | None = Field(default=None, max_length=1000)
     claim_scope: Literal["builtin", "platform"] | None = None
     traceparent: str | None = Field(default=None, max_length=128,
         pattern=r"^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$")
@@ -233,6 +239,8 @@ class SettingsSource(BaseModel):
     authorized: bool
     selected: bool
     unavailable_reason: str | None = None
+    failure_reason: str | None = None
+    login_status: str | None = None
     available: bool = True
 
 
@@ -240,6 +248,7 @@ class DevicePairStart(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     client_id: str = Field(min_length=8, max_length=128, pattern=r"^[A-Za-z0-9._:-]+$")
     name: str = Field(min_length=1, max_length=64)
+    local: bool = False
 
 
 class DevicePairCode(BaseModel):
@@ -265,18 +274,21 @@ class RunCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     task_type: ExecutionMode | None = Field(default=None, description="workflow 关键词采集；agent 自主调查；省略时使用个人数据库模式，未设置采用应用缺省 agent")
     question: str | None = Field(default=None, min_length=1, max_length=4000,
-                                description="Agent 调查问题；第一版基于本站已入库资讯")
+                                description="AI 调查问题，按 investigation_scope 限定取证范围")
     analysis_provider: str | None = Field(default=None, pattern=r"^[a-z][a-z0-9_-]{0,63}$")
     analysis_model: str | None = Field(default=None, min_length=1, max_length=200)
+    investigation_scope: Literal["library", "comprehensive"] | None = None
     run_id: UUID | None = Field(default=None, description="可选幂等 ID；同一 ID 重复提交只返回已有任务")
     source_ids: list[str] | None = Field(default=None, min_length=1,
                                         description="从已启用且授权来源中选择；个人任务省略时使用个人来源选择，未选择时不能运行 Workflow")
     keyword: KeywordSettings | None = None
     max_items: int = Field(default=200, ge=1, le=5000,
-                           description="Workflow 任务总采集上限；按规范化 URL 去重后的有效资讯计数，与单来源 limit 独立。")
+                           description="Workflow 目标收录上限；通过关键词筛选且规范化 URL 去重后计数，排除项不占名额；来源耗尽时按实际数量结束。")
 
     @model_validator(mode="after")
     def validate_execution(self):
+        if self.task_type == "workflow" and self.investigation_scope is not None:
+            raise ValueError("调查范围仅适用于 AI 调查")
         if self.question is not None:
             self.question = self.question.strip()
             if not self.question:
@@ -314,11 +326,6 @@ class RunAccepted(TracedRun):
 from src.events.extract_event import Identity
 
 
-class TrackInvestigation(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    investigation_id: UUID
-
-
 class EventCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
     news_item_id: UUID
@@ -330,11 +337,8 @@ class EventCreate(BaseModel):
     deadline_seconds: int = Field(default=1800, ge=10, le=7200)
 
 
-class EventRefresh(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    run_id: UUID | None = None
-
 class RunRead(TracedRun):
+    target: int | None = None
     task_title: str | None = None
     event_id: UUID | None = None
     task_type: ExecutionMode
@@ -354,7 +358,26 @@ class RunRead(TracedRun):
     next_dispatch_at: datetime | None
     dispatch_error: str | None
 
+class RunDeleteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    run_ids: list[UUID] = Field(min_length=1, max_length=200)
+
+
+class RunDeleteResult(BaseModel):
+    deleted: list[UUID]
+
+
+class NewsTaskRead(BaseModel):
+    run_id: UUID
+    task_title: str
+    task_type: ExecutionMode
+    started_at: datetime
+    categories: list[str] = Field(default_factory=list)
+
+
 class NewsRead(BaseModel):
+    tasks: list[NewsTaskRead] = Field(default_factory=list)
+    category: str | None = None
     event_id: UUID | None = None
     purged_at: datetime | None = None
     id: UUID
@@ -362,21 +385,14 @@ class NewsRead(BaseModel):
     url: str
     channel: str
     source_id: str
-    source_item_id: str | None
     source_excerpt: str
-    content: str
-    content_length: int
-    author: str | None
+    source_details: dict = Field(default_factory=dict)
     published_at: datetime | None
-    rank: int | None
-    source_position: int | None
-    source_updated_at: datetime | None
-    version_summary: str
     filter_status: FilterStatus
     filter_reason: str
     tags: list[str]
     ai_summary: str | None
-    last_run_id: UUID
+    last_run_id: UUID | None = None
     first_seen_at: datetime
     last_seen_at: datetime
 
@@ -388,9 +404,7 @@ class ObservationRead(BaseModel):
     news_item_id: UUID
     channel: str
     source_id: str
-    source_item_id: str | None
-    rank: int | None
-    source_position: int | None
+    source_details: dict = Field(default_factory=dict)
     filter_status: FilterStatus
     filter_reason: str
     tags: list[str]
@@ -401,6 +415,10 @@ class Page[T](BaseModel):
     total: int
     limit: int
     offset: int
+
+
+class NewsPage(Page[NewsRead]):
+    unique_total: int | None = None
 
 class PipelineResult(BaseModel):
     run_id: UUID

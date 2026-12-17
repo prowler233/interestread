@@ -226,7 +226,7 @@ class EventPostgresTests(unittest.IsolatedAsyncioTestCase):
                 processing_runs.c.id == another))).scalar_one(), "cancelled")
 
     async def test_existing_pipeline_and_outbox(self):
-        from src.service.extraction_service import run_pipeline
+        from src.service.workflow.pipeline import run_pipeline
         crawl = CrawlSettings(newsnow=NewsNowSettings(enabled=False), platforms=PlatformSettings(enabled=False),
             RAJ=RAJSettings(feeds=[RAJSource(id="wire", name="Wire", url="https://wire.example/feed")]), interval=0)
         settings = FilterSettings(keyword=KeywordSettings(include=["Nova"]))

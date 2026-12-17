@@ -17,7 +17,7 @@ from src.db.tables import (
     device_jobs as jobs, device_pairings as pairings, processing_runs as runs,
     user_devices as devices, user_preferences, users,
 )
-from src.news.parse import normalize_url
+from src.news.parse import OpenCliAuthError, OpenCliCommandUnavailable, normalize_url
 from src.service.account_service import token_digest
 from src.service.personal_source_service import (
     BUILTIN_FETCH_URL, BUILTIN_HTTP_COLLECT, BUILTIN_CAPABILITIES,
@@ -25,7 +25,7 @@ from src.service.personal_source_service import (
 )
 from src.schemas import LocalItem
 from src.db.tables import task_outbox
-from src.service.workflow_stage_service import current_stage, wake_workflow
+from src.service.workflow.stage import current_stage, wake_workflow
 from src.tracing import current_traceparent, span, traceparent_for
 
 _execution = ContextVar("local_collection")
@@ -94,16 +94,22 @@ async def bind(sessions, owner, name):
     return {"id": uid, "token": token}
 
 
-async def pair_start(sessions, client_id, name):
+async def pair_start(sessions, client_id, name, *, auto_approve=False):
     """创建一次性配对请求；审批只接受已有网页会话，密钥不进入 URL 请求行。"""
     uid, secret = uuid4(), secrets.token_urlsafe(32)
     stamp = now()
     async with sessions.begin() as session:
         await session.execute(delete(pairings).where(
             pairings.c.expires_at < stamp - timedelta(days=1)))
-        await session.execute(insert(pairings).values(
+        values = dict(
             id=uid, secret_hash=token_digest(secret), client_id=client_id, name=name,
-            created_at=stamp, expires_at=stamp + PAIRING_TTL))
+            created_at=stamp, expires_at=stamp + PAIRING_TTL)
+        if auto_approve:
+            active_users = (await session.execute(select(users.c.id).where(
+                users.c.disabled_at.is_(None)).order_by(users.c.created_at).limit(2))).scalars().all()
+            if len(active_users) == 1:
+                values.update(approved_by=active_users[0], approved_at=stamp)
+        await session.execute(insert(pairings).values(**values))
     return {"request_id": str(uid), "secret": secret,
             "expires_at": (stamp + PAIRING_TTL).isoformat()}
 
@@ -182,6 +188,16 @@ async def _merge_device_rows(session, owner, keeper, duplicates):
                 alias.c.key == jobs.c.key).exists()))
         await session.execute(update(jobs).where(
             jobs.c.device_id == duplicate_id).values(device_id=keeper_id))
+    from src.db.tables import device_connection_events as history
+    for duplicate_id in duplicate_ids:
+        for event in (await session.execute(select(history).where(history.c.device_id == duplicate_id))).mappings().all():
+            values = dict(event, device_id=keeper_id)
+            statement = pg_insert(history).values(**values)
+            from sqlalchemy import func
+            await session.execute(statement.on_conflict_do_update(
+                index_elements=[history.c.device_id, history.c.event_id],
+                set_={"attempts": func.greatest(history.c.attempts, statement.excluded.attempts),
+                      "last_at": func.greatest(history.c.last_at, statement.excluded.last_at)}))
     await _remap_preferences(session, owner, keeper_id, duplicate_ids)
     await session.execute(delete(devices).where(devices.c.id.in_(duplicate_ids)))
     await session.execute(update(devices).where(devices.c.id == keeper_id).values(
@@ -261,7 +277,10 @@ async def set_caps(session, device, found, granted):
     uid = device["id"]
     await session.execute(update(devices).where(devices.c.id == uid).values(
         capabilities=list(dict.fromkeys(found)), authorized=granted))
-    await session.execute(delete(jobs).where(jobs.c.device_id == uid, jobs.c.capability.not_in(usable_keys(device).intersection(granted))))
+    # 撤权仍清理请求；登录态变化只撤回未领取的任务，保留已领取的失败回传和完成记录。
+    await session.execute(delete(jobs).where(jobs.c.device_id == uid, or_(
+        jobs.c.capability.not_in(granted),
+        and_(jobs.c.claim.is_(None), jobs.c.capability.not_in(usable_keys(device))))))
     await prune(session, device["user_id"], f"device-{uid.hex}-",
                 {device_source(device, key).id for key in granted if is_platform_capability(key)})
 
@@ -273,7 +292,7 @@ async def authorize(sessions, owner, uid, keys):
         if not device or not set(keys) <= set(device["capabilities"]):
             raise ValueError("设备或能力不可用")
         if set(keys) - set(device["authorized"]) - usable_keys(device):
-            raise ValueError("平台未登录、状态不可确认或设备离线，请登录后等待同步")
+            raise ValueError("平台能力暂不可使用，请检查连接或登录状态后等待同步")
         await set_caps(session, device, device["capabilities"], keys)
 
 
@@ -287,6 +306,8 @@ async def exchange(sessions, token, body):
         if not device:
             raise PermissionError
         uid = device["id"]
+        from src.service.device_diagnostics_service import save_connection_events
+        await save_connection_events(session, device, body.connection_events)
         if device["seen_at"] is None or device["seen_at"] < now() - timedelta(seconds=20):
             await session.execute(update(devices).where(devices.c.id == uid).values(seen_at=now()))
         if body.capabilities is not None:
@@ -297,16 +318,19 @@ async def exchange(sessions, token, body):
                 # 临时诊断失败不能清空已保存授权；旧平台等待重新发现。
                 found.extend(k for k in device["capabilities"] if is_platform_capability(k))
             statuses = {key: body.login_status.get(key, "unknown") for key in found}
-            if body.bridge and body.bridge != "connected":
-                for key in found:
-                    if statuses[key] == "logged_in":
-                        statuses[key] = "unknown"
             if body.bridge:
                 # 保留键不符合能力名称格式，不参与授权或任务领取。
                 statuses["_bridge"] = body.bridge
             stamp = now()
+            diagnostics = dict(device.get("connection_diagnostics") or {})
+            errors = {k: v for k, v in body.connection_errors.items()
+                      if k in found or k in ("bridge", "auth", "catalog")}
+            diagnostics["current"] = errors
+            if errors:
+                diagnostics.update(last_failure=errors, failed_at=stamp.isoformat())
             await session.execute(update(devices).where(devices.c.id == uid).values(
-                login_status=statuses, checked_at=stamp, seen_at=stamp))
+                login_status=statuses, checked_at=stamp, seen_at=stamp,
+                connection_diagnostics=diagnostics))
             device = dict(device, login_status=statuses, checked_at=stamp, seen_at=stamp, capabilities=found)
             # 经网页登录配对的设备由本机登录态决定可用能力，凭据恢复后无需再次手动授权。
             granted = list(found) if device.get("client_id") else device["authorized"]
@@ -314,13 +338,17 @@ async def exchange(sessions, token, body):
             return {}
         generation = select(task_outbox.c.workflow["generation"].as_integer()).where(
             task_outbox.c.run_id == runs.c.id).correlate(runs).scalar_subquery()
+        available = authorized_jobs(device)
+        if body.job_id and not body.ok:
+            # 已领取的请求可回报掉线/失效原因，即使刚同步成不可领取状态。
+            available |= set(device["authorized"] or [])
         valid = select(jobs).join(runs).where(jobs.c.device_id == uid,
             runs.c.owner_id == device["user_id"],
             or_(and_(runs.c.status == "running", jobs.c.version == runs.c.execution_version,
                      runs.c.lease_expires_at > now()),
                 and_(runs.c.status.in_(("queued", "running")), jobs.c.version == generation)),
             jobs.c.expires_at > now(), jobs.c.result.is_(None),
-            jobs.c.capability.in_(authorized_jobs(device))).with_for_update(skip_locked=not body.job_id)
+            jobs.c.capability.in_(available)).with_for_update(skip_locked=not body.job_id)
         if body.job_id:
             # 与创建、超时恢复保持父任务先于设备请求的锁顺序。回传不能因行锁而静默丢失。
             parent = await session.scalar(select(runs.c.id).join(jobs).where(
@@ -362,11 +390,16 @@ async def exchange(sessions, token, body):
             result = {"ok": body.ok, "data": [item.model_dump(mode="json") for item in items]}
             if body.error_type:
                 result["error_type"] = body.error_type[:80]
+            if body.error_reason:
+                from src.tracing import redact
+                result["error_reason"] = redact(body.error_reason)[:1000]
             if len(json.dumps(result, ensure_ascii=False).encode()) > crawl.max_response_bytes:
                 result = {"ok": False, "data": [], "error_type": "ResponseTooLarge"}
             with span("device.result", run_id=row["run_id"],
                       headers={"traceparent": body.traceparent} if body.traceparent else None):
-                await session.execute(update(jobs).where(jobs.c.id == row["id"]).values(result=result))
+                from src.db.candidate_cache import PayloadCache
+                reference = await PayloadCache(row["run_id"]).save(row["id"], result)
+                await session.execute(update(jobs).where(jobs.c.id == row["id"]).values(result=reference))
                 await wake_workflow(session, row["run_id"])
             return {"accepted": True}
         with span("device.claim", run_id=row["run_id"]):
@@ -382,6 +415,20 @@ async def exchange(sessions, token, body):
             return response
 
 
+def _platform_result(payload):
+    if payload and payload.get("ok") is True:
+        return json.dumps(payload).encode()
+    error = (payload or {}).get("error_type")
+    reason = (payload or {}).get("error_reason")
+    if error == "OpenCliAuthError":
+        raise OpenCliAuthError("本机 OpenCLI 未登录或登录已失效")
+    if error == "OpenCliCommandUnavailable":
+        raise OpenCliCommandUnavailable("本机 OpenCLI 命令不可用或未返回可解析的列表")
+    if error in ("TimeoutError", "ReadTimeout", "ConnectTimeout"):
+        raise TimeoutError("本机 OpenCLI 命令超时")
+    raise LocalCollectionFailed(f"本机 OpenCLI 执行失败：{reason or error or '设备未返回结果'}")
+
+
 async def request_local(settings, source):
     sessions, run_id, version, operation = _execution.get()
     uid = UUID(source.id.split("-")[1])
@@ -389,7 +436,7 @@ async def request_local(settings, source):
     key = hashlib.sha256(json.dumps([operation, source.id, source.query, source.limit]).encode()).hexdigest()
     stage = current_stage.get()
     if stage and (result := stage.result(key)) is not None:
-        return json.dumps(result).encode()
+        return _platform_result(result)
     async with sessions.begin() as session:
         run = await guard(session, run_id, version)
         if stage:
@@ -398,11 +445,12 @@ async def request_local(settings, source):
             devices.c.user_id == run["owner_id"]))).mappings().one_or_none()
         if (not device or capability not in device["authorized"] or capability not in usable_keys(device)
                 or source.id != device_source(device, capability).id):
-            raise ValueError("设备未授权")
+            raise OpenCliCommandUnavailable("设备离线、未登录或平台能力未授权")
         row = (await session.execute(select(jobs).where(jobs.c.run_id == run_id,
             jobs.c.key == key))).mappings().one_or_none()
-        if row and row["result"] is not None and row["result"].get("ok") and (not stage or row["version"] == version):
-            return json.dumps(row["result"]).encode()
+        if row and row["result"] is not None and (not stage or row["version"] == version):
+            from src.db.candidate_cache import PayloadCache
+            return _platform_result(await PayloadCache.resolve(row["result"]))
         if not device["seen_at"] or device["seen_at"] < now() - timedelta(minutes=2):
             raise ValueError("本地设备离线")
         if row and row["version"] == version and row["result"] is None and row["expires_at"] > now():
@@ -424,7 +472,8 @@ async def request_local(settings, source):
             if result is None:
                 raise ValueError("设备未及时返回或授权已撤回")
             if result.result is not None:
-                return json.dumps(result.result).encode()
+                from src.db.candidate_cache import PayloadCache
+                return _platform_result(await PayloadCache.resolve(result.result))
 
 
 def _validate_fetched_page(result, target):
@@ -477,7 +526,8 @@ async def request_local_url(settings, url, *, timeout=None):
             .with_for_update())).mappings().one_or_none()
         if row and row["result"] is not None and row["version"] == version:
             if row["result"].get("ok"):
-                return _validate_fetched_page(row["result"], normalized)
+                from src.db.candidate_cache import PayloadCache
+                return _validate_fetched_page(await PayloadCache.resolve(row["result"]), normalized)
             raise LocalFetchFailed(row["result"].get("error_type") or "本地设备读取失败")
         if (row and row["version"] == version and row["result"] is None
                 and row["expires_at"] > now() and row["device_id"] == device["id"]):
@@ -511,7 +561,8 @@ async def request_local_url(settings, url, *, timeout=None):
             if result is None:
                 raise LocalFetchFailed("设备授权已撤回或任务已被移除")
             if result["result"] is not None:
-                return _validate_fetched_page(result["result"], normalized)
+                from src.db.candidate_cache import PayloadCache
+                return _validate_fetched_page(await PayloadCache.resolve(result["result"]), normalized)
             if result["expires_at"] <= now():
                 raise LocalFetchFailed("本地设备未及时返回")
 
@@ -532,7 +583,8 @@ def _http_collect_descriptor(settings, source):
 def _validate_http_collect_result(result):
     if not result or result.get("ok") is not True:
         error_type = (result or {}).get("error_type") or "本机来源采集失败"
-        raise LocalCollectionFailed(f"本机设备采集失败：{error_type}")
+        reason = (result or {}).get("error_reason")
+        raise LocalCollectionFailed(f"本机设备采集失败：{error_type}" + (f"（{reason}）" if reason else ""))
     data = result.get("data") or []
     if not isinstance(data, list) or len(data) > 100:
         raise LocalCollectionFailed("本机设备返回的来源数据格式无效")
@@ -581,7 +633,8 @@ async def request_local_http_collect(settings, source, *, timeout=None):
         row = (await session.execute(select(jobs).where(jobs.c.run_id == run_id, jobs.c.key == key)
             .with_for_update())).mappings().one_or_none()
         if row and row["result"] is not None and row["version"] == version:
-            return _validate_http_collect_result(row["result"])
+            from src.db.candidate_cache import PayloadCache
+            return _validate_http_collect_result(await PayloadCache.resolve(row["result"]))
         if (row and row["version"] == version and row["result"] is None
                 and row["expires_at"] > now() and row["device_id"] == device["id"]):
             job_id = row["id"]
@@ -615,6 +668,7 @@ async def request_local_http_collect(settings, source, *, timeout=None):
             if result is None:
                 raise LocalCollectionFailed("设备授权已撤回或任务已被移除")
             if result["result"] is not None:
-                return _validate_http_collect_result(result["result"])
+                from src.db.candidate_cache import PayloadCache
+                return _validate_http_collect_result(await PayloadCache.resolve(result["result"]))
             if result["expires_at"] <= now():
                 raise LocalCollectionFailed("等待用户设备离线或采集超时，未回退服务器抓取")
