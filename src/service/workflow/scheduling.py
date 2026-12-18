@@ -111,24 +111,16 @@ def distribute_quotas(total: int, sections: list[PollSection]) -> dict[str, int]
 
 def keyword_paging(quota: int, keyword_count: int, *, per_keyword_limit: int | None = None,
                    page_size: int | None = None) -> tuple[int, int, int]:
-    """由最终目标动态计算每个（来源, 关键词）的 (m, n, 每页 p)。
+    """由最终目标计算最终有效入库上限 m；每页 p 是采集页大小，不按 m 限流。
 
-    小标题配额 Q 按该小标题关键词数 K 均分得到每个关键词的有效份额
-    m = ceil(Q / K)。每页 p 默认取 min(5, m)，轮数 n = ceil(m / p)；
-    因此当目标使 m=15 时，恰好是每页 5 条、最多 3 轮，而不是写死的数字。
-    显式传入 per_keyword_limit/page_size 时仅在对应项上覆盖。
+    m = ceil(Q / K)，只用于 coordinator.keep 的真实有效入库计数（过滤/去重后才计入）。
+    每页 p 默认 5 条；n = ceil(m / p) 只是理想情况下的预计页数，用于展示，
+    不能作为停止翻页的依据——翻页一直持续到真正有效入库达到 m 或来源耗尽。
     """
     q = max(0, int(quota))
     k = max(1, int(keyword_count))
-    if per_keyword_limit is not None:
-        m = max(1, int(per_keyword_limit))
-    else:
-        m = max(1, ceil(q / k))
-    if page_size is not None:
-        p = max(1, int(page_size))
-    else:
-        p = min(5, m)
-    p = max(1, min(p, m))
+    m = max(1, int(per_keyword_limit)) if per_keyword_limit is not None else max(1, ceil(q / k))
+    p = max(1, int(page_size)) if page_size is not None else 5
     return m, max(1, ceil(m / p)), p
 
 
@@ -168,7 +160,7 @@ class PollingController:
 
     def _source(self, source_id: str) -> dict:
         return self.state["sources"].setdefault(source_id, {
-            "cursor": {}, "rounds": {}, "seen": [], "stats": {
+            "cursor": {}, "rounds": {}, "exhausted": [], "seen": [], "stats": {
                 "raw_count_known": 0, "raw_unknown_count": 0, "examined_count": 0,
                 "valid_count": 0, "skipped_count": 0, "skip_reasons": {},
                 "duplicate_count": 0, "limited_count": 0, "max_items_limited_count": 0,
@@ -188,9 +180,10 @@ class PollingController:
                           coordinator) -> bool:
         state = self._source(source_id)
         limit = self.limits[section.key]
-        rounds = state["rounds"].get(self._round_key(section.key, keyword), 0)
-        if rounds >= limit["n"]:
+        key = self._round_key(section.key, keyword)
+        if key in state.get("exhausted", []):
             return False
+        # m 只统计真正去重、语义通过并成功入库的有效资讯；未达标则继续翻页。
         return coordinator.keyword_kept.get(coordinator.keyword_key(source_id, keyword), 0) < limit["m"]
 
     def plan_source(self, source_id: str, coordinator) -> list[dict]:
@@ -213,10 +206,12 @@ class PollingController:
                 break
         return jobs
 
-    def page_cursor(self, section_key: str, rounds_used: int) -> dict:
-        """该小标题动态分页游标；不支持分页时首轮一次取 m 条再缓存。"""
+    def page_cursor(self, section_key: str, rounds_used: int, *,
+                    fallback_limit: int = 100) -> dict:
+        """分页游标；不支持分页时首轮一次取平台可返回的全部（上限 100 条）再缓存。"""
         limit = self.limits[section_key]
-        return {"page": int(rounds_used), "page_size": limit["page_size"], "limit": limit["m"]}
+        return {"page": int(rounds_used), "page_size": limit["page_size"],
+                "limit": max(1, min(int(fallback_limit), 100))}
 
     def commit_query(self, source_id: str, job: dict) -> None:
         state = self._source(source_id)
@@ -227,8 +222,12 @@ class PollingController:
         state["rounds"][key] = int(state["rounds"].get(key, 0)) + 1
 
     def exhaust_keyword(self, source_id: str, section: PollSection, keyword: str) -> None:
+        """来源分页耗尽或缓存消费完；独立于有效配额，不能把 rounds 写成 n 来假装耗尽。"""
         state = self._source(source_id)
-        state["rounds"][self._round_key(section.key, keyword)] = self.limits[section.key]["n"]
+        exhausted = state.setdefault("exhausted", [])
+        key = self._round_key(section.key, keyword)
+        if key not in exhausted:
+            exhausted.append(key)
 
     def seen_urls(self, source_id: str) -> set[str]:
         return set(self._source(source_id)["seen"])

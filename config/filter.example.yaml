@@ -11,7 +11,7 @@ search_max_chars: 200
 # embedding_tokenizer_path: .state/bge-m3/tokenizer.json
 # embedding_model_version: bge-m3-int8-v1
 # hybrid_threshold: 0.56
-# hybrid_dense_threshold: 0.8
+# hybrid_dense_threshold: 0.5
 # hybrid_dense_weight: 0.6
 # hybrid_sparse_weight: 0.4
 # embedding_onnx_threads: 2

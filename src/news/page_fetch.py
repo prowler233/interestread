@@ -74,9 +74,12 @@ class _PageParser(HTMLParser):
         self.title = []
         self.text = []
         self.meta = {}
+        self.paragraphs = []
         self.skip = 0
         self.in_title = False
         self.in_head = False
+        self.in_paragraph = 0
+        self._paragraph = []
 
     def handle_starttag(self, tag, attrs):
         tag = tag.lower()
@@ -89,6 +92,11 @@ class _PageParser(HTMLParser):
             name = (values.get("property") or values.get("name") or "").lower()
             if name and values.get("content"):
                 self.meta.setdefault(name, values["content"].strip())
+        if tag == "p":
+            self.in_paragraph += 1
+            self._paragraph = []
+        elif tag == "br" and self.in_paragraph:
+            self._paragraph.append(" ")
         if tag in ("script", "style", "noscript", "svg", "template"):
             self.skip += 1
         elif tag in ("p", "br", "div", "article", "section", "li", "h1", "h2", "h3"):
@@ -108,12 +116,20 @@ class _PageParser(HTMLParser):
             self.skip -= 1
         elif tag in ("p", "div", "article", "section", "li", "h1", "h2", "h3"):
             self.text.append(" ")
+        if tag == "p" and self.in_paragraph:
+            self.in_paragraph -= 1
+            paragraph = " ".join("".join(self._paragraph).split())
+            if len(paragraph) >= 20:
+                self.paragraphs.append(paragraph)
+            self._paragraph = []
 
     def handle_data(self, data):
         if self.in_title:
             self.title.append(data)
         elif not self.skip and not self.in_head:
             self.text.append(data)
+            if self.in_paragraph:
+                self._paragraph.append(data)
 
 
 def _decode(data, content_type):
@@ -125,6 +141,22 @@ def _decode(data, content_type):
         return data.decode("utf-8", "replace")
 
 
+def concise_excerpt(value, limit=500):
+    """把页面正文/摘要压成可读短摘要：去 Markdown 链接、标签和 Steam 导航前缀。"""
+    text = str(value or "")
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", text)
+    text = re.sub(r"\[[^\]]*\]\([^)]*\)", " ", text)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = " ".join(text.split())
+    if "All Games >" in text:
+        text = text[text.rfind("All Games >"):]
+    if text.startswith(("Sign in Store Home", "Store Home Discovery Queue")):
+        return ""
+    if limit > 0 and len(text) > limit:
+        text = text[:limit].rstrip() + "…"
+    return text
+
+
 def extract_page(data, content_type, url):
     """从 HTML/文本响应提取标题、正文和作者/发布时间等元数据。"""
     mime = content_type.split(";", 1)[0].strip().lower()
@@ -134,7 +166,7 @@ def extract_page(data, content_type, url):
         title = (lines[0] if lines else url)[:1000]
         content = text.strip()
         return {"title": title or url, "url": url, "content": content,
-                "author": "", "source_excerpt": content[:2000], "published_at": ""}
+                "author": "", "source_excerpt": concise_excerpt(content, 600), "published_at": ""}
     parser = _PageParser()
     parser.feed(text)
     parser.close()
@@ -146,8 +178,17 @@ def extract_page(data, content_type, url):
     author = (parser.meta.get("author") or parser.meta.get("article:author") or "").strip()
     published = (parser.meta.get("article:published_time") or parser.meta.get("datepublished")
                  or parser.meta.get("og:published_time") or "").strip()
+    description = ""
+    for key in ("description", "og:description", "twitter:description"):
+        description = concise_excerpt(parser.meta.get(key) or "", 600)
+        if description:
+            break
+    if not description:
+        description = concise_excerpt(next((p for p in parser.paragraphs if len(p) >= 20), ""), 600)
+    if not description:
+        description = concise_excerpt(content, 600)
     return {"title": title[:1000], "url": url, "content": content,
-            "author": author[:256], "source_excerpt": content[:2000], "published_at": published[:80]}
+            "author": author[:256], "source_excerpt": description, "published_at": published[:80]}
 
 
 async def fetch_url_page(raw_url, *, timeout=DEFAULT_TIMEOUT, max_bytes=DEFAULT_MAX_BYTES,

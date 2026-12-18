@@ -116,7 +116,7 @@ class FilterSystemSettings(BaseSettings):
     embedding_tokenizer_path: str = str(ROOT.parent / ".state/bge-m3/tokenizer.json")
     embedding_model_version: str = "bge-m3-int8-v1"
     hybrid_threshold: float = Field(default=0.56, ge=-1, le=1)
-    hybrid_dense_threshold: float = Field(default=0.8, gt=-1, le=1)
+    hybrid_dense_threshold: float = Field(default=0.5, gt=-1, le=1)
     hybrid_dense_weight: float = Field(default=0.6, gt=0, le=1)
     hybrid_sparse_weight: float = Field(default=0.4, gt=0, le=1)
     # 旧任务快照可能带有该字段；语义筛选改为全量混合评分后不再使用。
@@ -158,7 +158,7 @@ class FilterSettings(BaseModel):
     embedding_tokenizer_path: str = str(ROOT.parent / ".state/bge-m3/tokenizer.json")
     embedding_model_version: str = "bge-m3-int8-v1"
     hybrid_threshold: float = Field(default=0.56, ge=-1, le=1)
-    hybrid_dense_threshold: float = Field(default=0.8, gt=-1, le=1)
+    hybrid_dense_threshold: float = Field(default=0.5, gt=-1, le=1)
     hybrid_dense_weight: float = Field(default=0.6, gt=0, le=1)
     hybrid_sparse_weight: float = Field(default=0.4, gt=0, le=1)
     # 旧任务快照可能带有该字段；语义筛选改为全量混合评分后不再使用。

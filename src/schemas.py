@@ -220,6 +220,7 @@ class DeviceExchange(BaseModel):
     url: HttpUrl | None = None
     error_type: str | None = Field(default=None, max_length=80)
     error_reason: str | None = Field(default=None, max_length=1000)
+    pagination: bool | None = None
     claim_scope: Literal["builtin", "platform"] | None = None
     traceparent: str | None = Field(default=None, max_length=128,
         pattern=r"^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$")

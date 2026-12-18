@@ -13,6 +13,7 @@ from src.service.analysis_service import MODEL_FAILURE_MESSAGES, analysis_result
 from src.service.evaluation_service import evaluate, saved_review
 from src.reports.conclusion import brief_rows
 from src.reports.overview import history, overview, agent_topics
+from src.news.page_fetch import concise_excerpt
 from src.service.run_service import RunNotFound, RunResultUnavailable, require_run
 
 REPORT_ROOT = Path(__file__).resolve().parents[1] / "reports"
@@ -280,8 +281,10 @@ async def workflow_report(sessions,run,prior):
                 link = escape(row["title"])
                 if public_link(row["url"]):
                     link = f'<a href="{escape(row["url"])}" rel="noopener noreferrer">{link} ↗</a>'
+                # 无 AI 摘要时只展示清洗并限长的来源摘要，避免整页导航/长文挤满报告。
+                summary_text = row["ai_summary"] or concise_excerpt(row["source_excerpt"] or "", 300)
                 sections.append(f'<article class="story">{link}<small>{escape(row["source_id"])}</small>'
-                                + paragraphs(row["ai_summary"] or row["source_excerpt"] or "")+'</article>')
+                                + paragraphs(summary_text)+'</article>')
         distribution.append((topic["title"],included))
         sections.append("</section>")
     items = {str(r["id"]):r["source_id"] for r in rows}

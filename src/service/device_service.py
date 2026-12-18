@@ -388,6 +388,8 @@ async def exchange(sessions, token, body):
                     if not item.title.strip() or not item.content.strip():
                         return {}
             result = {"ok": body.ok, "data": [item.model_dump(mode="json") for item in items]}
+            if body.pagination is not None:
+                result["pagination"] = body.pagination
             if body.error_type:
                 result["error_type"] = body.error_type[:80]
             if body.error_reason:

@@ -34,7 +34,7 @@ type Run = {
   task_title?: string;
   summary: {
     sources?: number;
-    filter?: { kept: number; excluded: number };
+    filter?: { kept: number; excluded: number; insufficient?: number };
     analyzed?: number;
     reused?: number;
     max_items?: number | null;
@@ -42,6 +42,9 @@ type Run = {
     completion_reason?: string;
     collection_stop_reason?: string | null;
     filter_window?: number | null;
+    filter_excluded_count?: number;
+    processing_error_count?: number;
+    failed_source_count?: number;
     progress?: Partial<Progress>;
     diagnostics?: Diagnostics;
   };
@@ -63,6 +66,7 @@ type DiagnosticFailure = {
   http_status?: number | null;
 };
 type Diagnostics = {
+  metrics?: { filter_excluded: number; processing_errors: number; failed_sources: number };
   funnel?: {
     sources?: {
       total: number;
@@ -742,6 +746,11 @@ onUnmounted(() => clearInterval(timer));
       :active="progressFor(selected)" />
     <div v-if="selected.summary.filter" class="card">
       <strong>保留 {{ selected.summary.filter.kept }} 条资讯</strong>
+      <p class="metrics-line">
+        <span>筛选淘汰 <b>{{ selected.summary.filter_excluded_count ?? ((selected.summary.filter.excluded ?? 0) + (selected.summary.filter.insufficient ?? 0)) }}</b> 条</span>
+        <span>处理异常 <b>{{ selected.summary.processing_error_count ?? 0 }}</b></span>
+        <span>整源失败 <b>{{ selected.summary.failed_source_count ?? selected.summary.diagnostics?.funnel?.sources?.failed ?? 0 }}</b> 个来源</span>
+      </p>
       <p v-if="selected.summary.max_items">目标 {{ selected.summary.max_items }} 条通过筛选且 URL 去重的资讯。</p>
       <p v-if="selected.summary.target_shortfall" class="alert">本次距目标还差 {{ selected.summary.target_shortfall }} 条；{{
         selected.summary.completion_reason === "errors_limited"
@@ -760,7 +769,7 @@ onUnmounted(() => clearInterval(timer));
           <dd>
             成功 {{ selected.summary.diagnostics.funnel.sources.success }} ·
             无数据 {{ selected.summary.diagnostics.funnel.sources.empty }} ·
-            失败
+            整源失败
             {{ selected.summary.diagnostics.funnel.sources.failed }}
             <template v-if="selected.summary.diagnostics.funnel.sources.skipped"
               >· 未执行
@@ -799,8 +808,8 @@ onUnmounted(() => clearInterval(timer));
         <template v-if="selected.summary.diagnostics.funnel.keyword">
           <dt>语义筛选</dt>
           <dd>
-            保留 {{ selected.summary.diagnostics.funnel.keyword.kept }} · 排除
-            {{ selected.summary.diagnostics.funnel.keyword.excluded }} · 失败
+            保留 {{ selected.summary.diagnostics.funnel.keyword.kept }} · 筛选淘汰
+            {{ selected.summary.diagnostics.funnel.keyword.excluded }} · 处理异常
             {{ selected.summary.diagnostics.funnel.keyword.failed }}
           </dd>
         </template>
@@ -1072,4 +1081,5 @@ summary {
     grid-template-columns: 1fr;
   }
 }
+.metrics-line { display: flex; flex-wrap: wrap; gap: .4rem 1rem; margin: .35rem 0; }
 </style>

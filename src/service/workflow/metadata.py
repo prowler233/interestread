@@ -14,11 +14,12 @@ def apply_url_metadata(item: NewsItem, page: dict) -> NewsItem:
         if title:
             updates["title"] = title[:1000]
     if not (item.source_excerpt or "").strip():
+        from src.news.page_fetch import concise_excerpt
         excerpt = str(page.get("source_excerpt") or "").strip()
         if not excerpt:
-            excerpt = str(page.get("content") or "").strip()[:2000]
+            excerpt = concise_excerpt(page.get("content") or "", 600)
         if excerpt:
-            updates["source_excerpt"] = excerpt[:4000]
+            updates["source_excerpt"] = excerpt[:1000]
     return item.model_copy(update=updates) if updates else item
 
 

@@ -163,7 +163,7 @@ async function change() {
         v-model.number="hybridThreshold"
         :placeholder="'服务器默认 ' + settings?.defaults.hybrid_threshold"
       />
-      <small>稠密与稀疏向量融合后的语义相似度阈值（默认 0.56）；高置信稠密余弦另有 0.8 兜底。留空使用服务器默认值，只对新建的 Workflow 生效。</small>
+      <small>稠密与稀疏向量融合后的语义相似度阈值（默认 0.56）；高置信稠密余弦另有 0.5 兜底。留空使用服务器默认值，只对新建的 Workflow 生效。</small>
     </label>
     <label
       >通知邮箱<input

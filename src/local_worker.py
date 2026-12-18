@@ -18,9 +18,9 @@ from uuid import uuid4
 import httpx
 
 from config.crawl_settings import CrawlSettings, NewsNowSource, RAJSource
-from src.news.page_fetch import fetch_http_resource, fetch_url_page, validate_public_url
+from src.news.page_fetch import concise_excerpt, fetch_http_resource, fetch_url_page, validate_public_url
 from src.news.collect import _run_opencli
-from src.news.parse import (OpenCliAuthError, OpenCliCommandUnavailable, SourceError, ParseStats,
+from src.news.parse import (OpenCliAuthError, OpenCliCommandUnavailable, OpenCliError, SourceError, ParseStats,
                             normalize_url, opencli_auth_failure, parse_source)
 from src.schemas import DeviceExchange, LocalItem
 from src.tracing import (
@@ -33,6 +33,8 @@ FETCH_URL_CAPABILITY = "fetch_url"
 HTTP_COLLECT_CAPABILITY = "http_collect"
 BUILTIN_CAPABILITIES = (FETCH_URL_CAPABILITY, HTTP_COLLECT_CAPABILITY)
 HTTP_SLOT_CONCURRENCY = 4
+LOGIN_STATUS_TTL_SECONDS = 600
+AUTH_FAILURE_COOLDOWN_SECONDS = 600
 
 
 logger = logging.getLogger(__name__)
@@ -177,6 +179,17 @@ def probe_error(exc):
     return "timeout" if isinstance(exc, TimeoutError) else "cli_missing" if isinstance(exc, FileNotFoundError) else "command_failed" if isinstance(exc, SourceError) else "invalid_response" if isinstance(exc, (ValueError, KeyError, TypeError, AttributeError)) else "command_failed"
 
 
+_BROWSER_CONNECTION_ERROR = re.compile(
+    r"BROWSER_CONNECT|BROWSER_|Detached while handling command|Pre-navigation.*failed|"
+    r"browser extension|about:blank|Target closed|Session closed|daemon.*(?:stopp|unreach)|"
+    r"ECONNREFUSED|此命令需要已连接的浏览器扩展", re.I)
+
+
+def _is_browser_connection_error(exc):
+    return isinstance(exc, (OpenCliError, OpenCliCommandUnavailable)) and bool(
+        _BROWSER_CONNECTION_ERROR.search(str(exc)))
+
+
 async def bridge_status(settings, errors=None):
     """读取 OpenCLI 诊断结果，忽略浏览器配置、身份等其他字段。"""
     try:
@@ -288,16 +301,22 @@ async def fetch_url(url, *, settings=None, authorized=None):
                          if key not in BUILTIN_CAPABILITIES and " " in key
                          and key.split()[0].lower() in host_labels), None)
     if browser_site:
-        # 只有用户已明确授权的本地站点能力才复用本机 OpenCLI 登录态。
-        output = await _run_opencli(
-            settings, "web", "read", "--url", str(target), "--stdout", "true",
-            "--download-images", "false", "--frames", "none", "--site-session", "persistent",
-        )
-        header, separator, content = output.decode("utf-8", "replace").partition("\n\n---\n\n")
-        if separator and content.strip():
-            title = header.removeprefix("# ").strip() or str(target)
-            return LocalItem(title=title[:1000], url=str(target), author="", source_excerpt="",
-                             content=content.strip()[:500_000], published_at="").model_dump(mode="json")
+        # 只有用户已明确授权的本地站点能力才复用本机 OpenCLI 登录态；浏览器命令
+        # detached/超时/登录态失效时退回普通公开 HTTP 读取，避免让单条元数据补全整条失败。
+        try:
+            output = await _run_opencli(
+                settings, "web", "read", "--url", str(target), "--stdout", "true",
+                "--download-images", "false", "--frames", "none", "--site-session", "persistent",
+            )
+            header, separator, content = output.decode("utf-8", "replace").partition("\n\n---\n\n")
+            if separator and content.strip():
+                title = header.removeprefix("# ").strip() or str(target)
+                content_text = content.strip()
+                return LocalItem(title=title[:1000], url=str(target), author="",
+                                 source_excerpt=concise_excerpt(content_text, 600),
+                                 content=content_text[:500_000], published_at="").model_dump(mode="json")
+        except (OpenCliError, TimeoutError):
+            pass
     page = await fetch_url_page(
         url,
         timeout=float(getattr(settings, "timeout", 15.0) or 15.0),
@@ -313,6 +332,39 @@ async def fetch_url(url, *, settings=None, authorized=None):
         content=page.get("content") or "",
         published_at=(page.get("published_at") or "")[:80],
     ).model_dump(mode="json")
+
+
+def _spec_option_names(spec):
+    names = set()
+    for option_key in ("command_options", "options", "args"):
+        for option in spec.get(option_key, []) or []:
+            if isinstance(option, dict) and option.get("name"):
+                names.add(str(option["name"]))
+    return names
+
+
+def _pagination_option_name(spec):
+    names = _spec_option_names(spec)
+    return next((name for name in ("page", "offset", "start") if name in names), None)
+
+
+def _search_limit_cap(spec):
+    """从 --help 的 limit 说明读取平台上限（如 arxiv 25、1point3acres 50、weibo 50）。
+
+    非分页来源首轮要取“全部”，但不能超过命令自身的 limit 上限，否则会得到
+    ARGUMENT: limit must be <= N。把说明中的上限提出来并夹在全局 100 条以内。
+    """
+    for option_key in ("command_options", "options", "args"):
+        for option in spec.get(option_key, []) or []:
+            if not isinstance(option, dict) or option.get("name") != "limit":
+                continue
+            help_text = str(option.get("help") or "")
+            if not re.search(r"max|maximum|最多|上限|≤|<=|限制", help_text, re.I):
+                continue
+            numbers = [int(value) for value in re.findall(r"\d+", help_text)]
+            if numbers:
+                return max(1, min(100, max(numbers)))
+    return 100
 
 
 def _local_item_from_news(item):
@@ -423,14 +475,9 @@ async def execute(settings, allowed, task, *, login_status=None, bridge=None, sp
         raise OpenCliCommandUnavailable("此命令需要已连接的浏览器扩展")
     args = []
     positional = spec.get("positionals", [])
-    option_names = set()
-    for option_key in ("command_options", "options", "args"):
-        for option in spec.get(option_key, []) or []:
-            if isinstance(option, dict) and option.get("name"):
-                option_names.add(str(option["name"]))
+    option_names = _spec_option_names(spec)
     cursor = task.get("cursor") if isinstance(task.get("cursor"), dict) else None
-    pagination_option = (next((name for name in ("page", "offset", "start")
-                               if name in option_names), None) if cursor is not None else None)
+    pagination_option = _pagination_option_name(spec) if cursor is not None else None
     if cursor is not None and pagination_option is None and int(cursor.get("page", 0) or 0) > 0:
         # 该来源不支持平台原生分页；首轮结果已由服务端写入 Redis，后续页从缓存读，不再重复搜索。
         return []
@@ -444,7 +491,7 @@ async def execute(settings, allowed, task, *, login_status=None, bridge=None, sp
         args.append(query)
     elif any(arg.get("required") for arg in positional):
         raise OpenCliCommandUnavailable("列表命令需要额外参数")
-    limit = max(1, min(int(task["limit"]), 100))
+    limit = max(1, min(int(task["limit"]), 100, _search_limit_cap(spec)))
     if cursor is not None:
         page = max(0, int(cursor.get("page", 0) or 0))
         page_size = max(1, int(cursor.get("page_size", 5) or 5))
@@ -457,7 +504,11 @@ async def execute(settings, allowed, task, *, login_status=None, bridge=None, sp
         else:
             limit = min(limit, fallback_limit)
     if "limit" in option_names:
-        args.extend(["--limit", str(limit)])
+        args.append("--limit"); args.append(str(limit))
+    if spec.get("browser") is True:
+        # 默认 ephemeral 每次新建并释放标签页，窗口会停在 about:blank 且站点登录态
+        # 不能跨查询复用；persistent 复用该站点的暖标签页/登录状态，延长会话缓存。
+        args.extend(["--site-session", "persistent"])
     try:
         payload = json.loads(await _run_opencli(settings, site, command, *args, "-f", "json"))
     except json.JSONDecodeError:
@@ -470,22 +521,78 @@ async def execute(settings, allowed, task, *, login_status=None, bridge=None, sp
     for row in payload["data"][:limit]:
         if not isinstance(row, dict):
             continue
-        fields = {field: row[field] for field in LocalItem.model_fields if isinstance(row.get(field), str)}
-        if not isinstance(fields.get("title"), str):
-            fields["title"] = row.get("name") if isinstance(row.get("name"), str) else ""
-        fields.setdefault("url", row.get("link"))
-        if not fields.get("source_excerpt"):
-            fields["source_excerpt"] = next(
-                (value.strip()[:4000] for key in ("summary", "snippet", "description", "excerpt", "abstract")
-                 if isinstance((value := row.get(key)), str) and value.strip()), "")
         try:
-            item = LocalItem.model_validate(fields)
+            item = LocalItem.model_validate(_search_row_item(row))
             if not item.url.username and not item.url.password:
                 items.append(item.model_dump(mode="json"))
         except ValueError:
             continue
     # 返回了列表但条目都不合格（缺标题/链接等）属于正常过滤，按空结果回传，不报采集错误。
     return items
+
+
+SEARCH_TITLE_FIELDS = ("title", "name", "label", "subject", "word", "question", "summary",
+                       "package", "gem", "artifact", "track", "image", "coordinate")
+SEARCH_URL_FIELDS = ("url", "link", "item_url", "projectUrl", "repository", "uri", "href")
+SEARCH_EXCERPT_FIELDS = ("description", "desc", "summary", "snippet", "abstract", "excerpt",
+                        "intro", "content", "text", "selftext", "definition", "info",
+                        "preview", "matchText", "bio", "digest", "brief")
+SEARCH_AUTHOR_FIELDS = ("author", "from", "fromName", "username", "handle", "developer",
+                        "publisher", "company", "artist", "seller_name", "brand", "authors")
+SEARCH_DATE_FIELDS = ("published_at", "publishedAt", "pubDate", "publish_date", "published_date",
+                      "published", "pubdate_ts", "published_ts", "timestamp", "date", "updated",
+                      "updatedAt", "updated_at", "created", "created_at", "createdAt", "time")
+
+
+def _first_search_text(row, keys, limit):
+    for key in keys:
+        value = row.get(key)
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            value = str(value)
+        if isinstance(value, str) and value.strip():
+            return value.strip()[:limit]
+    return ""
+
+
+def _search_row_item(row):
+    """把不同 OpenCLI 搜索命令的列名映射到统一 LocalItem。"""
+    fields = {field: row[field] for field in LocalItem.model_fields if isinstance(row.get(field), str)}
+    if not fields.get("title"):
+        fields["title"] = _first_search_text(row, SEARCH_TITLE_FIELDS, 1000)
+    if not fields.get("title"):
+        # 社交/短视频搜索只有 text/desc/content，没有独立 title 列，用正文首段作标题。
+        fields["title"] = _first_search_text(row, SEARCH_EXCERPT_FIELDS, 1000)
+    if not fields.get("url"):
+        fields["url"] = _first_search_text(row, SEARCH_URL_FIELDS, 4096)
+    if not fields.get("source_excerpt"):
+        fields["source_excerpt"] = _first_search_text(row, SEARCH_EXCERPT_FIELDS, 4000)
+    if not fields.get("author"):
+        fields["author"] = _first_search_text(row, SEARCH_AUTHOR_FIELDS, 256)
+    if not fields.get("source_item_id"):
+        for key in ("id", "key", "qid", "asin", "bookId", "bvid", "symbol"):
+            value = row.get(key)
+            if isinstance(value, (str, int, float)) and not isinstance(value, bool) and str(value).strip():
+                fields["source_item_id"] = str(value).strip()[:256]
+                break
+    if not fields.get("published_at"):
+        published = row.get("published_at")
+        if not isinstance(published, str) or not published.strip():
+            for key in SEARCH_DATE_FIELDS:
+                value = row.get(key)
+                if isinstance(value, bool) or value in (None, ""):
+                    continue
+                if isinstance(value, (int, float)) or (isinstance(value, str) and value.strip().isdigit()):
+                    try:
+                        published = datetime.fromtimestamp(int(float(value)), UTC).isoformat()
+                    except (ValueError, OSError, OverflowError):
+                        continue
+                    break
+                if isinstance(value, str):
+                    published = value.strip()[:80]
+                    break
+        if isinstance(published, str) and published.strip():
+            fields["published_at"] = published.strip()[:80]
+    return fields
 
 
 def _job_target(job):
@@ -602,7 +709,7 @@ async def _run_connected(server, token, settings, allowed, bridge, has_cli, cata
                             previous = (bridge, states)
                         else:
                             logger.debug("设备状态未变化")
-                        next_check = time.monotonic() + 90
+                        next_check = time.monotonic() + LOGIN_STATUS_TTL_SECONDS
                         state["force_check"] = False
                 except DeviceTokenInvalid:
                     raise
@@ -618,6 +725,7 @@ async def _run_connected(server, token, settings, allowed, bridge, has_cli, cata
         opencli_lock = asyncio.Lock()
 
         async def slot(scope, builtin):
+            nonlocal bridge
             pending = None
             while True:
                 try:
@@ -648,16 +756,24 @@ async def _run_connected(server, token, settings, allowed, bridge, has_cli, cata
                                 # 单一 platform slot + 浏览器会话锁：OpenCLI 始终串行。
                                 async with opencli_lock:
                                     stamp = time.monotonic()
-                                    status = state["states"].get(capability) if stamp - state["checked"] < 90 else None
+                                    status = state["states"].get(capability) if stamp - state["checked"] < LOGIN_STATUS_TTL_SECONDS else None
                                     if state["auth_failed"].get(capability, 0) > stamp:
                                         raise OpenCliAuthError("此平台命令要求登录")
                                     items = await execute(settings, state["allowed"], job,
                                                           login_status=status, bridge=bridge, specs=state["specs"])
                                 pending.update(items=items, ok=True)
+                                if job.get("cursor") is not None:
+                                    spec = state["specs"].get(capability)
+                                    pending["pagination"] = bool(spec and _pagination_option_name(spec))
                             pending["traceparent"] = current_traceparent()
                         except Exception as exc:
                             if not builtin and isinstance(exc, OpenCliAuthError):
-                                state["auth_failed"][capability] = time.monotonic() + 90
+                                state["auth_failed"][capability] = time.monotonic() + AUTH_FAILURE_COOLDOWN_SECONDS
+                                state["force_check"] = True
+                            elif not builtin and _is_browser_connection_error(exc):
+                                # doctor 之前显示 connected，但单站点标签页可能在执行前 detached。
+                                # 立刻视为连接不可用并强制重新 doctor，阻止后续任务继续打这个连接。
+                                bridge = "error"
                                 state["force_check"] = True
                             elapsed = round((time.perf_counter() - started) * 1000, 3)
                             context = {

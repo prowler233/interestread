@@ -348,3 +348,29 @@ class WorkflowPreprocessStreamingTests(LocalStreamingFixture):
         self.assertEqual(rows[0]["source_excerpt"], "第二版描述")
         self.assertEqual(rows[0]["simhash"],
                          simhash64("独立游戏新作公布（更新）", "第二版描述"))
+
+
+class MetricDefinitionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_filter_exit_processing_errors_and_source_failures_are_distinct(self):
+        from src.db.failures import ErrorRead
+        from src.news.filter import FilterOutcome
+        from src.service.workflow.pipeline import metric_counts
+        from datetime import UTC, datetime
+
+        outcomes = [FilterOutcome(index=i, status=status, reason="业务规则") for i, status in enumerate(
+            ("kept", "excluded", "excluded", "insufficient", "failed"))]
+        errors = [
+            ErrorRead(run_id="00000000-0000-0000-0000-000000000001", stage="fetch",
+                      error_type="SourceError", reason="来源失败", occurred_at=datetime.now(UTC)),
+            ErrorRead(run_id="00000000-0000-0000-0000-000000000001", stage="filter",
+                      error_type="TypeError", reason="处理失败", occurred_at=datetime.now(UTC)),
+        ]
+        metrics = metric_counts(outcomes, errors, {"source_statuses": {"failed": 3}})
+        self.assertEqual(metrics, {"filter_excluded": 3, "processing_errors": 1, "failed_sources": 3})
+
+    async def test_evaluation_exclusions_do_not_become_processing_errors(self):
+        from src.service.workflow.pipeline import metric_counts
+        from src.news.filter import FilterOutcome
+        outcomes = [FilterOutcome(index=i, status="excluded", reason="语义相似度不足") for i in range(7)]
+        self.assertEqual(metric_counts(outcomes, [], {"source_statuses": {"failed": 0}}),
+                         {"filter_excluded": 7, "processing_errors": 0, "failed_sources": 0})

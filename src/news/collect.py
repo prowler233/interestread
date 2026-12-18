@@ -63,6 +63,46 @@ async def _opencli(settings, source):
     return await _run_opencli(settings, source.site, source.command, *args, "-f", "json")
 
 
+def _opencli_failure(output: bytes, error_output: bytes, exit_code: int) -> bytes:
+    """解释 OpenCLI 的结构化错误（它把 ok:false JSON 写到 stdout，而非 stderr）。
+
+    空结果不是采集故障；登录/权限错误要转换为 OpenCliAuthError，让上层停止重试并明确提示；
+    其余错误保留 code/message/hint，避免界面只剩“退出码 1/66/77”无从排查。
+    """
+    stdout = output.decode("utf-8", "replace").strip()
+    stderr = error_output.decode("utf-8", "replace").strip()
+    payload = None
+    try:
+        candidate = json.loads(stdout)
+        if isinstance(candidate, dict):
+            payload = candidate
+    except (ValueError, TypeError):
+        pass
+    error = payload.get("error") if isinstance(payload, dict) else None
+    if not isinstance(error, dict):
+        error = {}
+    code = str(error.get("code") or "")
+    message = str(error.get("message") or "").strip()
+    hint = str(error.get("hint") or "").strip()
+    detail = " ".join(part for part in (code, message, hint, stderr) if part)
+    if (code in ("AUTH_REQUIRED", "LOGIN_REQUIRED", "UNAUTHORIZED")
+            or exit_code == 77 or opencli_auth_failure(detail)):
+        raise OpenCliAuthError("OpenCLI 未登录或登录已失效")
+    if code in ("EMPTY_RESULT", "NOT_FOUND") or exit_code == 66:
+        # OpenCLI 用 66/EMPTY_RESULT 表示没有符合搜索条件的结果，这是正常空来源。
+        return json.dumps({"ok": True, "data": []}).encode()
+    if code == "TIMEOUT" or exit_code == 75:
+        raise TimeoutError("本机 OpenCLI 命令超时")
+    reason = f"OpenCLI 命令执行失败（退出码 {exit_code}）"
+    if code:
+        reason += f" {code}"
+    if message:
+        reason += f"：{message}"
+    if hint:
+        reason += f"；{hint}"
+    raise OpenCliError(redact(reason)[:600])
+
+
 async def _run_opencli(settings, *args):
     process = await asyncio.create_subprocess_exec(
         "opencli", *args,
@@ -90,10 +130,7 @@ async def _run_opencli(settings, *args):
             )
             exit_code = await process.wait()
             if exit_code != 0:
-                detail = error_output.decode("utf-8", "replace").strip()
-                if opencli_auth_failure(detail):
-                    raise OpenCliAuthError("OpenCLI 未登录或登录已失效")
-                raise OpenCliError(f"OpenCLI 命令执行失败（退出码 {exit_code}）")
+                return _opencli_failure(output, error_output, exit_code)
             return output
     finally:
         if process.returncode is None:
@@ -470,6 +507,8 @@ class _CollectedSource(BaseModel):
     items: list[NewsItem]
     summary: CollectionSourceResult
     failure: CollectionFailure | None
+    # 仅本机搜索任务回传：该 OpenCLI 命令是否有原生 page/offset/start 分页参数。
+    pagination: bool | None = None
 
 
 def _failure_reason(exc):
@@ -571,6 +610,14 @@ async def _collect_source(client, settings, source, opencli_lock, on_error=None,
         if emit is not None and items:
             await emit(items)
 
+    pagination = None
+    if (failure is None and isinstance(source, PlatformSource) and source.needs_query and body):
+        try:
+            raw_payload = json.loads(body)
+            if isinstance(raw_payload, dict) and isinstance(raw_payload.get("pagination"), bool):
+                pagination = raw_payload["pagination"]
+        except (ValueError, TypeError):
+            pagination = None
     if failure is not None:
         status = "failed"
     elif not items:
@@ -599,7 +646,7 @@ async def _collect_source(client, settings, source, opencli_lock, on_error=None,
             await on_error(ProcessingError(stage=failure.stage, source_id=source.id,
                 error_type=failure.error_type, reason=failure.reason,
                 attempts=failure.attempts, http_status=failure.http_status, key="source"))
-    return _CollectedSource(items=items, summary=summary, failure=failure)
+    return _CollectedSource(items=items, summary=summary, failure=failure, pagination=pagination)
 
 
 async def _collect_search_source(client, settings, source, lock, queries, on_error, *,
@@ -820,9 +867,11 @@ async def _collect_polling_source(client, settings, source, opencli_lock, contro
                         except Exception:
                             pass
                 continue
-            cursor = controller.page_cursor(section.key, rounds_used)
+            fallback_limit = max(1, min(int(getattr(source, "max_limit", 100) or 100), 100))
+            cursor = controller.page_cursor(section.key, rounds_used,
+                                            fallback_limit=fallback_limit)
             query_source = source.model_copy(update={
-                "query": keyword, "limit": section_limit["m"]})
+                "query": keyword, "limit": fallback_limit})
             result = await _collect_source(
                 client, settings, query_source, opencli_lock, on_error,
                 local_collection=local_collection, query_tags=[section.key], cursor=cursor)
@@ -830,7 +879,10 @@ async def _collect_polling_source(client, settings, source, opencli_lock, contro
             controller.commit_query(source_id, job)
             progressed = True
             raw_items = list(result.items)
-            if len(raw_items) > page_size:
+            # 新 Local Worker 会回传是否支持原生分页；旧版本按条数是否超过一页回退判断。
+            non_paginated = (result.pagination is False or
+                             (result.pagination is None and len(raw_items) > page_size))
+            if non_paginated and raw_items:
                 # 不支持原生分页的源在首轮一次性返回最多 m 条：全部缓存到 Redis 再按页消费。
                 stored = False
                 if controller.run_id:
@@ -842,6 +894,14 @@ async def _collect_polling_source(client, settings, source, opencli_lock, contro
                 if stored:
                     accepted, dropped = await emit_items(raw_items[:page_size])
                     controller.add_result(source_id, result.summary, len(accepted), dropped)
+                    if len(raw_items) <= page_size:
+                        controller.exhaust_keyword(source_id, section, keyword)
+                        if controller.run_id:
+                            try:
+                                await clear_cached_keyword_results(
+                                    controller.run_id, source_id, keyword)
+                            except Exception:
+                                pass
                 else:
                     accepted, dropped = await emit_items(raw_items)
                     controller.add_result(source_id, result.summary, len(accepted), dropped)
@@ -849,7 +909,9 @@ async def _collect_polling_source(client, settings, source, opencli_lock, contro
             else:
                 accepted, dropped = await emit_items(raw_items)
                 controller.add_result(source_id, result.summary, len(accepted), dropped)
-                if len(raw_items) < page_size:
+                # 不能用“本页少于 p 条”或“原始条数达到 m”来猜来源耗尽；只以真实
+                # 空页/全重复页为耗尽信号。有效入库没到 m 就继续取下一页。
+                if not raw_items or (raw_items and not accepted):
                     controller.exhaust_keyword(source_id, section, keyword)
             if result.failure is not None:
                 controller.record_failure(source_id, result.failure)

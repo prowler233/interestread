@@ -18,7 +18,8 @@ from src.db.tables import (
     collection_observations, device_jobs, event_news, events, news_items,
     processing_errors, processing_runs, report_archives, report_reviews, task_outbox,
 )
-from src.db.failures import ProcessingError, errors_for, failure_context, insert_failure, list_failures
+from src.db.failures import (ProcessingError, SOURCE_FAILURE_STAGES, errors_for,
+                             failure_context, insert_failure, list_failures)
 from src.news.collect import CollectionFailure, CollectionResult, CollectionSourceResult
 from src.schemas import PipelineResult
 from src.service.news_service import load_filter_outcomes, load_kept_news
@@ -75,20 +76,29 @@ async def workflow_progress(sessions, owner_id):
     r, o = processing_runs.c, collection_observations.c
     stored = select(func.count()).where(o.run_id == r.id, o.filter_status == "kept").scalar_subquery()
     error_count = select(func.count()).where(processing_errors.c.run_id == r.id).scalar_subquery()
+    processing_error_count = select(func.count()).where(
+        processing_errors.c.run_id == r.id,
+        processing_errors.c.stage.not_in(SOURCE_FAILURE_STAGES),
+    ).scalar_subquery()
     scope = (r.owner_id == owner_id, r.config_snapshot["execution"]["task_type"].astext == "workflow")
     async with sessions() as session:
         rows = (await session.execute(select(
             r.id, r.status, r.execution_version, r.started_at,
-            r.summary["progress"], stored, error_count, r.config_snapshot["max_items"].as_integer()
+            r.summary["progress"], stored, error_count, processing_error_count,
+            r.config_snapshot["max_items"].as_integer()
         ).where(*scope, r.status.in_(UNFINISHED_STATUSES)).order_by(r.id))).all()
         finished = await session.scalar(select(func.max(r.finished_at)).where(*scope))
     active = {}
-    for uid, status, version, started_at, counters, total, errors, target in rows:
+    for uid, status, version, started_at, counters, total, errors, proc_errors, target in rows:
         if not counters or counters.get("version") != version:
             counters = {}
         active[str(uid)] = dict(counters, stored=total, status=status,
                                 target=target,
-                                error_count=errors, version=version,
+                                error_count=errors,
+                                processing_error_count=proc_errors,
+                                failed_source_count=counters.get("failed_sources", 0),
+                                filter_excluded_count=counters.get("filter_excluded_count", 0),
+                                version=version,
                                 failed=counters.get("failed", 0),
                                 started_at=started_at.isoformat() if started_at else None)
     return {"active": active, "finished": finished.isoformat() if finished else None}

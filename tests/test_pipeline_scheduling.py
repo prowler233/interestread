@@ -58,11 +58,11 @@ class SchedulingUnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sum(quotas.values()), 50)
         self.assertEqual(distribute_quotas(2, sections), {"主题 / 小标题0": 1, "主题 / 小标题1": 1,
                                                           "主题 / 小标题2": 0, "主题 / 小标题3": 0})
-        # m = ceil(小标题配额 / 关键词数)，p = min(5, m)，n = ceil(m / p)。
-        # 例如配额 90、6 个关键词 → m=15、p=5、n=3，不是写死的数字。
+        # m = ceil(小标题配额 / 关键词数) 只限最终有效入库；每页固定 5 条。
+        # 例如配额 90、6 个关键词 → m=15、预计 n=3 页；n 只是预计，不是原始条数上限。
         self.assertEqual(keyword_paging(90, 6), (15, 3, 5))
         self.assertEqual(polling_limits(90, 6), (15, 3))
-        self.assertEqual(keyword_paging(13, 6), (3, 1, 3))
+        self.assertEqual(keyword_paging(13, 6), (3, 1, 5))
         self.assertEqual(keyword_paging(30, 3), (10, 2, 5))
         controller = PollingController(settings, target=360)  # 每个小标题配额 90
         for index, section in enumerate(sections[:3]):
@@ -77,28 +77,30 @@ class SchedulingUnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(small.limits[sections[0].key]["n"], 1)
         self.assertNotEqual(small.limits[sections[0].key]["m"], controller.limits[sections[0].key]["m"])
 
-    def test_polling_rotates_one_keyword_per_section_and_exhausts_three_rounds(self):
+    def test_polling_rotates_one_keyword_per_section_until_source_exhausted(self):
         settings = topic_settings([3, 2])
-        # 覆盖为 15/5 以验证轮询机制；默认值由目标动态算得。
         controller = PollingController(settings, target=20, per_keyword_limit=15, page_size=5)
         sections = controller.sections
         coordinator = CollectionCoordinator(20, final_filter=True, tag_limits=controller.tag_limits)
         sequence = []
-        for _ in range(20):
+        for _ in range(6):
             jobs = controller.plan_source("src", coordinator)
-            if not jobs:
-                break
             sequence.append([job["keyword"] for job in jobs])
             for job in jobs:
                 controller.commit_query("src", job)
         k0, k1 = sections[0].keywords, sections[1].keywords
         self.assertEqual(sequence, [[k0[0], k1[0]], [k0[1], k1[1]], [k0[2], k1[0]],
-                                    [k0[0], k1[1]], [k0[1], k1[0]], [k0[2], k1[1]],
-                                    [k0[0]], [k0[1]], [k0[2]]])
-        for keywords in (k0, k1):
-            for keyword in keywords:
-                self.assertEqual(sequence_count(sequence, keyword), 3)
-        self.assertTrue(all(len(job) == 2 for job in sequence[:6]))
+                                    [k0[0], k1[1]], [k0[1], k1[0]], [k0[2], k1[1]]])
+        self.assertTrue(all(len(job) == 2 for job in sequence))
+        # 没有有效配额/来源耗尽信号时就继续轮询，不会因为“预计 n 页”就停。
+        jobs = controller.plan_source("src", coordinator)
+        self.assertEqual([job["keyword"] for job in jobs], [k0[0], k1[0]])
+        # 逐个来源关键词来源耗尽后才停止。
+        for keyword in k0:
+            controller.exhaust_keyword("src", sections[0], keyword)
+        for keyword in k1:
+            controller.exhaust_keyword("src", sections[1], keyword)
+        self.assertEqual(controller.plan_source("src", coordinator), [])
 
     def test_section_quota_and_keyword_kept_cap_stop_collection(self):
         settings = topic_settings([3, 2])
@@ -124,8 +126,9 @@ class SchedulingUnitTests(unittest.IsolatedAsyncioTestCase):
         section = controller.sections[0]
         self.assertEqual(controller.limits[section.key]["m"], 7)  # ceil(20 / 3 个关键词)
         self.assertEqual(controller.page_cursor(section.key, 0),
-                         {"page": 0, "page_size": 5, "limit": 7})
+                         {"page": 0, "page_size": 5, "limit": 100})
         self.assertEqual(controller.page_cursor(section.key, 1)["page"], 1)
+        self.assertEqual(controller.page_cursor(section.key, 0, fallback_limit=30)["limit"], 30)
         keyword = section.keywords[0]
         self.assertEqual(coordinator.keep("https://example.org/a", "src", [section.label],
                                           keyword=keyword, keyword_limit=1), [section.label])
@@ -195,7 +198,7 @@ class PollingSourceIntegrationTests(unittest.IsolatedAsyncioTestCase):
             result = await _collect_polling_source(None, None, self._source(), asyncio.Lock(),
                                                    controller, coordinator, emit=emit)
         self.assertEqual([cursor["page"] for _, _, cursor in calls], [0, 1, 2])
-        self.assertEqual([limit for _, limit, _ in calls], [15, 15, 15])
+        self.assertEqual([limit for _, limit, _ in calls], [100, 100, 100])
         self.assertEqual(len(emitted), 15)
         self.assertEqual(coordinator.tag_kept[section.label], 15)
         self.assertEqual(result.summary.status, "success")
@@ -233,7 +236,7 @@ class PollingSourceIntegrationTests(unittest.IsolatedAsyncioTestCase):
                      for i in range(15)]
             summary = CollectionSourceResult(source_id=source.id, channel="opencli", status="success",
                                              raw_count=15, valid_count=15, skipped_count=0, skip_reasons={})
-            return _CollectedSource(items=items, summary=summary, failure=None)
+            return _CollectedSource(items=items, summary=summary, failure=None, pagination=False)
 
         emitted = []
 
@@ -256,3 +259,142 @@ class PollingSourceIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cache, {})
         self.assertEqual(coordinator.tag_kept[section.label], 15)
         self.assertEqual(result.summary.valid_count, 15)
+
+
+    async def test_non_paginated_metadata_with_single_page_cap_does_not_request_next_page(self):
+        from unittest.mock import patch
+        from src.news.collect import _CollectedSource, _collect_polling_source, CollectionSourceResult
+        from src.news.parse import NewsItem
+
+        settings = topic_settings([1])
+        controller = PollingController(settings, target=3, run_id="run-small")
+        coordinator = CollectionCoordinator(3, final_filter=True, tag_limits=controller.tag_limits)
+        section = controller.sections[0]
+        self.assertEqual(controller.limits[section.key]["page_size"], 5)
+        calls = []
+        cache = {}
+
+        async def fake_save(run_id, source_id, keyword, items):
+            cache[keyword] = list(items)
+            return True
+
+        async def fake_load(run_id, source_id, keyword):
+            return [i.model_dump(mode="json") for i in cache[keyword]] if keyword in cache else None
+
+        async def fake_clear(run_id, source_id, keyword):
+            cache.pop(keyword, None)
+
+        async def fake_collect(client, crawl, source, lock, on_error=None, *, query_tags=(), **kwargs):
+            calls.append(kwargs["cursor"])
+            items = [NewsItem(channel="opencli", source=source.id, title=f"{source.query} {i}",
+                              url=f"https://example.org/small/{i}", source_excerpt="摘要",
+                              search_query=source.query, search_tags=query_tags)
+                     for i in range(3)]
+            summary = CollectionSourceResult(source_id=source.id, channel="opencli", status="success",
+                                             raw_count=3, valid_count=3, skipped_count=0, skip_reasons={})
+            return _CollectedSource(items=items, summary=summary, failure=None, pagination=False)
+
+        async def emit(items):
+            for item in items:
+                coordinator.keep(str(item.url), item.source, [section.label],
+                                 keyword=item.search_query, keyword_limit=controller.keyword_limit(item))
+
+        with patch("src.news.collect._collect_source", side_effect=fake_collect), \
+             patch("src.service.workflow.scheduling.save_keyword_results", side_effect=fake_save), \
+             patch("src.service.workflow.scheduling.load_cached_keyword_results", side_effect=fake_load), \
+             patch("src.service.workflow.scheduling.clear_cached_keyword_results", side_effect=fake_clear):
+            result = await _collect_polling_source(None, None, self._source(), asyncio.Lock(),
+                                                   controller, coordinator, emit=emit)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(coordinator.tag_kept[section.label], 3)
+        self.assertEqual(cache, {})
+        self.assertEqual(result.summary.valid_count, 3)
+
+
+    async def test_paginated_source_keeps_paging_beyond_expected_n_until_valid_quota(self):
+        from unittest.mock import patch
+        from src.news.collect import _CollectedSource, _collect_polling_source, CollectionSourceResult
+        from src.news.parse import NewsItem
+
+        settings = topic_settings([1])
+        controller = PollingController(settings, target=2, run_id="run-valid-quota")
+        coordinator = CollectionCoordinator(2, final_filter=True, tag_limits=controller.tag_limits)
+        section = controller.sections[0]
+        self.assertEqual(controller.limits[section.key]["m"], 2)
+        # 理想比例下 m=2、p=5，预计 1 页；第一页有 5 条原始但只有 1 条最终有效，必须继续翻第二页。
+        self.assertEqual(controller.limits[section.key]["n"], 1)
+        pages = []
+
+        async def fake_collect(client, crawl, source, lock, on_error=None, *, query_tags=(), **kwargs):
+            cursor = kwargs["cursor"]
+            page = cursor["page"]; pages.append(page)
+            items = [NewsItem(channel="opencli", source=source.id, title=f"{source.query} {page}-{i}",
+                              url=f"https://example.org/valid/{page}/{i}", source_excerpt="摘要",
+                              search_query=source.query, search_tags=query_tags)
+                     for i in range(cursor["page_size"])]
+            summary = CollectionSourceResult(source_id=source.id, channel="opencli", status="success",
+                                             raw_count=len(items), valid_count=len(items),
+                                             skipped_count=0, skip_reasons={})
+            return _CollectedSource(items=items, summary=summary, failure=None, pagination=True)
+
+        async def emit(items):
+            for item in items:
+                # 仅本页第一条通过最终语义筛选并入库，其余为被筛掉的原始候选。
+                if str(item.url).endswith("/0"):
+                    coordinator.keep(str(item.url), item.source, [section.label],
+                                     keyword=item.search_query, keyword_limit=controller.keyword_limit(item))
+
+        with patch("src.news.collect._collect_source", side_effect=fake_collect):
+            await _collect_polling_source(None, None, self._source(), asyncio.Lock(),
+                                          controller, coordinator, emit=emit)
+        self.assertEqual(pages, [0, 1])
+        self.assertEqual(coordinator.keyword_kept[coordinator.keyword_key("src", section.keywords[0])], 2)
+        self.assertFalse(controller.keyword_available("src", section, section.keywords[0], coordinator))
+
+    async def test_non_paginated_cache_continues_to_next_cached_chunk_until_valid_quota(self):
+        from unittest.mock import patch
+        from src.news.collect import _CollectedSource, _collect_polling_source, CollectionSourceResult
+        from src.news.parse import NewsItem
+
+        settings = topic_settings([1])
+        controller = PollingController(settings, target=2, run_id="run-cache-valid")
+        coordinator = CollectionCoordinator(2, final_filter=True, tag_limits=controller.tag_limits)
+        section = controller.sections[0]
+        calls = []
+        cache = {}
+
+        async def fake_save(run_id, source_id, keyword, items):
+            cache[keyword] = [i.model_dump(mode="json") for i in items]
+            return True
+
+        async def fake_load(run_id, source_id, keyword):
+            return cache.get(keyword)
+
+        async def fake_clear(run_id, source_id, keyword):
+            cache.pop(keyword, None)
+
+        async def fake_collect(client, crawl, source, lock, on_error=None, *, query_tags=(), **kwargs):
+            calls.append(kwargs["cursor"].copy())
+            items = [NewsItem(channel="opencli", source=source.id, title=f"{source.query} item {i}",
+                              url=f"https://example.org/cache-valid/{i}", source_excerpt="摘要",
+                              search_query=source.query, search_tags=query_tags)
+                     for i in range(10)]
+            summary = CollectionSourceResult(source_id=source.id, channel="opencli", status="success",
+                                             raw_count=10, valid_count=10, skipped_count=0, skip_reasons={})
+            return _CollectedSource(items=items, summary=summary, failure=None, pagination=False)
+
+        async def emit(items):
+            for item in items:
+                if str(item.url).endswith(("/0", "/5")):
+                    coordinator.keep(str(item.url), item.source, [section.label],
+                                     keyword=item.search_query, keyword_limit=controller.keyword_limit(item))
+
+        with patch("src.news.collect._collect_source", side_effect=fake_collect), \
+             patch("src.service.workflow.scheduling.save_keyword_results", side_effect=fake_save), \
+             patch("src.service.workflow.scheduling.load_cached_keyword_results", side_effect=fake_load), \
+             patch("src.service.workflow.scheduling.clear_cached_keyword_results", side_effect=fake_clear):
+            await _collect_polling_source(None, None, self._source(), asyncio.Lock(),
+                                          controller, coordinator, emit=emit)
+        self.assertEqual(len(calls), 1)  # 只搜索一次，第二页来自 Redis 缓存
+        self.assertEqual(cache, {})  # 第二块缓存消费完，达到有效配额并清理
+        self.assertEqual(coordinator.keyword_kept[coordinator.keyword_key("src", section.keywords[0])], 2)

@@ -158,15 +158,22 @@ class CollectionTargetAndCategoryTests(LocalStreamingFixture):
             await session.execute(insert(processing_errors).values(run_id=uid, occurred_at=stamp,
                 stage="filter", error_type="TypeError", reason="恢复前错误"))
         self.assertEqual(await resume_run(self.sessions, uid, owner_id=self.owner, limits=self.settings), "queued")
-        self.assertEqual((await workflow_progress(self.sessions, self.owner))["active"][str(uid)]["error_count"], 1)
-        self.assertEqual((await workflow_progress(self.sessions, self.owner))["active"][str(uid)]["target"], 50)
+        first = (await workflow_progress(self.sessions, self.owner))["active"][str(uid)]
+        self.assertEqual(first["error_count"], 1)
+        self.assertEqual(first["processing_error_count"], 1)
+        self.assertEqual(first["failed_source_count"], 0)
+        self.assertEqual(first["filter_excluded_count"], 0)
+        self.assertEqual(first["target"], 50)
         version, _ = await begin_run(self.sessions, uid, snapshot)
         await save_run_failure(self.sessions, uid, version, ProcessingError(stage="fetch", error_type="SourceError", reason="来源失败"))
         progress = await workflow_progress(self.sessions, self.owner)
         self.assertEqual(progress["active"][str(uid)]["error_count"], 2)
+        # 整源失败属于来源失败明细，不计入处理异常；历史错误记录总表仍保留 2 条。
+        self.assertEqual(progress["active"][str(uid)]["processing_error_count"], 1)
         await save_run_failure(self.sessions, uid, version, ProcessingError(stage="filter", error_type="TypeError", reason="筛选失败"))
         progress = await workflow_progress(self.sessions, self.owner)
         self.assertEqual(progress["active"][str(uid)]["error_count"], 3)
+        self.assertEqual(progress["active"][str(uid)]["processing_error_count"], 2)
 
     async def test_duplicate_candidate_uses_one_queue_slot_and_one_scan_slot(self):
         from unittest.mock import patch

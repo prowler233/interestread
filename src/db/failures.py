@@ -16,6 +16,9 @@ from src.tracing import annotate_span, log_event, redact
 
 logger = logging.getLogger(__name__)
 
+# 这些 stage 的 ProcessingError 归入“整源失败”；其余归入“处理异常”。
+SOURCE_FAILURE_STAGES = frozenset({"fetch", "parse", "search"})
+
 
 class ProcessingError(BaseModel):
     stage: Literal["fetch", "parse", "search", "filter", "content", "semantic",

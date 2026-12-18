@@ -25,7 +25,7 @@ def is_platform_capability(capability):
 def usable_keys(device):
     """允许当前可用的登录或访客命令；明确要求登录的命令等下次检查。"""
     if (not device["seen_at"] or device["seen_at"] < now() - timedelta(minutes=2)
-            or not device["checked_at"] or device["checked_at"] < now() - timedelta(minutes=4)):
+            or not device["checked_at"] or device["checked_at"] < now() - timedelta(minutes=15)):
         return set()
     statuses = device["login_status"]
     browser_ready = statuses.get("_bridge") not in ("disconnected", "missing", "error")

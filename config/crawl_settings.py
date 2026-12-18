@@ -162,7 +162,7 @@ class CrawlSettings(BaseSettings):
     keyword_source_limit: int | None = Field(default=None, ge=1, le=1000,
                                              description="可选覆盖；默认按最终目标的小标题配额和关键词数动态计算 m。")
     keyword_page_size: int | None = Field(default=None, ge=1, le=100,
-                                          description="可选覆盖；默认按动态 m 取每页 min(5,m) 条。")
+                                          description="可选覆盖；默认每页 5 条，不按最终有效上限截断原始翻页。")
     max_response_bytes: int = Field(default=5_000_000, ge=1024, le=20_000_000)
     user_agent: str = "InteretRead/0.1"
     public_content_cache_ttl: int = Field(default=3600, ge=0, le=604800,

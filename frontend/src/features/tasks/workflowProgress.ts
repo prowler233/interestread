@@ -17,6 +17,9 @@ export type Progress = {
   failed_sources?: number;
   filter_failed?: number;
   error_count?: number;
+  filter_excluded_count?: number;
+  processing_error_count?: number;
+  failed_source_count?: number;
   version?: number;
   target?: number | null;
   inflight?: number;
@@ -82,9 +85,11 @@ export function useWorkflowProgress(
                   (result.summary.target_shortfall ? `，距目标还差 ${result.summary.target_shortfall} 条` : ""),
                   result.status === "failed" || result.status === "partial");
               }
-            } else if ((data.active[id].error_count ?? 0) > (p.error_count ?? 0) && !alerted.has(id)) {
+            } else if ((((data.active[id].processing_error_count ?? 0) > (p.processing_error_count ?? 0)) ||
+                        ((data.active[id].failed_source_count ?? 0) > (p.failed_source_count ?? 0))) && !alerted.has(id)) {
               alerted.add(id);
-              notify(`任务 ${id.slice(0, 8)} 出现采集或处理错误（累计 ${data.active[id].error_count} 条），请查看任务详情`, true);
+              const current = data.active[id];
+              notify(`任务 ${id.slice(0, 8)} 出现处理异常 ${current.processing_error_count ?? 0}、整源失败 ${current.failed_source_count ?? 0}，请查看任务详情`, true);
             }
           }
           for (const id of alerted) if (!data.active[id]) alerted.delete(id);
@@ -93,6 +98,7 @@ export function useWorkflowProgress(
             Object.entries(data.active).map(([id, p]) => [
               id,
               library ? p.stored : p.status, p.error_count, p.failed, p.version,
+              p.filter_excluded_count, p.processing_error_count, p.failed_source_count,
             ]),
           ]);
           if (key !== last || disconnected || firstSnapshot)

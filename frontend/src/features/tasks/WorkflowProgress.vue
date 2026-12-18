@@ -79,9 +79,10 @@ function elapsed(started: string | null | undefined) {
       <span
         >已入库 <b>{{ p.stored }}</b></span
       >
-      <span v-if="p.failed_sources">整源失败 <b>{{ p.failed_sources }}</b></span>
-      <span v-if="p.filter_failed">资讯处理失败 <b>{{ p.filter_failed }}</b></span>
-      <a v-if="p.error_count" :href="'#tasks/run/' + id">错误明细 {{ p.error_count }} 条（含本任务历史）</a>
+      <span>筛选淘汰 <b>{{ p.filter_excluded_count ?? 0 }}</b> 条</span>
+      <span>处理异常 <b>{{ p.processing_error_count ?? p.filter_failed ?? 0 }}</b></span>
+      <span>整源失败 <b>{{ p.failed_source_count ?? p.failed_sources ?? 0 }}</b></span>
+      <a v-if="p.error_count" :href="'#tasks/run/' + id">错误记录明细 {{ p.error_count }} 条（含来源失败）</a>
     </div>
   </section>
 </template>

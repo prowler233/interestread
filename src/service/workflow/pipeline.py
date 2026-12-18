@@ -25,7 +25,7 @@ from src.news.collect import CollectionCoordinator, collect_result
 from src.db.database import ExecutionLost
 from src.db.batch_writer import NewsBatchWriter, PendingWriteError
 from src.news.enrich import enrich_news
-from src.db.failures import ProcessingError, RunFailureRecorder
+from src.db.failures import ProcessingError, RunFailureRecorder, SOURCE_FAILURE_STAGES
 from src.news.filter import (
     BasicFilter, KeywordFilter, build_search_queries, filter_items, load_filter_settings, search_query_tags,
 )
@@ -567,9 +567,18 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
 
     def current_progress():
         filter_failed = sum(o.status == "failed" for o in outcomes)
+        # 三个指标互不混用：筛选淘汰只算正常业务未保留；处理异常只算非整源的程序失败；
+        # 整源失败按失败信息来源数计。错误明细总表 error_count 仍单独保留。
+        filter_excluded = sum(o.status in ("excluded", "insufficient") for o in outcomes)
+        processing_errors = sum(1 for error in failures.errors
+                                if error.stage not in SOURCE_FAILURE_STAGES)
         failed = filter_failed + progress.get("failed_sources", 0)
-        reasons = dict(Counter(o.reason for o in outcomes if o.status != "kept"))
+        reasons = dict(Counter(o.reason for o in outcomes
+                               if o.status in ("excluded", "insufficient")))
         return dict(progress, filtered=len(outcomes),
+                    filter_excluded_count=filter_excluded,
+                    processing_error_count=processing_errors,
+                    failed_source_count=progress.get("failed_sources", 0),
                     filter_failed=filter_failed, not_kept_reasons=reasons,
                     kept=len(existing_ids | kept_by_id.keys()), failed=failed,
                     **inflight.snapshot())
@@ -1049,13 +1058,27 @@ def build_diagnostics(collection, outcomes, summary, errors, enrichment_summary,
         funnel.pop("semantic", None)
         funnel["duplicate"].pop("semantic", None)
         funnel.pop("content", None)
+    metrics = metric_counts(outcomes, errors, summary)
     return {
         "funnel": funnel,
         "stages": dict(error_stages),
         "failure_count": len(failures),
         "failures": failures,
+        "metrics": metrics,
         "not_kept_reasons": dict(Counter(outcome.reason for outcome in outcomes
-                                          if outcome.status != "kept")),
+                                          if outcome.status in ("excluded", "insufficient"))),
+    }
+
+
+def metric_counts(outcomes, errors, summary):
+    """项目统一口径：筛选淘汰（资讯数）、处理异常（非整源错误记录数）、整源失败（来源数）。"""
+    statuses = Counter(outcome.status for outcome in outcomes)
+    source_statuses = summary.get("source_statuses") or {}
+    return {
+        "filter_excluded": int(statuses.get("excluded", 0) + statuses.get("insufficient", 0)),
+        "processing_errors": sum(1 for error in errors
+                                 if error.stage not in SOURCE_FAILURE_STAGES),
+        "failed_sources": int(source_statuses.get("failed", 0)),
     }
 
 
@@ -1063,6 +1086,12 @@ def build_run_result(run_id, collected, outcomes, accepted, summary, enrichment_
                      errors, error_store_failed):
     summary["report_ids"] = sorted({o.identity for o in outcomes if o.status=="kept" and o.identity})
     summary.update(enrichment_summary)
+    metrics = metric_counts(outcomes, errors, summary)
+    summary["filter_excluded_count"] = metrics["filter_excluded"]
+    summary["processing_error_count"] = metrics["processing_errors"]
+    summary["failed_source_count"] = metrics["failed_sources"]
+    if isinstance(summary.get("diagnostics"), dict):
+        summary["diagnostics"]["metrics"] = metrics
     target = summary.get("max_items")
     if target is not None:
         kept = enrichment_summary.get("stored_unique_identities", len(accepted))

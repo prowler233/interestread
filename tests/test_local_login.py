@@ -47,7 +47,7 @@ class LocalLoginTests(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaises(local_worker.OpenCliAuthError):
                         await local_worker.execute(None, ["a search"], task,
                                                    login_status="not_logged_in", bridge="connected")
-                self.assertEqual(run.await_args.args[1:], ("a", "search", "关键词", "-f", "json"))
+                self.assertEqual(run.await_args.args[1:], ("a", "search", "关键词", "--site-session", "persistent", "-f", "json"))
 
     async def test_local_http_collect_retries_timeout_with_bounded_attempt_timeout(self):
         from config.crawl_settings import CrawlSettings, RAJSource

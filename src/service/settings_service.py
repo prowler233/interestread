@@ -97,7 +97,7 @@ def build_user_settings(preferences, owner_id, personal=None):
                 failure = "heartbeat_expired"
             elif not authorized:
                 failure = "legacy_authorization_missing"
-            elif device["checked_at"] and device["checked_at"] < stamp - timedelta(minutes=4):
+            elif device["checked_at"] and device["checked_at"] < stamp - timedelta(minutes=15):
                 failure = "login_status_expired"
             else:
                 failure = errors.get(key) or errors.get("auth") or errors.get("bridge") or errors.get("catalog") or "status_unknown"
