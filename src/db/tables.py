@@ -4,8 +4,8 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import (
-    Table, Column, CheckConstraint, DateTime, ForeignKey, Index, Integer,
-    Text, String, UniqueConstraint, Uuid, text, func, BigInteger,
+    Boolean, Table, Column, CheckConstraint, DateTime, ForeignKey, Index, Integer,
+    Text, String, UniqueConstraint, Uuid, text, func,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
@@ -112,7 +112,6 @@ class NewsItem(Base):
     channel: Mapped[str] = mapped_column(Text, nullable=False)
     source_id: Mapped[str] = mapped_column(Text, nullable=False)
     source_excerpt: Mapped[str] = mapped_column(Text, nullable=False)
-    simhash: Mapped[str | None] = mapped_column(String(16), nullable=True)
     source_details: Mapped[Any] = mapped_column(JSONB, nullable=False, server_default='{}')
     published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     filter_status: Mapped[str] = mapped_column(Text, nullable=False)
@@ -177,10 +176,9 @@ FIELD_COMMENTS = {'news_items': {'id': '用户范围内按规范化 URL 生成 U
                 'channel': '最近一次观察的采集渠道：newsnow、feed 或 opencli。',
                 'source_id': '最近一次观察的配置来源 ID；不是资讯唯一身份。',
                 'source_excerpt': '来源提供的最新非空摘要或描述；不是 AI 摘要。',
-                'simhash': '标题+描述生成的 64 位 SimHash（16 位十六进制），用于近期近似去重；不存正文。',
                 'published_at': '来源提供的最新非空发布时间；未知为空，不使用采集时间代填。',
                 'filter_status': '最近一次观察的筛选结果：kept 保留、excluded 排除、insufficient 信息不足、failed 筛选失败。',
-                'filter_reason': '最近一次筛选判断的原因；执行错误的完整原因见 processing_errors。',
+                'filter_reason': '最近一次筛选判断的原因；执行错误的完整原因通过 trace_id 查询 Trace。',
                 'tags': '累计命中的分类；同一资讯可属于多个分类，每轮分类保留在采集观察中。',
                 'ai_summary': '最近一次筛选返回的 AI 摘要；未使用 AI 或未保留时可为空。',
                 'last_run_id': '提供最近一次筛选结果的运行 ID；非空来源详情可能沿用更早来源。',
@@ -203,10 +201,16 @@ for table in (news_items, collection_observations):
     table.c.source_details.comment = '可选来源信息，仅保存实际提供的值；作者、排名、来源条目 ID 或版本说明。'
 
 
+def _run_trace_id(context):
+    from src.telemetry.tracing import trace_id
+    return trace_id(context.get_current_parameters()["id"])
+
+
 class ProcessingRun(Base):
     __tablename__ = 'processing_runs'
 
     id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, nullable=False)
+    trace_id: Mapped[str] = mapped_column(String(32), nullable=False, default=_run_trace_id)
     owner_id: Mapped[UUID | None] = mapped_column(Uuid, ForeignKey('users.id'), nullable=True, index=True)
     status: Mapped[str] = mapped_column(Text, nullable=False)
     execution_version: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -256,46 +260,18 @@ report_archives = ReportArchive.__table__
 
 class ProcessingError(Base):
     __tablename__ = 'processing_errors'
-    run_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('processing_runs.id'), primary_key=True)
-    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), primary_key=True)
-    stage: Mapped[str] = mapped_column(Text, primary_key=True)
-    error_type: Mapped[str] = mapped_column(Text, primary_key=True)
-    reason: Mapped[str] = mapped_column(Text, nullable=False)
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True)
+    run_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('processing_runs.id'), index=True)
+    occurred_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    stage: Mapped[str] = mapped_column(Text)
+    source_id: Mapped[str | None] = mapped_column(Text)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default='1')
+    error_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default='1')
+    trace_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    error_code: Mapped[str] = mapped_column(String(64), nullable=False, server_default="UNKNOWN_ERROR")
 
 
 processing_errors = ProcessingError.__table__
-
-
-class Event(Base):
-    __tablename__ = 'events'
-
-    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, nullable=False)
-    owner_id: Mapped[UUID | None] = mapped_column(Uuid, ForeignKey('users.id'), nullable=True, index=True)
-    seed_news_id: Mapped[UUID | None] = mapped_column(Uuid, ForeignKey('news_items.id'), nullable=True, unique=True)
-    title: Mapped[str] = mapped_column(Text, nullable=False)
-    identity: Mapped[Any | None] = mapped_column(JSONB, nullable=True)
-    settings: Mapped[Any] = mapped_column(JSONB, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-
-
-events = Event.__table__
-
-
-class EventNews(Base):
-    __tablename__ = 'event_news'
-
-    event_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('events.id'), primary_key=True, nullable=False)
-    news_item_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('news_items.id'), primary_key=True, nullable=False)
-    fingerprint: Mapped[str] = mapped_column(Text, primary_key=True, nullable=False)
-    run_id: Mapped[UUID | None] = mapped_column(
-        Uuid, ForeignKey('processing_runs.id', ondelete='SET NULL'), nullable=True)
-    analyzed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    evidence: Mapped[Any] = mapped_column(JSONB, nullable=False)
-    decision: Mapped[Any] = mapped_column(JSONB, nullable=False)
-
-
-event_news = EventNews.__table__
 
 
 class TaskOutbox(Base):
@@ -308,7 +284,7 @@ class TaskOutbox(Base):
     dispatch_count: Mapped[int] = mapped_column(Integer, nullable=False, comment='投递尝试次数，包括发送失败。')
     dispatch_attempts: Mapped[int] = mapped_column(Integer, nullable=False, server_default='0', comment='本轮投递尝试次数，显式恢复时归零，租约回收不归零。')
     last_dispatched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), comment='最近一次尝试发送到 Redis 的时间。', nullable=True)
-    last_error: Mapped[str | None] = mapped_column(Text, comment='最近投递异常类型；不保存连接地址或密码。', nullable=True)
+    delivery_failed: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false")
 
     __table_args__ = (
         Index('ix_task_outbox_available_at', 'available_at'),
@@ -390,8 +366,8 @@ class AnalysisModelCall(Base):
     reserved_tokens: Mapped[int] = mapped_column(Integer, nullable=False)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    error_type: Mapped[str | None] = mapped_column(Text, nullable=True)
+    retry_class: Mapped[str | None] = mapped_column(Text, nullable=True)
+    trace_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     __table_args__ = (
         CheckConstraint("status IN ('running','success','invalid','failed','interrupted')", name='ck_analysis_model_status'),
@@ -422,8 +398,7 @@ class AnalysisToolCall(Base):
     result: Mapped[Any | None] = mapped_column(JSONB, nullable=True)
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    error_type: Mapped[str | None] = mapped_column(Text, nullable=True)
+    trace_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
     __table_args__ = (
         UniqueConstraint('session_id', 'turn_id', 'position', name='uq_analysis_tool_position'),
@@ -458,12 +433,10 @@ user_devices = Table("user_devices", metadata,
 device_connection_events = Table("device_connection_events", metadata,
     Column("device_id", Uuid, ForeignKey("user_devices.id", ondelete="CASCADE"), primary_key=True),
     Column("event_id", Uuid, primary_key=True),
-    Column("reason", Text, nullable=False),
+    Column("trace_id", String(32), nullable=False),
     Column("first_at", DateTime(timezone=True), nullable=False),
     Column("last_at", DateTime(timezone=True), nullable=False),
     Column("attempts", Integer, nullable=False),
-    Column("http_status", Integer),
-    Column("exit_code", BigInteger),
     Column("received_at", DateTime(timezone=True), nullable=False),
     Index("ix_device_connection_events_last_at", "device_id", "last_at"))
 

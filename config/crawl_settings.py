@@ -1,10 +1,9 @@
 """三类采集渠道统一配置：YAML 定义来源，.env 保存平台凭据。"""
-import re
 from pathlib import Path
 from typing import Annotated, Literal
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StringConstraints, TypeAdapter, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, HttpUrl, StringConstraints, TypeAdapter, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ROOT = Path(__file__).resolve().parent
@@ -39,39 +38,18 @@ PlatformField = Literal[
 ]
 
 
-class PlatformDetail(BaseModel):
-    """已有平台适配器的只读详情命令；仅服务端配置，不接受模型指定命令。"""
-    model_config = ConfigDict(extra="forbid")
-    command: OpenCLIToken
-    args: list[str]
-    url_hosts: list[str] = Field(min_length=1)
-    fields: dict[PlatformField, Annotated[str, StringConstraints(min_length=1)]]
-
-    @model_validator(mode="after")
-    def check_detail(self):
-        if self.args.count("{url}") != 1 or any(
-                ("{" in arg or "}" in arg) and arg != "{url}" for arg in self.args):
-            raise ValueError("详情命令必须有一个独立的 {url} 参数，不接受其他占位符")
-        for host in self.url_hosts:
-            if host != host.lower() or "." not in host or any(c in host for c in "/:*@?#"):
-                raise ValueError("详情主机须为小写完整域名，不接受通配符或 URL")
-        if "content" not in self.fields:
-            raise ValueError("详情命令必须映射 content 字段")
-        return self
-
-
 class PlatformSource(Source):
     site: OpenCLIToken
     command: OpenCLIToken
     args: list[str] = Field(default_factory=list)
     query: str | None = None
-    fields: dict[PlatformField, Annotated[str, StringConstraints(min_length=1)]]
+    # 留空时使用集中映射；保留显式覆盖以兼容现有配置和任务快照。
+    fields: dict[PlatformField, Annotated[str, StringConstraints(min_length=1)]] = Field(default_factory=dict)
     max_limit: int = Field(default=100, ge=1, le=100)
     limit_flag: str | None = "--limit"
     query_key: OpenCLIToken | None = None
     url_template: str | None = None
     title_limit: int | None = Field(default=None, ge=1)
-    detail: PlatformDetail | None = None
 
     @property
     def adapter(self):
@@ -87,7 +65,7 @@ class PlatformSource(Source):
             raise ValueError("采集条数超出来源配置的上限")
         if self.args.count("{query}") > 1 or (self.query_key and not self.needs_query):
             raise ValueError("搜索覆盖键需要在 args 里配置一个独立的 {query} 参数")
-        if "title" not in self.fields or ("url" not in self.fields and self.url_template is None):
+        if self.fields and ("title" not in self.fields or ("url" not in self.fields and self.url_template is None)):
             raise ValueError("来源必须映射 title，并映射 url 或配置 url_template")
         if self.url_template is not None:
             candidate_url = self.url_template.replace("{id}", "example")
@@ -113,15 +91,6 @@ class PlatformSettings(BaseModel):
     enabled: bool = True
     timeout: float = Field(default=90, gt=0, le=600)
     sources: list[PlatformSource] = Field(default_factory=list)
-    web_read_hosts: list[str] = Field(default_factory=list)
-
-    @field_validator("web_read_hosts")
-    @classmethod
-    def exact_web_read_hosts(cls, hosts):
-        for host in hosts:
-            if not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z][a-z0-9-]*", host):
-                raise ValueError("OpenCLI 网页阅读主机须为小写完整域名")
-        return list(dict.fromkeys(hosts))
 
 
 class RAJSettings(BaseModel):
@@ -157,8 +126,6 @@ class CrawlSettings(BaseSettings):
                                     description="单个来源最多贡献的收录目标比例，避免少数来源独占名额。")
     min_source_quota: int = Field(default=3, ge=1, le=100,
                                   description="单个来源至少可贡献的收录条数，避免小目标被过度拆碎。")
-    filter_window: int = Field(default=100, ge=1, le=1000,
-                               description="旧任务快照兼容字段；当前在途水位由主题目标动态计算，不再使用固定窗口。")
     keyword_source_limit: int | None = Field(default=None, ge=1, le=1000,
                                              description="可选覆盖；默认按最终目标的小标题配额和关键词数动态计算 m。")
     keyword_page_size: int | None = Field(default=None, ge=1, le=100,
@@ -179,8 +146,6 @@ class CrawlSettings(BaseSettings):
                                        description="等待本机 Worker 读取 URL 的超时秒数。")
     local_collect_timeout: float = Field(default=30.0, ge=1, le=300,
                                          description="等待用户电脑返回 HTTP/Feed 来源采集结果的超时秒数。")
-    local_fetch_fallback: bool = Field(default=False,
-                                       description="兼容旧快照的字段；用户任务不再回退服务器抓取。")
 
     @classmethod
     def settings_customise_sources(

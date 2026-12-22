@@ -5,8 +5,8 @@ import BulkSelect from "../../shared/BulkSelect.vue";
 
 const channels = [
   ["newsnow", "NewsNow", "拉取所选平台的榜单，新账户默认选择知乎热榜。"],
-  ["feed", "Feed", "拉取 RSS、Atom 或 JSON Feed。添加后会先验证地址和内容。"],
-  ["opencli", "OpenCLI", "选择已授权的平台搜索和榜单。未登录可尝试访客采集，返回范围由平台决定。"],
+  ["feed", "Feed", "拉取 RSS、Atom 或 JSON Feed。添加前会实际请求公开地址，检查订阅格式和条目字段；不核验资讯真实性。"],
+  ["opencli", "OpenCLI 搜索", "选择已授权的平台关键词搜索。无需登录的平台直接可用；要求登录的平台需先在本机浏览器登录。"],
 ] as const;
 const allSources = computed(() => settings.value?.sources ?? []);
 const savedIds = computed(
@@ -66,9 +66,13 @@ const sourceReason = (s: { unavailable_reason: string | null; failure_reason?: s
     ? ((reasonLabels[s.unavailable_reason] ?? s.unavailable_reason) + (s.failure_reason ? "：" + (failureLabels[s.failure_reason] ?? s.failure_reason) : ""))
     : "";
 function opencliStatus(source: (typeof allSources.value)[number]) {
-  if (source.unavailable_reason === "not_logged_in") return "未登录";
+  if (source.login_status === "not_logged_in") return "需要登录";
+  if (source.unavailable_reason === "login_unknown") return "登录待确认";
+  if (source.unavailable_reason === "login_error") return "检测失败";
   if (!source.available) return "未连接";
-  return source.login_status === "not_logged_in" ? "未登录" : "已登录";
+  if (source.login_status === "public") return "无需登录";
+  if (source.login_status === "logged_in") return "已登录";
+  return "检测失败";
 }
 const personal = (id: string) => settings.value?.feeds.find((f) => f.id === id);
 const busy = ref(false),
@@ -93,6 +97,38 @@ function initializeSelections() {
   selections.value = next;
 }
 initializeSelections();
+async function act(fn: () => Promise<void>) {
+  if (busy.value) return;
+  busy.value = true;
+  try {
+    await fn();
+    await loadSettings();
+  } finally {
+    busy.value = false;
+  }
+}
+function add() {
+  return act(async () => {
+    const feed = await api<{ id: string }>("/me/feeds", "POST", {
+      name: name.value,
+      url: url.value,
+    });
+    selections.value.feed = [
+      ...new Set([...(selections.value.feed ?? []), feed.id]),
+    ];
+    name.value = url.value = "";
+    notify("Feed 验证通过，保存后加入 Workflow");
+  });
+}
+function remove(id: string) {
+  if (!window.confirm("确认删除该个人 Feed？")) return;
+  return act(async () => {
+    await api("/me/feeds/" + id.slice(9), "DELETE");
+    selections.value.feed = (selections.value.feed ?? []).filter(
+      (key) => key !== id,
+    );
+  });
+}
 let timer: number;
 onMounted(() => {
   let polling = false;
@@ -126,16 +162,6 @@ watch(
     }
   },
 );
-async function act(fn: () => Promise<void>) {
-  if (busy.value) return;
-  busy.value = true;
-  try {
-    await fn();
-    await loadSettings();
-  } finally {
-    busy.value = false;
-  }
-}
 const dirtyFor = (channel: string) =>
   !sameSet(selections.value[channel] ?? [], savedFor(channel));
 const validFor = (channel: string) =>
@@ -168,7 +194,6 @@ async function saveChannel(channel: string, title: string) {
     ];
     await api("/me/preferences", "PUT", {
       ...settings.value!.effective,
-      hybrid_threshold: settings.value!.preferences.hybrid_threshold,
       source_ids: sourceIds,
     });
     await loadSettings();
@@ -178,66 +203,6 @@ async function saveChannel(channel: string, title: string) {
     savingChannel.value = "";
   }
 }
-function add() {
-  return act(async () => {
-    const feed = await api<{ id: string }>("/me/feeds", "POST", {
-      name: name.value,
-      url: url.value,
-    });
-    selections.value.feed = [
-      ...new Set([...(selections.value.feed ?? []), feed.id]),
-    ];
-    name.value = url.value = "";
-    notify("Feed 验证通过，保存后加入 Workflow");
-  });
-}
-function remove(id: string) {
-  if (!window.confirm("确认删除该个人 Feed？")) return;
-  return act(async () => {
-    await api("/me/feeds/" + id.slice(9), "DELETE");
-    selections.value.feed = (selections.value.feed ?? []).filter(
-      (key) => key !== id,
-    );
-  });
-}
-const fresh = (seen: string | null | undefined) =>
-  !!seen && Date.now() - Date.parse(seen) <= 120000;
-const latestDevice = computed(
-  () =>
-    [...(settings.value?.devices ?? [])].sort(
-      (a, b) => Date.parse(b.seen_at ?? "") - Date.parse(a.seen_at ?? ""),
-    )[0],
-);
-const localOnline = computed(() =>
-  (settings.value?.devices ?? []).some((d) => fresh(d.seen_at)),
-);
-const bridgeState = computed(() =>
-  !localOnline.value
-    ? "offline"
-    : (latestDevice.value?.bridge ?? "unknown"),
-);
-const bridgeLabel = computed(
-  () =>
-    ({
-      connected: "已连接",
-      disconnected: "已连接 · 浏览器未连接",
-      missing: "未安装",
-      error: "检测失败",
-      unknown: "状态待同步",
-      offline: "未检测",
-    })[bridgeState.value] ?? "状态未知",
-);
-const browserLabel = computed(
-  () =>
-    ({
-      connected: "已连接",
-      disconnected: "未连接",
-      missing: "不可用",
-      error: "不可用",
-      unknown: "待同步",
-      offline: "未连接",
-    })[bridgeState.value] ?? "未知",
-);
 function selectedCount(channel: string) {
   const selected = new Set(selections.value[channel] ?? []);
   return group(channel).filter((s) => s.available && selected.has(s.id)).length;
@@ -245,29 +210,17 @@ function selectedCount(channel: string) {
 </script>
 <template>
   <div class="row heading">
-    <h2>信息源</h2>
-  </div>
-  <div class="connection-strip" role="status" aria-label="本机连接状态">
-    <span :class="{ on: localOnline }"
-      ><b>本机客户端</b>{{ localOnline ? "在线" : "未连接" }}</span
-    >
-    <span :class="{ on: bridgeState === 'connected' }"
-      ><b>OpenCLI</b>{{ bridgeLabel }}</span
-    >
-    <span :class="{ on: bridgeState === 'connected' }"
-      ><b>浏览器</b>{{ browserLabel }}</span
-    >
+    <h3>选择采集来源</h3>
   </div>
   <p>
-    勾选仅影响 Workflow。三个部分分别选择、分别保存，互不覆盖未保存的其他部分。
-    Agent 可使用已启用的公共来源、个人 Feed 和已授权的设备能力。已保存但暂时离线的来源会保留，恢复连接后自动生效。
+    分别选择并保存 NewsNow、Feed 和平台搜索来源。只影响 Workflow；暂时离线的已选来源会保留，恢复后自动生效。
   </p>
   <section
     v-for="[channel, title, help] in channels"
     :key="channel"
     class="card channel"
   >
-    <div class="row channel-head">
+    <div class="row channel-head source-bar">
       <h3>
         {{ title }}
         <small>{{ selectedCount(channel) }} / {{ group(channel).length }}</small>
@@ -354,7 +307,7 @@ function selectedCount(channel: string) {
         </label>
         <small
           v-if="channel === 'opencli'"
-          :title="sourceReason(s) || (s.login_status === 'not_logged_in' ? '可以访客身份采集，结果由平台决定' : undefined)"
+          :title="sourceReason(s) || (s.login_status === 'unknown' ? '无法确认登录状态；请先登录对应平台并等待同步' : undefined)"
         >
           {{ opencliStatus(s) }}
         </small>
@@ -372,41 +325,6 @@ function selectedCount(channel: string) {
   </section>
 </template>
 <style scoped>
-.connection-strip {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 18px;
-  padding: 10px 14px;
-  margin: 8px 0 12px;
-  border: 1px solid #dce4e3;
-  border-radius: 10px;
-  background: #f6f9f8;
-  font-size: 13px;
-  color: var(--muted, #64748b);
-}
-.connection-strip span {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-}
-.connection-strip span::before {
-  content: "";
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: #c2cbd0;
-}
-.connection-strip span.on {
-  color: #1d5d4d;
-}
-.connection-strip span.on::before {
-  background: #1b9b7a;
-}
-.connection-strip b {
-  font-weight: 600;
-  color: var(--ink, #1f2937);
-  margin-right: 2px;
-}
 .channel {
   margin: 16px 0;
   overflow-wrap: anywhere;
@@ -415,6 +333,7 @@ function selectedCount(channel: string) {
   justify-content: space-between;
   align-items: center;
 }
+.channel-head h3 small { display: inline; margin-left: 8px; font-weight: 400; }
 .channel-actions {
   display: flex;
   align-items: center;
@@ -438,8 +357,8 @@ function selectedCount(channel: string) {
   flex-direction: column;
   justify-content: center;
   gap: 6px;
-  min-height: 74px;
-  padding: 12px;
+  min-height: 54px;
+  padding: 10px;
   border: 1px solid #dde6e4;
   border-radius: 10px;
   background: #fff;
@@ -505,5 +424,10 @@ function selectedCount(channel: string) {
 small {
   display: block;
   margin: 6px 0;
+}
+@media (max-width: 680px) {
+  .source-bar { align-items: stretch; flex-direction: column; }
+  .channel-actions { justify-content: flex-start; }
+  .channel-actions button { white-space: normal; }
 }
 </style>

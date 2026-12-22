@@ -15,6 +15,16 @@ ROOT = Path(__file__).resolve().parent
 
 Label = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=100)]
 
+# 已移除的历史筛选字段：旧任务快照和旧 filter.yaml 读取时忽略，不再参与筛选。
+RETIRED_FILTER_FIELDS = frozenset({
+    "simhash_max_distance", "simhash_window_days", "simhash_recent_limit",
+    "title_weight", "bm25_k1", "bm25_b", "bm25_min_score", "hybrid_rescue_threshold",
+    # 已移除的 Workflow 向量筛选配置；旧 filter.yaml / 旧任务快照读取时忽略。
+    "filter_mode", "embedding_model_path", "embedding_tokenizer_path",
+    "embedding_model_version", "embedding_max_tokens", "embedding_onnx_threads",
+    "hybrid_threshold", "hybrid_dense_threshold", "hybrid_dense_weight", "hybrid_sparse_weight",
+})
+
 
 class Section(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -105,23 +115,9 @@ class FilterSystemSettings(BaseSettings):
     )
     search_max_terms: int = Field(default=4, ge=1, le=20)
     search_max_chars: int = Field(default=200, ge=32, le=512)
-    title_weight: float = Field(default=2.0, gt=0, le=20)
-    bm25_k1: float = Field(default=1.5, gt=0, le=10)
-    bm25_b: float = Field(default=0.75, ge=0, le=1)
-    bm25_min_score: float = Field(default=0.5, ge=0)
-    simhash_max_distance: int = Field(default=3, ge=0, le=64)
-    simhash_window_days: int = Field(default=30, ge=1, le=3650)
-    simhash_recent_limit: int = Field(default=2000, ge=1, le=100000)
-    embedding_model_path: str = str(ROOT.parent / ".state/bge-m3/model_quantized.onnx")
-    embedding_tokenizer_path: str = str(ROOT.parent / ".state/bge-m3/tokenizer.json")
-    embedding_model_version: str = "bge-m3-int8-v1"
-    hybrid_threshold: float = Field(default=0.56, ge=-1, le=1)
-    hybrid_dense_threshold: float = Field(default=0.5, gt=-1, le=1)
-    hybrid_dense_weight: float = Field(default=0.6, gt=0, le=1)
-    hybrid_sparse_weight: float = Field(default=0.4, gt=0, le=1)
-    # 旧任务快照可能带有该字段；语义筛选改为全量混合评分后不再使用。
-    hybrid_rescue_threshold: float = Field(default=0.63, ge=-1, le=1)
-    embedding_onnx_threads: int = Field(default=2, ge=1, le=8)
+    # 词法相关性引擎：中文二元词元覆盖率门槛，以及综合字段/邻接/短语后的最低得分。
+    keyword_min_coverage: float = Field(default=0.6, gt=0, le=1)
+    keyword_min_score: float = Field(default=0.72, gt=0, le=1)
 
     @classmethod
     def settings_customise_sources(
@@ -133,8 +129,9 @@ class FilterSystemSettings(BaseSettings):
     def load(cls, path: Path = ROOT / "filter.yaml"):
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
-            # 向量复排是自带的固定流程；兼容旧本地配置里曾用过的开关。
-            data.pop("hybrid_enabled", None)
+            # 兼容旧 filter.yaml 中已退役的向量筛选和关键词参数。
+            for key in ("hybrid_enabled", *RETIRED_FILTER_FIELDS):
+                data.pop(key, None)
         if not isinstance(data, dict) or data.keys() - cls.model_fields.keys():
             raise ValueError("筛选 YAML 格式错误或包含未知字段")
         return cls(**data)
@@ -147,23 +144,8 @@ class FilterSettings(BaseModel):
     keyword: KeywordSettings = Field(default_factory=KeywordSettings)
     search_max_terms: int = Field(default=4, ge=1, le=20)
     search_max_chars: int = Field(default=200, ge=32, le=512)
-    title_weight: float = Field(default=2.0, gt=0, le=20)
-    bm25_k1: float = Field(default=1.5, gt=0, le=10)
-    bm25_b: float = Field(default=0.75, ge=0, le=1)
-    bm25_min_score: float = Field(default=0.5, ge=0)
-    simhash_max_distance: int = Field(default=3, ge=0, le=64)
-    simhash_window_days: int = Field(default=30, ge=1, le=3650)
-    simhash_recent_limit: int = Field(default=2000, ge=1, le=100000)
-    embedding_model_path: str = str(ROOT.parent / ".state/bge-m3/model_quantized.onnx")
-    embedding_tokenizer_path: str = str(ROOT.parent / ".state/bge-m3/tokenizer.json")
-    embedding_model_version: str = "bge-m3-int8-v1"
-    hybrid_threshold: float = Field(default=0.56, ge=-1, le=1)
-    hybrid_dense_threshold: float = Field(default=0.5, gt=-1, le=1)
-    hybrid_dense_weight: float = Field(default=0.6, gt=0, le=1)
-    hybrid_sparse_weight: float = Field(default=0.4, gt=0, le=1)
-    # 旧任务快照可能带有该字段；语义筛选改为全量混合评分后不再使用。
-    hybrid_rescue_threshold: float = Field(default=0.63, ge=-1, le=1)
-    embedding_onnx_threads: int = Field(default=2, ge=1, le=8)
+    keyword_min_coverage: float = Field(default=0.6, gt=0, le=1)
+    keyword_min_score: float = Field(default=0.72, gt=0, le=1)
 
     @model_validator(mode="after")
     def validate_keywords(self):

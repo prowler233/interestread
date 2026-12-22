@@ -10,7 +10,7 @@
 - `USER_CREDENTIALS_ENCRYPTION_KEY`：部署环境或根目录 `.env` 中的 Fernet 主密钥，由 API、worker 使用同一值；数据库备份必须与主密钥分开保管。不要直接替换已有主密钥，否则旧凭据无法解密。
 - 全局 AI Key/URL 入口已删除，服务器模型设置拒绝 `url/api_key` 字段。运行时连接仅由模型目录和本人数据库凭据组合，不从环境变量读取 AI Key。数据库/Redis/SMTP 连接与加密主密钥仍为服务器配置。
 
-新部署先执行 `uv sync` 和 `uv run alembic upgrade head`，创建账户后配置主密钥并通过凭据接口分别保存 Key。旧部署执行 `uv run python -m src.manage migrate-ai-credentials --username NAME --migrate`，将旧分析 Key 归属到明确账户，初始化并保留主密钥，核对入库后清理旧全局字段。迁移不覆盖已有冲突凭据，不把分析 Key 复制到搜索；只在旧文件确有独立搜索 Key 时分别入库。失败可重跑，临时文件不会输出密钥，原个人来源、关键词和邮箱保持不变。更新后重启未自动重载的 API/worker。
+新部署先执行 `uv sync` 和 `uv run alembic upgrade head`，创建账户后配置主密钥并通过凭据接口分别保存 Key。旧部署执行 `uv run python -m src.runtime.manage migrate-ai-credentials --username NAME --migrate`，将旧分析 Key 归属到明确账户，初始化并保留主密钥，核对入库后清理旧全局字段。迁移不覆盖已有冲突凭据，不把分析 Key 复制到搜索；只在旧文件确有独立搜索 Key 时分别入库。失败可重跑，临时文件不会输出密钥，原个人来源、关键词和邮箱保持不变。更新后重启未自动重载的 API/worker。
 
 ## 启用模型
 

@@ -5,7 +5,8 @@ from typing import Annotated
 from fastapi import Depends, HTTPException, Query, Request, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from src.service import account_service, limit_service
+from src.accounts import auth as account_service
+from src.tasks import limits as limit_service
 
 
 bearer = HTTPBearer(auto_error=False)
@@ -15,7 +16,7 @@ def cookie_name(request):
 
 
 def web_token(request):
-    from src.api.tasks import preview_report
+    from src.reports.api import preview_report
 
     # 浏览器内嵌同源只读报告时不能设置自定义请求头，仍只接受本人会话。
     if (request.scope["endpoint"] is preview_report and "authorization" not in request.headers
@@ -29,7 +30,7 @@ def web_token(request):
 
 
 async def user_session(request, token):
-    from src.api.accounts import logout_account
+    from src.accounts.api import logout_account
 
     if token and token.startswith("local-test."):
         raise account_service.InvalidSession

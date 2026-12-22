@@ -3,7 +3,7 @@ from pathlib import Path
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from src.ai_client import ServerAISettings
+from src.llm.client import ServerAISettings
 
 ROOT = Path(__file__).resolve().parent
 
@@ -11,9 +11,10 @@ ROOT = Path(__file__).resolve().parent
 class RuntimeSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
     max_turns: int = Field(default=24, ge=1, le=100)
+    recursion_limit: int = Field(default=48, ge=1, le=500)
     max_replans: int = Field(default=3, ge=0, le=10)
     max_reflections: int = Field(default=2, ge=1, le=5)
-    token_budget: int = Field(default=64000, ge=1000, le=2000000)
+    token_budget: int | None = Field(default=None, ge=1000, le=2000000)
     cost_budget_usd: float | None = Field(default=None, gt=0, le=100)
     input_price_per_million: float | None = Field(default=None, ge=0)
     output_price_per_million: float | None = Field(default=None, ge=0)
@@ -44,10 +45,14 @@ class RuntimeSettings(BaseModel):
 
 class ContextSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
-    max_context_chars: int = Field(default=48000, ge=8000, le=200000)
+    max_context_chars: int = Field(default=320000, ge=8000, le=2000000)
     max_tool_chars: int = Field(default=10000, ge=1000, le=30000)
     context_window_tokens: int | None = Field(default=None, ge=4096)
     overflow_retries: int = Field(default=1, ge=0, le=3)
+    trim_threshold_tokens: int = Field(default=64000, ge=512, le=1000000)
+    summary_max_chars: int = Field(default=2000, ge=256, le=4000)
+    keep_recent_tool_results: int = Field(default=3, ge=1, le=20)
+    micro_compact_min_chars: int = Field(default=2000, ge=256, le=10000)
 
 
 class PhasePromptFiles(BaseModel):
@@ -111,8 +116,9 @@ def load_agent_snapshot(question):
     crawl = CrawlSettings.load()
     collection = crawl.model_dump(mode="json", exclude={"newsnow": {"headers"}})
     # 纯服务器快照不推导个人凭据；由业务服务按数据库归属独立绑定分析/搜索。
-    return {"question": question, "architecture": "plan_execute", "phase_protocol": "bounded_v1", "collection_tool_protocol": "search_refresh_v2",
+    return {"question": question, "architecture": "plan_execute", "phase_protocol": "bounded_v1", "checkpoint_protocol": "redis_v1", "context_protocol": "threshold_v2", "collection_tool_protocol": "search_refresh_v2",
             "news_search_protocol": "terms_v2",
+            "tool_result_protocol": "direct_v1",
             "content_output_protocol": "content_only_v1",
             "screening_protocol": "relevance_v1",
             "conclusion_protocol": "brief_v1",

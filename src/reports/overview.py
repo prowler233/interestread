@@ -24,7 +24,7 @@ def version(snapshot):
         a = snapshot["analysis"]
         scope = [
             "agent-hybrid-" + suffix,
-            snapshot.get("tracking", {}).get("question", a.get("question")),
+            a.get("question"),
             a.get("collection"),
             a.get("semantic_v1"),
             a.get("news_search_protocol"),

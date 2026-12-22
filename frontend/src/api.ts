@@ -2,25 +2,33 @@ import { ref } from "vue";
 
 export type User = { id: string; username: string; created_at: string };
 export type Page<T> = { items: T[]; total: number };
+export type PublicError = { code: string; category: string; title: string; message: string; suggestion: string; retryable: boolean };
+export type TaskFailure = { id?: string; stage: string; source_id?: string; trace_id: string; attempts: number; error_count: number; occurred_at: string; error?: PublicError };
 export type Key = {
   purpose: "analysis" | "search";
   provider: string;
   updated_at: string;
 };
 export type Settings = {
-  preferences: { hybrid_threshold: number | null };
-  defaults: { hybrid_threshold: number };
+  preferences: {
+    default_task_type: "agent" | "workflow" | null;
+    notification_email: string | null;
+  };
+  defaults: {
+    default_task_type: "agent" | "workflow";
+    notification_email: string | null;
+  };
   effective: {
     default_task_type: "agent" | "workflow";
     keyword: Workflow;
     source_ids: string[];
     notification_email: string | null;
-    hybrid_threshold: number;
   };
   devices: {
     id: string;
     name: string;
     capabilities: string[];
+    trace_ids?: string[];
     bridge?: "connected" | "disconnected" | "missing" | "error";
     login_status: Record<string, string>;
     checked_at: string | null;
@@ -51,7 +59,7 @@ export type Settings = {
     credentials: Key[];
     llm: {
       default_provider: string;
-      providers: { provider: string; models: string[] }[];
+      providers: { provider: string; models: string[]; protocol: import("./shared/llmProtocols").ModelProtocol }[];
       search: { provider: string; enabled: boolean };
     };
   };
@@ -72,7 +80,7 @@ let hide: number;
 export function notify(text: string, error = false) {
   clearTimeout(hide);
   notice.value = { text, error };
-  hide = window.setTimeout(() => (notice.value.text = ""), 5500);
+  if (!error) hide = window.setTimeout(() => (notice.value.text = ""), 5500);
 }
 const channel =
   "BroadcastChannel" in window
@@ -93,30 +101,57 @@ export class HttpError extends Error {
   constructor(
     public status: number,
     message: string,
+    public error?: PublicError,
+    public traceId?: string,
+    public requestId?: string,
+    public location?: string,
   ) {
     super(message);
   }
 }
+export const requestFailure = ref<HttpError>();
+function recordRequestFailure(error: HttpError, path: string, method: string): never {
+  const area = path.startsWith("/runs") ? "任务" : path.includes("/devices") || path.includes("/sources") || path.startsWith("/device") ? "信息源与设备" :
+    path.startsWith("/news") ? "资讯库" : path.includes("/keys") ? "API 密钥" : path.startsWith("/auth") ? "登录与会话" : path.startsWith("/me") ? "个人设置" : "当前页面";
+  error.location = area + " · " + ({ GET: "读取数据", POST: "提交操作", PUT: "保存设置", PATCH: "更新数据", DELETE: "删除操作" }[method] || "请求服务");
+  requestFailure.value = error;
+  throw error;
+}
 async function request(path: string, method: string, data?: unknown) {
   const headers: Record<string, string> = { "X-InterestRead": "web" };
   if (data) headers["Content-Type"] = "application/json";
-  const response = await fetch("/api" + path, {
+  let response: Response;
+  try { response = await fetch("/api" + path, {
     method,
     headers,
     credentials: "same-origin",
     cache: "no-store",
     body: data ? JSON.stringify(data) : undefined,
     signal: AbortSignal.timeout(30000),
-  });
+  }); } catch (e) {
+    const timeout = e instanceof DOMException && ["TimeoutError", "AbortError"].includes(e.name);
+    recordRequestFailure(new HttpError(0, timeout ? "请求超时。请检查网络或稍后重试。" : "无法连接服务。请检查网络和服务是否运行。"), path, method);
+  }
   if (!response.ok) {
     if (response.status === 401 && user.value) signedOut();
-    const { detail } = await response.json().catch(() => ({}));
+    const payload = await response.json().catch(() => ({}));
+    const { detail } = payload;
+    const problem: PublicError | undefined = payload.error && typeof payload.error.message === "string" &&
+      typeof payload.error.title === "string" && typeof payload.error.suggestion === "string" ? payload.error : undefined;
+    const fields = Array.isArray(detail) ? detail.slice(0, 5).map((item: { loc?: string[]; msg?: string }) =>
+      (item.loc?.filter(p => p !== "body").join(".") || "输入") + "：" + (item.msg || "内容不符合要求")).join("；") : "";
+    const fallback = response.status >= 500 ? "服务暂不可用，请稍后重试。" : "请检查输入内容或稍后重试。";
+    const legacyMessage = typeof detail === "string" && !/^[a-f0-9-]{16,64}$/i.test(detail.trim()) ? detail : fallback;
     const retry = response.headers.get("Retry-After");
-    throw new HttpError(
+    recordRequestFailure(new HttpError(
       response.status,
-      (typeof detail === "string" ? detail : "请检查输入内容或稍后重试") +
+      (problem ? problem.title + "：" + problem.message + (fields ? " " + fields : "") + " " + problem.suggestion :
+        legacyMessage) +
         (retry ? "（" + retry + " 秒后可重试）" : ""),
-    );
+      problem,
+      payload.trace_id || response.headers.get("X-Trace-ID") || undefined,
+      payload.request_id || response.headers.get("X-Request-ID") || undefined,
+    ), path, method);
   }
   return response;
 }
@@ -176,7 +211,7 @@ export async function submit(path: string, body: object) {
   const run_id = pending.get(key) ?? crypto.randomUUID();
   pending.set(key, run_id);
   try {
-      const result = await api<{ run_id: string; event_id?: string; resolved_mode?: "agent" | "workflow" }>(
+      const result = await api<{ run_id: string; resolved_mode?: "agent" | "workflow" }>(
       path,
       "POST",
       { ...body, run_id },

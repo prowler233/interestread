@@ -1,6 +1,9 @@
 """精简资讯来源字段，完整正文迁入 Redis。"""
+import html
 import json
+import re
 from hashlib import sha256
+from urllib.parse import urlsplit, urlunsplit
 
 from alembic import op
 import sqlalchemy as sa
@@ -16,6 +19,23 @@ branch_labels = depends_on = None
 TTL = 86400
 NEWS_FIELDS = ("source_item_id", "author", "rank", "source_position", "source_updated_at", "version_summary")
 OBSERVATION_FIELDS = ("source_item_id", "rank", "source_position")
+
+
+def _canonical_url(value):
+    """迁移专用：当时保存的事件证据链接归一化规则，不依赖后续版本的应用代码。"""
+    try:
+        parts = urlsplit(html.unescape(value).rstrip(".,;。，；"))
+        if parts.scheme not in ("https", "http") or not parts.hostname or parts.username or parts.password:
+            return None
+        return urlunsplit((parts.scheme.lower(), parts.netloc.lower(), parts.path or "/", parts.query, ""))
+    except ValueError:
+        return None
+
+
+def _links_in(evidence):
+    text = "\n".join(evidence.get(k, "") for k in ("source_excerpt", "content"))
+    return {url for raw in re.findall(r'https?://[^\s<>"\x27)\]，。；]+', text)
+            if (url := _canonical_url(raw))} | set(evidence.get("links", []))
 
 
 def _cache(client, key, value):
@@ -34,33 +54,6 @@ def _compact_columns(table, fields):
     op.execute(sa.text(f"UPDATE {table} SET source_details = {expression}"))
     for field in fields:
         op.drop_column(table, field)
-
-
-def _migrate_mysql(client, prefix):
-    """已有 MySQL 归档仅移走正文，元数据和历史匹配记录保持原样。"""
-    from src.db.news_archive import configured
-    dsn = configured()
-    if not dsn:
-        return
-    engine = sa.create_engine(dsn, hide_parameters=True)
-    try:
-        if not sa.inspect(engine).has_table("raw_news"):
-            return
-        with engine.begin() as connection:
-            rows = connection.execute(sa.text("SELECT owner, url_hash, payload FROM raw_news"))
-            for owner, url_hash, raw in rows:
-                page = json.loads(raw) if isinstance(raw, str) else raw
-                if not page.get("content"):
-                    continue
-                key = f"{prefix}:user_content:{owner}:{url_hash}"
-                # PG 当前资讯比旧归档优先；旧原文仍按内容指纹缓存，避免覆盖。
-                _cache(client, key + ":" + sha256(page["content"].encode()).hexdigest(), page)
-                if not client.exists(key):
-                    _cache(client, key, page)
-                connection.execute(sa.text("""UPDATE raw_news SET payload=JSON_REMOVE(payload,'$.content')
-                    WHERE owner=:owner AND url_hash=:url"""), {"owner": owner, "url": url_hash})
-    finally:
-        engine.dispose()
 
 
 def upgrade():
@@ -105,19 +98,17 @@ def upgrade():
             db.execute(sa.text("UPDATE device_jobs SET result=CAST(:result AS jsonb) WHERE id=:id"),
                        {"id": row["id"], "result": json.dumps({"ok": row["result"].get("ok", False), "cache_key": key,
                             **({"error_type": row["result"]["error_type"]} if row["result"].get("error_type") else {})})})
-        from src.events.detect_diffusion import links_in
         for row in db.execute(sa.text("SELECT event_id, news_item_id, fingerprint, evidence FROM event_news")).mappings():
             evidence = row["evidence"]
             if "content" not in evidence:
                 continue
             key = f"{prefix}:event_evidence:{row['event_id']}:{row['news_item_id']}:{row['fingerprint']}"
             _cache(client, key, evidence)
-            evidence["links"] = sorted(links_in(evidence))
+            evidence["links"] = sorted(_links_in(evidence))
             evidence.pop("content")
             db.execute(sa.text("""UPDATE event_news SET evidence=CAST(:evidence AS jsonb)
                 WHERE event_id=:event_id AND news_item_id=:news_item_id AND fingerprint=:fingerprint"""),
                 {**row, "evidence": json.dumps(evidence, ensure_ascii=False)})
-        _migrate_mysql(client, prefix)
     finally:
         client.close()
     _compact_columns("news_items", NEWS_FIELDS)

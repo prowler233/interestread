@@ -2,12 +2,11 @@
 # 公共采集设置
 # 总开关、分组开关和来源开关全部开启时，才会采集该来源。
 enabled: true                 # 采集总开关，false 时所有来源均跳过。
-concurrency: 4                # NewsNow 和 OpenCLI 共用的并发上限。
+concurrency: 4                # 服务端同时推进的来源采集并发上限；Local Worker 另有 8 个内置 HTTP 槽位和 2 个 OpenCLI 搜索槽位。
 interval: 1                   # 有来源排队时，同一采集协程切换来源前的等待时间（秒）。
 per_source_share: 0.2         # 单个来源/小标题最多贡献的收录目标比例；小目标至少 min_source_quota 条。
 min_source_quota: 3
 # keyword_source_limit / keyword_page_size 默认留空：最终有效入库上限 m 按目标动态算，每页默认 5 条。
-# filter_window 为旧快照兼容字段，已不参与调度；在途水位按主题目标动态计算（高=3T，低=floor(1.5T)）。
 timeout: 20                   # 单次 HTTP 请求超时（秒）。
 retries: 2                    # HTTP 可重试错误的额外重试次数，0 表示只请求一次。
 max_response_bytes: 5000000   # 单次响应体大小上限（字节）。
@@ -16,9 +15,8 @@ public_content_cache_ttl: 3600 # 公开网页正文 Redis 缓存秒数，0 表�
 public_content_lock_seconds: 15 # 跨进程抓取同一公开 URL 的等待上限（秒）。
 public_content_domain_concurrency: 2 # 同一公开域名的并发抓取上限。
 user_content_cache_ttl: 3600   # 按用户隔离的本机 URL 正文缓存秒数。
-local_fetch_window: 8         # 每个个人 Workflow 在途正文请求上限，设备 HTTP 并发仍为 4。
+local_fetch_window: 8         # 每个个人 Workflow 在途正文请求上限；Local Worker 内置 HTTP 槽位 8、OpenCLI 搜索槽位 2。
 local_fetch_timeout: 15        # 等待本机 Local Worker 读取 URL 的超时秒数。
-local_fetch_fallback: false    # 兼容旧快照字段；用户任务不再回退服务器抓取。
 local_collect_timeout: 30      # 等待本机 Worker 返回 NewsNow/RSS/Atom 来源采集结果的超时秒数。
 
 # 预留给后续来源检测流程。
@@ -183,72 +181,11 @@ newsnow:
   - id: iqiyi-hot-ranklist
     name: "爱奇艺 热播榜"
 
-# OpenCLI 自选平台来源
-# 在 Python 所在系统环境安装 OpenCLI，并确保能执行 opencli 命令。
-# site / command 填 OpenCLI 的站点和只读命令。args 填参数，fields 填“项目字段: 返回字段”。
-# args 中独立的 '{query}' 从该来源的 query 设置读取。其他参数直接写在 args。
-# 以下示例默认关闭，安装后按需开启；浏览器来源还需登录后实测。
+# OpenCLI 搜索来源由当前用户本机 Local Worker 自动发现（只读 search 命令）并授权，不在此静态配置。
 platforms:
   enabled: true
   timeout: 90                 # 每个来源的 OpenCLI 执行超时（秒）。
-  web_read_hosts: []          # 仅系统任务。连接浏览器后可填 [huggingface.co]，按精确主机匹配公开 HTTPS。
-  sources:
-  # 公开来源，OpenCLI 通过公开 HTTP 接口或页面采集。
-  - id: github-trending
-    name: GitHub Trending
-    enabled: false
-    site: github-trending
-    command: repos
-    args: ['--since', daily]   # 例如 ['--since', weekly, '--language', python]
-    fields: {title: repo, source_excerpt: description, url: url, rank: rank}
-    max_limit: 25
-    limit: 20
-  - id: hackernews-top
-    name: Hacker News 热门帖子
-    enabled: false
-    site: hackernews
-    command: top
-    fields: {id: id, title: title, url: url, author: author, rank: rank}
-    url_template: 'https://news.ycombinator.com/item?id={id}'
-    limit: 20
-  # 浏览器来源，需要安装 OpenCLI 浏览器扩展，并准备网站登录会话。
-  # version_summary 保留这些来源原有的版本指纹。
-  - id: reddit-machinelearning
-    name: Reddit MachineLearning 最新帖子
-    enabled: false
-    site: reddit
-    command: subreddit
-    args: [MachineLearning, '--sort', new]
-    fields: &reddit_fields
-      {title: title, content: selftext, version_summary: selftext, url: url, author: author, published_at: created_utc}
-    limit: 25
-  - id: reddit-machinelearning-search
-    name: Reddit MachineLearning 关键词搜索
-    enabled: false
-    site: reddit
-    command: search
-    args: ['{query}', '--sort', new, '--subreddit', MachineLearning]  # 去掉 --subreddit 和社区名即可全站搜索。
-    # query: machine learning
-    fields: *reddit_fields
-    # 已安装适配器确有只读详情命令时，才在此声明；命令及字段以本地实际能力为准。
-    # detail:
-    #   command: 实际详情子命令
-    #   args: ['{url}']          # 必须是独立参数，不执行 Shell；可附固定参数。
-    #   url_hosts: [reddit.com, www.reddit.com]  # 精确主机，不接受通配符。
-    #   fields: {content: 实际正文字段, author: 实际作者字段}
-    # 成功响应须是 {ok: true, data: 单个对象或单元素列表}，content 映射为正文文本。
-    limit: 20
-  - id: x-ai
-    name: X 关键词搜索
-    enabled: false
-    site: twitter
-    command: search
-    args: ['{query}', '--product', live]
-    # query: machine learning
-    query_key: x               # 识别调用方的 x_query 覆盖参数。
-    fields: {title: text, content: text, version_summary: text, url: url, author: author, published_at: created_at}
-    title_limit: 240
-    limit: 20
+  sources: []
 
 # RAJ 订阅来源：RSS（含 RDF）、Atom、JSON Feed。
 RAJ:

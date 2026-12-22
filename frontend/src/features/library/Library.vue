@@ -1,15 +1,16 @@
 <script setup lang="ts">
-import WorkflowProgress from "../tasks/WorkflowProgress.vue";
-import { useWorkflowProgress } from "../tasks/workflowProgress";
-import { ref, onMounted, onUnmounted, computed, watch } from "vue";
+import WorkflowProgress from "../workflow/WorkflowProgress.vue";
+import { useWorkflowProgress } from "../workflow/workflowProgress";
+import { ref, onMounted, computed } from "vue";
 import {
   Search,
   ExternalLink,
   RefreshCw,
   Inbox,
   ChevronRight,
+  Trash2,
 } from "@lucide/vue";
-import { api, submit, website, date, notify, settings, type Page } from "../../api";
+import { api, website, date, notify, settings, type Page } from "../../api";
 import Pager from "../../shared/Pager.vue";
 import Modal from "../../shared/Modal.vue";
 
@@ -23,62 +24,19 @@ type News = {
   last_seen_at: string;
   published_at: string | null;
   purged_at: string | null;
-  event_id?: string | null;
+  ai_summary: string | null;
   url: string;
   source_excerpt: string;
 };
-type Tracked = {
-  id: string;
-  title: string;
-  updated_at: string;
-  identity?: { subject: string; action: string; description: string } | null;
-};
-type Detail = Tracked & {
-  history?: {
-    id: string;
-    status: string;
-    started_at: string;
-    analysis?: {
-      title: string;
-      summary: string;
-      headings?: { topic: string; subtitle: string }[];
-    };
-    sources: unknown[];
-  }[];
-  latest_run?: {
-    id: string;
-    status: string;
-    started_at: string;
-    finished_at: string | null;
-  };
-  theme_continuities: { theme: string; appearances: { source_id: string }[] }[];
-  diffusion_evidence: {
-    kind: string;
-    participants?: { source_id: string }[];
-  }[];
-  coverage: { source_id: string; event_evidence_observed: boolean }[];
-  timeline: {
-    time: string;
-    summary: string;
-    evidence: { url: string; source_id: string; quote: string }[];
-  }[];
-  communities: { source_id: string; time_bucket: string; news_count: number }[];
-  news: {
-    title: string;
-    relation: string;
-    evidence: { news_item_id: string; url: string; source_id: string };
-  }[];
-};
-const props = defineProps<{ events: boolean; runId?: string }>();
-const page = ref<Page<News | Tracked> & { unique_total?: number }>(),
+const props = defineProps<{ runId?: string }>();
+const page = ref<Page<News> & { unique_total?: number }>(),
   query = ref(""),
   term = ref(""),
   offset = ref(0),
   size = 10;
 const story = ref<News>(),
-  detail = ref<Detail>(),
-  busy = ref(false),
   deleting = ref(""),
+  clearing = ref(false),
   loading = ref(false);
 const category = ref("");
 const bucket = ref("active");
@@ -88,7 +46,7 @@ const sources = computed(
 );
 const source = (id: string) => sources.value.get(id) ?? id;
 const host = (url: string) => new URL(url).hostname;
-const investigationLink = (item: News) => "#tasks/investigate/" + encodeURIComponent(
+const investigationLink = (item: News) => "#agent/investigate/" + encodeURIComponent(
   "调查这条资讯涉及的事件：" + item.title.slice(0, 600) + "。以资讯 ID " + item.id +
   "、原链接 " + item.url.slice(0, 2000) + " 为线索，核实事件经过、关键事实与争议，并给出来源引用。",
 );
@@ -99,55 +57,14 @@ const taskLink = (task: News["tasks"][number]) =>
 function groupStart(index: number) {
   const rows = page.value?.items ?? [];
   const current = rows[index], previous = rows[index - 1];
-  return current && "source_id" in current && (!previous || !("source_id" in previous) || current.category !== previous.category);
+  return current && (!previous || current.category !== previous.category);
 }
 const visibleTasks = (item: News) => item.tasks.filter(task =>
   !item.category || item.category === "未分类" || task.categories.includes(item.category));
-const articles = computed(() => [
-  ...new Map(
-    detail.value?.news.map((n) => [n.evidence.news_item_id, n]),
-  ).values(),
-]);
-const phase: Record<string, string> = {
-  queued: "等待分析",
-  running: "正在关联资讯",
-  success: "已更新",
-  partial: "部分完成",
-  failed: "分析失败",
-  cancelled: "已取消",
-};
-const tracking = computed(() =>
-  ["running", "queued"].includes(detail.value?.latest_run?.status ?? ""),
-);
-let poll: number;
-watch(tracking, (active) => {
-  clearInterval(poll);
-  if (active)
-    poll = window.setInterval(async () => {
-      const current = detail.value;
-      if (!current || document.hidden) return;
-      const next = await api<Detail>("/events/" + current.id);
-      if (detail.value === current) {
-        detail.value = next;
-        if (!tracking.value) await load(offset.value);
-      }
-    }, 4000);
-});
-onUnmounted(() => clearInterval(poll));
-const counts = computed(() => {
-  const map = new Map<string, Set<string>>();
-  for (const { evidence: e } of detail.value?.news ?? []) {
-    if (!map.has(e.source_id)) map.set(e.source_id, new Set());
-    map.get(e.source_id)!.add(e.news_item_id);
-  }
-  return [...map]
-    .map(([name, set]) => ({ name, count: set.size }))
-    .sort((a, b) => b.count - a.count);
-});
 const live = useWorkflowProgress(
   () => load(offset.value, true),
   true,
-  !props.events,
+  true,
 );
 let generation = 0;
 let reload = false;
@@ -159,20 +76,19 @@ async function load(start = 0, background = false) {
   const current = ++generation;
   if (!background) loading.value = true;
   try {
-    const q = props.events ? "" : term.value;
-    const result = await api<Page<News | Tracked> & { unique_total?: number }>(
-      (props.events ? "/events" : "/news") +
-        "?limit=" +
+    const result = await api<Page<News> & { unique_total?: number }>(
+      "/news?limit=" +
         size +
         "&offset=" +
         start +
-        (props.events ? "" : "&bucket=" + bucket.value) +
-        (props.events ? "" : "&group_by_category=true") +
+        "&bucket=" +
+        bucket.value +
+        "&group_by_category=true" +
         (props.runId ? "&run_id=" + encodeURIComponent(props.runId) : "") +
-        (!props.events && category.value
+        (category.value
           ? "&category=" + encodeURIComponent(category.value)
           : "") +
-        (q ? "&q=" + encodeURIComponent(q) : ""),
+        (term.value ? "&q=" + encodeURIComponent(term.value) : ""),
     );
     if (generation === current) {
       page.value = result;
@@ -186,16 +102,14 @@ async function load(start = 0, background = false) {
     }
   }
 }
-async function open(item: News | Tracked) {
-  if ("source_id" in item) {
-    story.value = await api<News>("/news/" + item.id);
-  } else detail.value = await api<Detail>("/events/" + item.id);
+async function open(item: News) {
+  story.value = await api<News>("/news/" + item.id);
 }
 async function removeNews(item: News) {
   if (deleting.value) return;
   if (
     !window.confirm(
-      `确认删除资讯「${item.title.slice(0, 60)}」？\n\n将同时清理该资讯的采集观察记录；已关联事件追踪的资讯会保留并提示无法删除。`,
+      `确认删除资讯「${item.title.slice(0, 60)}」？\n\n将同时清理该资讯的采集观察记录。`,
     )
   )
     return;
@@ -219,95 +133,91 @@ async function removeNews(item: News) {
     deleting.value = "";
   }
 }
-async function enqueue() {
-  if (busy.value) return;
-  busy.value = true;
+async function clearAllNews() {
+  if (clearing.value) return;
+  if (
+    !window.confirm(
+      "确认一键清空资讯库中的全部资讯？\n\n将删除当前账户的所有资讯及其采集观察记录，不受当前分类、状态或搜索条件限制，操作不可撤销。任务和报告保留。",
+    )
+  )
+    return;
+  clearing.value = true;
   try {
-    if (detail.value) {
-      const id = detail.value.id;
-      const task = await submit("/events/" + id + "/refresh", {});
-      if (detail.value?.id === id)
-        detail.value = await api<Detail>("/events/" + id);
-      if (task.resolved_mode === "agent") location.hash = "investigation/" + task.run_id;
-    }
-    notify("已提交，分析进度和结果将在事件详情中更新");
+    const result = await api<{ deleted: number }>("/news", "DELETE");
+    story.value = undefined;
+    category.value = "";
+    term.value = "";
+    query.value = "";
+    notify(`已清空 ${result.deleted} 条资讯`);
+    await load(0);
+  } catch (error) {
+    notify(
+      error instanceof Error ? error.message : "清空失败，请稍后重试",
+      true,
+    );
   } finally {
-    busy.value = false;
+    clearing.value = false;
   }
 }
 onMounted(async () => {
   await load();
-  const id = location.hash.split("/")[1];
-  if (props.events && id && /^[a-f0-9-]{36}$/.test(id))
-    detail.value = await api<Detail>("/events/" + id);
 });
-function closeEvent() {
-  detail.value = undefined;
-  if (location.hash.startsWith("#events/"))
-    history.replaceState(null, "", "#events");
-}
 </script>
 
 <template>
   <div class="row heading">
     <h2>
-      {{ events ? "事件追踪" : "资讯库" }} <em>{{ page?.unique_total ?? page?.total }} 条资讯<template v-if="!events"> · {{ page?.total }} 个分类条目</template></em>
+      资讯库 <em>{{ page?.unique_total ?? page?.total }} 条资讯 · {{ page?.total }} 个分类条目</em>
     </h2>
-    <button class="soft" :disabled="loading" @click="load(offset)">
-      <RefreshCw />刷新列表
-    </button>
-  </div>
-  <WorkflowProgress v-if="!events" :active="live" />
-  <p v-if="runId">当前仅显示任务 {{ runId.slice(0, 8) }} 的资讯。<a href="#news">查看全部任务</a></p>
-  <p v-if="events">
-    从已完成的 Agent
-    调查创建追踪。更新时会根据上期主题、结论和证据进行增量调查，可能产生模型费用。
-  </p>
-  <div class="card">
-    <template v-if="!events">
+    <div class="actions">
       <button
-        v-if="category"
-        class="soft"
+        class="soft danger"
+        :disabled="loading || clearing || !!deleting"
+        title="删除全部资讯及采集观察（不可撤销）"
+        aria-label="一键清空全部资讯"
+        @click="clearAllNews"
+      >
+        <Trash2 />{{ clearing ? "清空中…" : "一键清空" }}
+      </button>
+      <button class="soft" :disabled="loading" @click="load(offset)">
+        <RefreshCw />刷新列表
+      </button>
+    </div>
+  </div>
+  <WorkflowProgress :active="live" />
+  <p v-if="runId">当前仅显示任务 {{ runId.slice(0, 8) }} 的资讯。<a href="#news">查看全部任务</a></p>
+  <div class="card">
+    <button
+      v-if="category"
+      class="soft"
+      @click="
+        category = '';
+        load();
+      "
+    >
+      分类 · {{ category }} ×
+    </button>
+    <div class="row age">
+      <button
+        v-for="(label, key) in {
+          active: '近期',
+          archived: '已归档',
+          expired: '已过期',
+          all: '全部',
+        }"
+        :key="key"
+        :aria-pressed="bucket === key"
+        :class="{ soft: bucket !== key }"
+        :disabled="loading"
         @click="
-          category = '';
+          bucket = key;
           load();
         "
       >
-        分类 · {{ category }} ×
+        {{ label }}
       </button>
-      <div class="row age">
-        <button
-          v-for="(label, key) in {
-            active: '近期',
-            archived: '已归档',
-            expired: '已过期',
-            all: '全部',
-          }"
-          :key="key"
-          :aria-pressed="bucket === key"
-          :class="{ soft: bucket !== key }"
-          :disabled="loading"
-          @click="
-            bucket = key;
-            load();
-          "
-        >
-          {{ label }}
-        </button>
-      </div>
-      <p v-if="policy">
-        最后采集 {{ policy.archive_days }} 天后归档，{{
-          policy.expire_days
-        }}
-        天后过期。{{
-          policy.cleanup_enabled
-            ? "每小时分批清理过期摘要，保留事件和报告证据。"
-            : "自动清理已关闭。"
-        }}
-      </p>
-    </template>
+    </div>
     <form
-      v-if="!events"
       class="search flex"
       @submit.prevent="
         term = query.trim();
@@ -325,31 +235,17 @@ function closeEvent() {
     <div class="empty" v-if="loading">读取中…</div>
     <div v-else-if="!page?.items.length" class="empty">
       <Inbox />
-      <h3>
-        {{
-          events
-            ? "还没有追踪的事件"
-            : term
-              ? "没有匹配的资讯"
-              : "暂无已保留的资讯"
-        }}
-      </h3>
-      <p>
-        {{
-          events
-            ? "在工作台选择已完成的 Agent 调查，点击「持续追踪」。"
-            : "采集完成后，可在这里查看标题、原文和来源。"
-        }}
-      </p>
-      <a :href="'#tasks'">{{ "前往工作台" }} →</a>
+      <h3>{{ term ? "没有匹配的资讯" : "暂无已保留的资讯" }}</h3>
+      <p>采集完成后，可在这里查看标题、原文和来源。</p>
+      <a href="#tasks">前往工作台 →</a>
     </div>
-    <template v-for="(item, index) in page?.items" :key="('source_id' in item ? item.category + ':' : '') + item.id">
-    <h3 v-if="!events && groupStart(index)">{{ 'source_id' in item ? item.category || '未分类' : '' }}</h3>
+    <template v-for="(item, index) in page?.items" :key="item.category + ':' + item.id">
+    <h3 v-if="groupStart(index)">{{ item.category || '未分类' }}</h3>
     <div class="entry">
       <button class="link headline" @click="open(item)">
         {{ item.title }} <ChevronRight />
       </button>
-      <div v-if="'source_id' in item" class="metadata">
+      <div class="metadata">
         <b>{{ source(item.source_id) }}</b><button
           class="link"
           v-for="tag in item.tags"
@@ -390,11 +286,6 @@ function closeEvent() {
         </a>
         <span v-if="!visibleTasks(item).length">历史任务已删除或未关联任务</span>
       </div>
-      <div v-else class="metadata">
-        <span>{{ item.identity?.description || "等待识别事件" }}</span><time
-          >更新于 {{ fullDate(item.updated_at) }}</time
-        >
-      </div>
     </div>
     </template>
     <Pager
@@ -405,12 +296,25 @@ function closeEvent() {
       @move="load"
     />
   </div>
+  <p v-if="policy">
+    最后采集 {{ policy.archive_days }} 天后归档，{{
+      policy.expire_days
+    }}
+    天后过期。{{
+      policy.cleanup_enabled
+        ? "每小时分批清理过期摘要，保留报告证据。"
+        : "自动清理已关闭。"
+    }}
+  </p>
   <Modal v-if="story" title="资讯详情" @close="story = undefined">
     <article>
       <h2>{{ story.title }}</h2>
       <div class="row">
         <small
-          >{{ source(story.source_id) }} · 最近采集
+          >{{ source(story.source_id) }}<template v-if="story.published_at">
+            · 发布 {{ fullDate(story.published_at) }}</template
+          >
+          · 最近采集
           {{ fullDate(story.last_seen_at) }}</small
         ><a
           v-if="website(story.url)"
@@ -428,70 +332,21 @@ function closeEvent() {
           {{ deleting === story.id ? "删除中…" : "删除资讯" }}
         </button>
       </div>
+      <h3>来源摘要</h3>
       <p class="body">
         {{
           story.source_excerpt ||
           "暂无摘要，请查看原文"
         }}
       </p>
+      <template v-if="story.ai_summary">
+        <h3>AI 摘要</h3>
+        <p class="body">{{ story.ai_summary }}</p>
+      </template>
       <h3>分类</h3><p>{{ story.tags.join('、') || '未分类' }}</p>
       <h3>所属任务</h3>
       <p v-for="task in story.tasks" :key="task.run_id"><a :href="taskLink(task)">{{ date(task.started_at) }} · {{ task.task_title }} · {{ task.run_id.slice(0, 8) }}</a></p>
     </article>
-  </Modal>
-  <Modal v-if="detail" title="事件追踪" @close="closeEvent">
-    <article>
-      <h2>{{ detail.title }}</h2>
-      <p>{{ detail.identity?.description || "正在等待事件识别结果" }}</p>
-      <p v-if="detail.latest_run" role="status">
-        {{ phase[detail.latest_run.status] }} ·
-        {{
-          fullDate(
-            detail.latest_run.finished_at || detail.latest_run.started_at,
-          )
-        }}
-        · {{ articles.length }} 条关联资讯
-      </p>
-      <p v-if="detail.latest_run?.status === 'failed'">
-        请到<a href="#tasks">工作台</a>查看错误，处理后可恢复任务。
-      </p>
-    </article>
-    <div class="row">
-      <h3>来源分布 · {{ counts.length }} 个来源</h3>
-      <button class="soft" :disabled="busy || tracking" @click="enqueue">
-        <RefreshCw />更新追踪
-      </button>
-    </div>
-    <p>每个来源按资讯 ID 去重，跨来源可能重复。</p>
-    <div v-for="c in counts" :key="c.name" class="bar">
-      <span>{{ source(c.name) }}</span><progress
-        :max="counts[0].count"
-        :value="c.count"
-      /><b>{{ c.count }}</b>
-    </div>
-    <h3>调查历史</h3>
-    <div class="fact" v-for="h in detail.history" :key="h.id">
-      <a :href="'#investigation/' + h.id"
-        >{{ date(h.started_at) }} ·
-        {{ h.analysis?.title || phase[h.status] }} ↗</a
-      >
-      <p v-for="(heading, i) in h.analysis?.headings" :key="i">
-        {{ heading.topic }} / {{ heading.subtitle }}
-      </p>
-      <p class="body">{{ h.analysis?.summary }}</p>
-      <small>{{ h.sources.length }} 条证据</small>
-    </div>
-    <h3>关联原文 · {{ articles.length }}</h3>
-    <div v-for="n in articles" :key="n.evidence.news_item_id" class="entry">
-      <a
-        v-if="website(n.evidence.url)"
-        :href="website(n.evidence.url)"
-        target="_blank"
-        rel="noopener noreferrer"
-        >{{ n.title || n.evidence.url }} ↗</a
-      >
-      <small> · {{ source(n.evidence.source_id) }}</small>
-    </div>
   </Modal>
 </template>
 <style scoped>

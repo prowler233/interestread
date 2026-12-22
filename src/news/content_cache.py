@@ -2,12 +2,12 @@
 import asyncio
 import json
 import os
+from hashlib import sha256
 from functools import lru_cache
 
 from redis import Redis, RedisError
 from config.api_settings import QueueSettings
-from src.db import news_archive as archive
-from src.news.parse import normalize_url
+from src.news.identity import normalize_url
 
 
 @lru_cache(maxsize=8)
@@ -47,7 +47,8 @@ class UserContentCache:
         return self._client
 
     def key(self, owner, normalized_url):
-        return f"{self.namespace}:user_content:{owner}:{archive.digest(normalized_url)}"
+        url_hash = sha256(normalized_url.encode()).hexdigest()
+        return f"{self.namespace}:user_content:{owner}:{url_hash}"
 
     async def get(self, owner, normalized_url):
         key = self.key(owner, normalized_url)
@@ -88,6 +89,26 @@ class UserContentCache:
             return {page["url"]: page for page in pages if page.get("url") and page.get("content")}
         except (RedisError, OSError, ValueError, TypeError):
             return {}
+
+    async def delete_urls(self, owner, normalized_urls):
+        """删除指定资讯的正文缓存（含旧版本键）；清空资讯库后不留下可检索正文。"""
+        keys = [self.key(owner, normalize_url(str(url))) + "*" for url in normalized_urls if url]
+        if not keys:
+            return 0
+
+        def remove():
+            client = self._client_obj()
+            removed = 0
+            for pattern in keys:
+                matches = list(client.scan_iter(match=pattern))
+                if matches:
+                    removed += client.delete(*matches)
+            return removed
+
+        try:
+            return await asyncio.to_thread(remove)
+        except (RedisError, OSError, ValueError, TypeError):
+            return 0
 
     async def close(self):
         if self._client is not None:

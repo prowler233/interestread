@@ -12,9 +12,10 @@ runtime:
   max_collection_calls: 3      # 每次分析最多发起的不同补采操作数，0 表示禁用。
   collection_timeout: 120     # 补采工具独立超时，整体任务时限仍生效。
   max_turns: 24               # 规划、ReAct、独立复核与最终综合均计入轮数。
+  recursion_limit: 48         # 单次回答的模型调用防护，含重试和压缩；恢复不重置，新追问独立计数。
   max_replans: 3             # 单会话重规划上限，恢复不重置。
   max_reflections: 2         # 同一任务复核失败后允许补证，达到上限触发重规划。
-  token_budget: 64000
+  token_budget: null          # 可选的单次回答硬预算，默认关闭；64k 是 context 下的压缩阈值。
   deadline_seconds: 900
   model_timeout: 120
   tool_timeout: 15
@@ -32,7 +33,11 @@ runtime:
   input_price_per_million: null
   output_price_per_million: null
 context:
-  max_context_chars: 48000
+  trim_threshold_tokens: 64000 # 当前上下文达到阈值后压缩，再继续；不是累计消耗上限。
+  summary_max_chars: 2000     # 模型过程笔记上限；逐字证据摘录另行保留，不用摘要充当引文。
+  keep_recent_tool_results: 3 # 保留最近几份已消费结果；模型尚未读过的结果另行保护。
+  micro_compact_min_chars: 2000 # 较旧的大结果先改为 Redis 归档引用，不调用 LLM。
+  max_context_chars: 320000
   max_tool_chars: 10000
   context_window_tokens: null  # 按实际模型窗口填写；UTF-8 字节保守估算，非实际 Token 数。
   overflow_retries: 1          # 识别服务端上下文溢出后，压缩到更小输入并重试。

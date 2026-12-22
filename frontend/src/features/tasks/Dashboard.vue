@@ -1,7 +1,11 @@
 <script setup lang="ts">
-import WorkflowProgress from "./WorkflowProgress.vue";
+import TraceDetails from "../../shared/TraceDetails.vue";
+import ErrorCard from "../../shared/ErrorCard.vue";
+import type { PublicError, TaskFailure } from "../../api";
+import WorkflowProgress from "../workflow/WorkflowProgress.vue";
+import WorkflowErrorMap from "../workflow/WorkflowErrorMap.vue";
 import ProgressMeter from "../../shared/ProgressMeter.vue";
-import { useWorkflowProgress, type Progress } from "./workflowProgress";
+import { useWorkflowProgress, type Progress } from "../workflow/workflowProgress";
 import { ref, computed, onMounted, onUnmounted } from "vue";
 import {
   Plus,
@@ -25,6 +29,7 @@ import {
   submit,
   type Page,
 } from "../../api";
+import NewsPicker from "../../shared/NewsPicker.vue";
 import Modal from "../../shared/Modal.vue";
 import Pager from "../../shared/Pager.vue";
 import BulkSelect from "../../shared/BulkSelect.vue";
@@ -41,7 +46,6 @@ type Run = {
     target_shortfall?: number;
     completion_reason?: string;
     collection_stop_reason?: string | null;
-    filter_window?: number | null;
     filter_excluded_count?: number;
     processing_error_count?: number;
     failed_source_count?: number;
@@ -49,7 +53,6 @@ type Run = {
     diagnostics?: Diagnostics;
   };
   run_id: string;
-  event_id: string | null;
   task_type: string;
   started_at: string;
   finished_at: string | null;
@@ -58,12 +61,11 @@ type Run = {
   error_count: number;
 };
 type DiagnosticFailure = {
+  error?: PublicError;
   stage: string;
   source_id?: string | null;
-  error_type: string;
-  reason: string;
+  trace_id?: string;
   attempts?: number;
-  http_status?: number | null;
 };
 type Diagnostics = {
   metrics?: { filter_excluded: number; processing_errors: number; failed_sources: number };
@@ -86,20 +88,10 @@ type Diagnostics = {
       global_dropped: number;
       source_dropped: number;
       balance_dropped?: number;
-      filter_window?: number | null;
       stop_reason?: string | null;
     };
     keyword?: { kept: number; excluded: number; failed: number };
-    duplicate?: { search: number; semantic: number };
-    content?: { missing: number; failed: number };
-    semantic?: {
-      considered: number;
-      kept: number;
-      below_threshold: number;
-      duplicate: number;
-      excluded_by_keyword: number;
-      missing_body: number;
-    };
+    duplicate?: { search: number };
     enrich?: { failed: number };
     store?: { failed: number };
     final?: {
@@ -139,6 +131,7 @@ const mode = ref(props.initialQuestion ? "agent" : settings.value!.effective.def
   model = ref(""),
   maxItems = ref(200),
   selectedTopics = ref<string[]>([]);
+const selectedNews = ref<{ id: string; title: string }[]>([]);
 const topics = computed(() => settings.value?.effective.keyword.topics ?? []);
 const selectedTopicObjects = computed(() =>
   topics.value.filter((t) => selectedTopics.value.includes(t.id)),
@@ -203,7 +196,7 @@ const blocked = computed(
     busy.value ||
     limited.value ||
     (mode.value === "agent"
-      ? !question.value.trim() || !hasAnalysis.value
+      ? (!question.value.trim() && !selectedNews.value.length) || !hasAnalysis.value
       : !chosen.value.length || !selectedTopicObjects.value.length),
 );
 async function newTask() {
@@ -218,9 +211,10 @@ async function newTask() {
     busy.value = false;
   }
 }
-const errors = ref<
-  { stage: string; error_type: string; reason: string; occurred_at: string }[]
->([]);
+const errors = ref<TaskFailure[]>([]);
+const errorTotal = ref(0);
+const errorOffset = ref(0);
+const errorPageSize = 100;
 const states: Record<string, string> = {
   queued: "排队中",
   running: "执行中",
@@ -235,14 +229,15 @@ const stageLabels: Record<string, string> = {
   fetch: "搜索请求 / 命令执行",
   parse: "数据解析",
   content: "正文获取",
-  filter: "语义筛选",
-  semantic: "语义筛选",
+  filter: "关键词相关性筛选",
   enrich: "AI 补全",
   statistics: "统计汇总",
   store: "数据库写入",
   run: "任务运行",
 };
 const stageLabel = (stage: string) => stageLabels[stage] ?? stage;
+const sourceLabel = (id: string) => settings.value?.sources.find(source => source.id === id)?.name || id;
+const sourceNames = computed(() => Object.fromEntries((settings.value?.sources || []).map(s => [s.id, s.name])));
 const metrics = computed(() => {
   const u = usage.value;
   return u
@@ -291,13 +286,17 @@ async function refresh(start = offset.value) {
     runs.value = list;
     const selectedId = selected.value?.run_id;
     if (selectedId) {
+      const selectedErrorOffset = errorOffset.value;
       const [latest, failures] = await Promise.all([
         api<Run>("/runs/" + selectedId),
-        api<Page<(typeof errors.value)[number]>>("/runs/" + selectedId + "/errors?limit=100"),
+        api<Page<(typeof errors.value)[number]>>("/runs/" + selectedId + "/errors?limit=100&offset=" + selectedErrorOffset),
       ]);
       if (selected.value?.run_id === selectedId) {
         selected.value = latest;
-        errors.value = failures.items;
+        if (errorOffset.value === selectedErrorOffset) {
+          errors.value = failures.items;
+          errorTotal.value = failures.total;
+        }
       }
     }
     offset.value = start;
@@ -331,7 +330,8 @@ async function create() {
         : {
             task_type: "agent",
             investigation_scope: investigationScope.value,
-            question: question.value.trim(),
+            question: question.value.trim() || "请梳理所选事件的经过、关键事实与争议，并给出证据来源。",
+            selected_news_ids: selectedNews.value.map(item => item.id),
             ...(model.value
               ? {
                   analysis_provider: models[+model.value].provider,
@@ -342,6 +342,7 @@ async function create() {
     const created = await submit("/runs", body);
     creating.value = false;
     question.value = "";
+    selectedNews.value = [];
     notify("任务已提交");
     if (body.task_type === "agent") {
       location.hash = "investigation/" + created.run_id;
@@ -356,12 +357,22 @@ function openInvestigation(run: Run) {
   location.hash = "investigation/" + run.run_id;
 }
 async function inspect(run: Run) {
-  errors.value = (
-    await api<Page<(typeof errors.value)[number]>>(
+  const page = await api<Page<(typeof errors.value)[number]>>(
       "/runs/" + run.run_id + "/errors?limit=100",
-    )
-  ).items;
+    );
+  errors.value = page.items;
+  errorTotal.value = page.total;
+  errorOffset.value = 0;
   selected.value = run;
+}
+async function changeErrorPage(start: number) {
+  const id = selected.value?.run_id;
+  if (!id) return;
+  const page = await api<Page<TaskFailure>>("/runs/" + id + "/errors?limit=100&offset=" + start);
+  if (selected.value?.run_id !== id) return;
+  errors.value = page.items;
+  errorTotal.value = page.total;
+  errorOffset.value = start;
 }
 const changingRuns = ref(new Set<string>());
 async function change(run: Run, action: "pause" | "resume" | "cancel") {
@@ -551,9 +562,7 @@ onUnmounted(() => clearInterval(timer));
                 run.task_title ||
                 (run.summary.filter
                   ? "保留 " + run.summary.filter.kept + " 条资讯"
-                  : run.event_id && run.summary.analyzed !== undefined
-                    ? "新增分析 " + run.summary.analyzed + " 条"
-                    : run.run_id.slice(0, 8))
+                  : run.run_id.slice(0, 8))
               }}</small></span
             >
           </button>
@@ -570,6 +579,10 @@ onUnmounted(() => clearInterval(timer));
             @click="download(run.run_id, true)"
           >
             <Download />{{ "报告" }}</button
+          ><a
+            v-if="run.task_type === 'agent'"
+            :href="'#investigation/' + run.run_id + '/chat'"
+            >Agent 对话</a
           ><a
             v-if="run.task_type === 'agent'"
             :href="'#investigation/' + run.run_id"
@@ -620,16 +633,17 @@ onUnmounted(() => clearInterval(timer));
           :aria-pressed="mode === 'workflow'"
           @click="mode = 'workflow'"
         >
-          <Layers />Workflow 采集<small>沿用个人设置中的来源，按小标题语义筛选入库</small>
+          <Layers />Workflow 采集<small>按已保存的主题和来源筛选入库</small>
         </button>
       </div>
       <template v-if="mode === 'agent'">
+        <NewsPicker v-model="selectedNews" :disabled="busy" />
         <label>调查范围<select v-model="investigationScope">
           <option value="library">仅资讯库</option>
           <option value="comprehensive">综合调查</option>
         </select></label>
         <label
-          >分析服务商 / 模型<select id="model" v-model="model">
+          >分析模型<select id="model" v-model="model">
             <option value="">
               默认模型 · {{ settings?.server.llm.default_provider }}
             </option>
@@ -640,9 +654,9 @@ onUnmounted(() => clearInterval(timer));
           </select></label
         >
         <label
-          >调查问题<textarea
+          >{{ selectedNews.length ? "想了解这些事件的什么？（可选）" : "直接提问" }}<textarea
             id="question"
-            required
+            :required="!selectedNews.length"
             rows="5"
             maxlength="4000"
             v-model="question"
@@ -666,27 +680,27 @@ onUnmounted(() => clearInterval(timer));
       </template>
       <template v-else>
         <div class="row">
-          <strong>沿用个人设置 · {{ chosen.length }} 个可用来源</strong
-          ><a href="#sources">管理信息源 →</a>
+          <strong>{{ chosen.length }} 个可用采集来源</strong
+          ><a href="#workflow/sources" @click="creating = false">管理采集来源 →</a>
         </div>
         <p v-if="chosen.length">
-          新建任务无需再次勾选来源；提交时使用个人设置中当前可执行的来源。
+          使用 Workflow 设置中已保存的来源，无需重复勾选。
         </p>
         <p v-else class="alert">
-          个人设置中没有可执行的来源，请先到<a href="#sources">信息源</a>选择并保存至少一个可用来源。
+          尚无可用来源，请到<a href="#workflow/sources" @click="creating = false">Workflow 采集来源</a>选择并保存。
         </p>
         <p v-if="unavailable">
           {{ unavailable }} 个已选来源暂不可用，本次自动跳过。
         </p>
         <div v-if="!topics.length" class="alert">
           尚未配置 Workflow 主题。请先到
-          <a href="#preferences" @click="creating = false">个人设置</a>
+          <a href="#workflow/rules" @click="creating = false">Workflow 主题与关键词</a>
           创建主题、小标题和关键词，再回来选择本次要执行的主题。
         </div>
         <template v-else>
           <div class="topic-head">
             <strong>选择本次执行的主题 · 可多选</strong>
-            <a href="#preferences" @click="creating = false">管理主题 →</a>
+            <a href="#workflow/rules" @click="creating = false">管理主题 →</a>
           </div>
           <div
             class="topic-picker"
@@ -718,7 +732,7 @@ onUnmounted(() => clearInterval(timer));
             </label>
           </div>
           <p>
-            本次提交所选主题及其小标题，按标题和来源摘要与「主题 / 小标题」做本地 BGE-M3 稠密+稀疏语义筛选，关键词不参与匹配，排除词优先；不补取正文、不调用 LLM。
+            仅采集与所选主题匹配的资讯，去重后保存。来源异常会单独显示，其他来源继续采集。
           </p>
         </template>
         <label
@@ -729,8 +743,7 @@ onUnmounted(() => clearInterval(timer));
             </option>
           </select>
           <small
-            >按规范化 URL
-            去重后的有效资讯计算；小标题按目标均分配额（余数均衡分配），管道按在途总量 In-flight 动态高低水位（目标×3 / 向下取整目标×1.5）暂停和恢复采集，主题目标满额后停止新采集。</small
+            >按去重后成功入库的资讯计数；达到目标后停止采集，来源耗尽时显示不足数量。</small
           >
         </label>
       </template>
@@ -744,6 +757,8 @@ onUnmounted(() => clearInterval(timer));
     <p>{{ states[selected.status] }} · 创建 {{ date(selected.started_at) }}<template v-if="selected.finished_at"> · 结束 {{ date(selected.finished_at) }}</template></p>
     <WorkflowProgress v-if="selected.task_type === 'workflow' && ['queued', 'running', 'paused'].includes(selected.status)"
       :active="progressFor(selected)" />
+    <WorkflowErrorMap v-if="selected.task_type === 'workflow' && !selected.summary.diagnostics && !['queued', 'running', 'paused'].includes(selected.status)"
+      :key="selected.run_id" :failures="errors" :source-names="sourceNames" historical />
     <div v-if="selected.summary.filter" class="card">
       <strong>保留 {{ selected.summary.filter.kept }} 条资讯</strong>
       <p class="metrics-line">
@@ -762,6 +777,8 @@ onUnmounted(() => clearInterval(timer));
       <a :href="'#news/run/' + selected.run_id">查看本次任务的分类资讯 →</a>
     </div>
     <div v-if="selected.summary.diagnostics" class="card diagnostics">
+      <WorkflowErrorMap v-if="selected.task_type === 'workflow'" :key="selected.run_id"
+        :failures="selected.summary.diagnostics.failures || []" :source-names="sourceNames" />
       <h4>采集诊断 · 分阶段结果</h4>
       <dl v-if="selected.summary.diagnostics.funnel" class="diag-grid">
         <template v-if="selected.summary.diagnostics.funnel.sources">
@@ -779,13 +796,6 @@ onUnmounted(() => clearInterval(timer));
             >
           </dd>
         </template>
-        <template v-if="selected.summary.diagnostics.funnel.parse">
-          <dt>解析结果</dt>
-          <dd>
-            有效 {{ selected.summary.diagnostics.funnel.parse.valid }} · 跳过
-            {{ selected.summary.diagnostics.funnel.parse.skipped }}
-          </dd>
-        </template>
         <template v-if="selected.summary.diagnostics.funnel.limit">
           <dt>采集上限</dt>
           <dd>
@@ -799,14 +809,10 @@ onUnmounted(() => clearInterval(timer));
               >· 公平配额截断
               {{ selected.summary.diagnostics.funnel.limit.balance_dropped }}</template
             >
-            <template v-if="selected.summary.diagnostics.funnel.limit.filter_window">
-              · 筛选窗口
-              {{ selected.summary.diagnostics.funnel.limit.filter_window }}
-            </template>
           </dd>
         </template>
         <template v-if="selected.summary.diagnostics.funnel.keyword">
-          <dt>语义筛选</dt>
+          <dt>关键词相关性筛选</dt>
           <dd>
             保留 {{ selected.summary.diagnostics.funnel.keyword.kept }} · 筛选淘汰
             {{ selected.summary.diagnostics.funnel.keyword.excluded }} · 处理异常
@@ -818,14 +824,6 @@ onUnmounted(() => clearInterval(timer));
           <dd>
             搜索重复
             {{ selected.summary.diagnostics.funnel.duplicate.search }}
-          </dd>
-        </template>
-        <template v-if="selected.summary.diagnostics.funnel.content">
-          <dt>正文获取</dt>
-          <dd>
-            未取得正文
-            {{ selected.summary.diagnostics.funnel.content.missing }} · 获取失败
-            {{ selected.summary.diagnostics.funnel.content.failed }}
           </dd>
         </template>
         <template v-if="selected.summary.diagnostics.funnel.enrich">
@@ -855,10 +853,10 @@ onUnmounted(() => clearInterval(timer));
         >
           <b>
             {{ stageLabel(f.stage) }}
-            <template v-if="f.source_id"> · {{ f.source_id }}</template>
+            <template v-if="f.source_id"> · {{ sourceLabel(f.source_id) }}</template>
           </b>
-          <span>{{ f.error_type }}</span>
-          <p>{{ f.reason }}</p>
+          <span>尝试 {{ f.attempts }} 次</span>
+          <ErrorCard :error="f.error" :trace-id="f.trace_id" />
         </div>
       </details>
       <details
@@ -889,12 +887,16 @@ onUnmounted(() => clearInterval(timer));
       :src="'/api/runs/' + selected.run_id + '/report/preview'"
     ></iframe>
     <small>任务 ID</small><code>{{ selected.run_id }}</code>
-    <small>Trace ID</small><code>{{ selected.trace_id }}</code>
-    <p v-if="errors.length">错误记录（含恢复前历史，按发生时间区分）</p>
-    <div v-for="e in errors" :key="e.occurred_at + e.stage + e.error_type" class="alert">
-      {{ date(e.occurred_at) }} · {{ stageLabel(e.stage) }} · {{ e.error_type
-      }}<br />{{ e.reason }}
+    <TraceDetails :trace-id="selected.trace_id" />
+    <details v-if="errorTotal || errors.length">
+    <summary>完整错误记录（含恢复前历史） · {{ errorTotal }} 条</summary>
+    <div v-for="e in errors" :key="e.occurred_at + e.stage" class="alert">
+      {{ date(e.occurred_at) }} · {{ stageLabel(e.stage) }} · 尝试 {{ e.attempts }} 次
+      <span v-if="e.source_id"> · {{ sourceLabel(e.source_id) }}</span>
+      <ErrorCard :error="e.error" :trace-id="e.trace_id" />
     </div>
+    <Pager :total="errorTotal" :offset="errorOffset" :size="errorPageSize" @move="changeErrorPage" />
+    </details>
     <button
       v-if="['queued', 'running'].includes(selected.status)"
       :disabled="changingRuns.has(selected.run_id)"

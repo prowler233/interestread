@@ -1,5 +1,5 @@
 """最终短结论的固定版式协议，不改变分析与引用的数据结构。"""
-from src.agent.models import CompletionIssue
+from src.analysis.agent.models import CompletionIssue
 
 LABELS = ("结论", "依据", "待确认")
 

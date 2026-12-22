@@ -3,17 +3,16 @@ receivers:
     protocols:
       http:
         endpoint: 0.0.0.0:4318
-processors:
-  batch:
-    timeout: 1s
 exporters:
   otlp:
     endpoint: jaeger:4317
     tls:
       insecure: true
+    # 接收确认等待 Jaeger 写入，迁移不以进程内异步队列作为成功依据。
+    sending_queue:
+      enabled: false
 service:
   pipelines:
     traces:
       receivers: [otlp]
-      processors: [batch]
       exporters: [otlp]

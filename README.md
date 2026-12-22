@@ -1,49 +1,71 @@
 # InterestRead
 
-资讯采集、本地语义筛选与 AI 调查工作台，支持 NewsNow、Feed 和本机 OpenCLI。
+资讯采集、关键词筛选与 AI 调查工作台，支持 NewsNow、RSS/Feed 和本机 OpenCLI 搜索。
 
-AI 调查沿用 AgentLoop，可围绕单个事件展开。综合调查由 AI 自主选择工具，不强制先查库；仅资讯库模式禁止外部采集。工具结果直接交给 AI 筛选和分析，不增加 embedding 环节，不引入向量库或 LLM Wiki。持续追踪已停用，历史任务和报告保留。
-
-Workflow 前处理边采集、边筛选、边入库，不调用 LLM：URL 安全校验与本轮 URL 去重 → 只有标题或来源摘要缺失的候选才按 URL 读取页面补字段（复用当前用户本机 `fetch_url`，已有标题/摘要不覆盖，不保存正文）→ 基础过滤（空标题、乱码、明显垃圾，空摘要保留）与排除词 → 有明确主题时，把标题+来源摘要编码成 BGE-M3 稠密向量和稀疏词权重向量，与「主题 / 小标题」文本做稠密+稀疏融合相似度筛选 → 近 30 天同来源 SimHash 近似去重、来源/分类配额 → 数据库 URL 精确去重与入库，保存标题、描述、URL、来源、发布时间和 SimHash，不存正文。不再做关键词覆盖闸门和 BM25；关键词只用于生成平台搜索词，不参与语义匹配。正常筛选排除、解析跳过和空结果只计筛选统计，不进错误记录；真实取数/存储及 URL 补全失败才上报。
-
-自带本地 BGE-M3 语义筛选：一次前向同时得到稠密向量与稀疏词权重向量，标题+摘要只与每个小标题的「主题 / 小标题」文本算分，不向量化关键词；稠密余弦映射到 `[0,1]` 后与稀疏余弦按 `hybrid_dense_weight=0.6`、`hybrid_sparse_weight=0.4` 加权融合，融合分达到 `hybrid_threshold`（默认 0.56），或稠密余弦达到 `hybrid_dense_threshold`（默认 0.5）即归入该小标题——稀疏无共同词元时不会否决高置信的跨语言稠密匹配。模型来自本机 `.state/bge-m3/`，不联网、不调用 LLM；模型缺失时任务明确失败，不回退关键词/BM25。
-
-有目标的 Workflow 以主题目标 T 动态控制管道：高水位 = 3T，低水位 = floor(1.5T)，统计等待解析、正在解析、等待 Embedding、正在 Embedding、等待入库、正在入库的管道在途资讯总量（In-flight）。达到高水位暂停新采集而下游继续，降到低水位恢复；旧固定 1000/500 任务队列水位已取消。小标题有效资讯配额 = T ÷ 小标题数，余数依次均衡分配；每轮每个未满小标题只选一个关键词，下一轮切下一个。每个（来源,关键词）的最终有效入库上限 m 由目标动态计算：小标题配额 Q 按该小标题关键词数 K 均分得 m = ceil(Q / K)，每页固定取 p 条（默认 5）；预计页数 n = ceil(m / p) 仅作参考，不是原始抓取量上限。支持平台原生分页的来源用 page/offset/start 游标继续翻页，直到真正有效入库达到 m 或来源耗尽；不支持分页的来源首轮一次性取回来源可返回的全部结果（最多 100 条）临时缓存到 Redis，再每轮从缓存取 p 条，直到有效入库达到 m 或缓存耗尽，不重复搜索。原始条数、候选条数、页面条数都不计入 m；m 只统计去重、语义筛选通过且最终成功入库的资讯。小标题达到有效配额或全部关键词来源耗尽才停止，其他小标题继续，允许不足目标；主题目标达到后剩余在途不会让最终配额超限。同一任务中规范化 URL 只进入一次筛选队列；不同来源或查询回传的新标题、摘要和分类可合并到同一资讯。
-
-任务进度与诊断区分三个指标：筛选淘汰数是正常业务过滤未保留的资讯数；处理异常数是非整源的程序执行失败记录数；整源失败数是整源采集失败的来源数；全部错误记录总数单独保留。收录目标按筛选通过且 URL 去重的资讯计数，排除项不占名额；来源耗尽时显示差额。数据库同一 URL 仅存一条，前端资讯库在每个命中分类下分别展示，并标明所属任务；恢复任务保留错误历史，进度与新错误自动更新。
-
-Workflow 和 AI 调查都可以在排队或执行中暂停，之后从已保存的进度继续。
+- **Workflow**：通过当前账户的本机 Worker 采集，按标题和来源摘要筛选，按规范化 URL 去重后入库。支持采集目标、分类配额、分页、暂停和恢复。
+- **AI 调查**：围绕事件自主检索、采集和分析，生成带证据引用的报告，支持继续追问。仅资讯库模式限制外部采集。
+- **个人工作台**：按账户管理资讯、来源、设备、API 密钥、通知及报告。
 
 ## 启动
 
-在 Linux / WSL 中使用 Python 3.12–3.13、uv、Node.js、PostgreSQL 和 Redis。
+需要 Linux / WSL、Python 3.12–3.13、uv、Node.js、PostgreSQL 和 Redis。
 
 ```bash
 uv sync
 cp .env.example .env
-# 在 .env 中填写数据库、Redis 和凭据加密配置
+# 填写数据库、Redis 和凭据加密配置
 ./start
 ```
 
-打开 http://127.0.0.1:8000。启动时自动迁移数据库、构建前端并启动本机 Worker；平台登录状态留在设备上。首次可在终端创建账户：
+访问 <http://127.0.0.1:8000>。启动器会迁移数据库、构建前端并启动本机 Worker；平台登录状态留在设备上。创建账户：
 
 ```bash
-uv run python -m src.manage create-user --username alice --migrate
+uv run python -m src.runtime.manage create-user --username alice --migrate
 ```
 
-## 代码入口
+## 项目结构
 
-- 任务、资讯、账户和设备 HTTP 入口在 `src/api/`。
-- Workflow 编排、入库去重、本地语义筛选与设备交接在 `src/service/workflow/`。解析与来源筛选规则在 `src/news/`，AI 调查执行器在 `src/agent/`。
-- Vue 页面按业务放在 `frontend/src/features/`，共用控件在 `frontend/src/shared/`。
+后端按业务组织：每个领域集中保存自己的 HTTP 接口、业务逻辑和专用存储代码。前端页面和测试也按业务分组。详细职责与修改入口见 [项目结构](docs/architecture.md)。
 
-## 数据约定
+```text
+src/
+├── accounts/       # 账户、认证、个人设置和凭据
+├── devices/        # 设备配对、授权、OpenCLI 和连接诊断
+├── sources/        # 来源目录、Feed、采集、解析和字段映射
+├── news/           # 资讯库、检索、URL 身份、正文缓存和入库
+├── tasks/          # 任务生命周期、调度、限流和错误记录
+├── workflow/       # 流式管道、关键词筛选、配额和进度
+├── analysis/       # AI 调查、对话、Agent、工具和检查点
+├── reports/        # 报告生成、评估、可视化和离线模板
+├── notifications/  # 完成通知和邮件
+├── api/            # 应用入口、路由装配、认证依赖和中间件
+├── contracts/      # 共用数据协议和错误码
+├── db/             # 数据库连接、共享表结构和事务工具
+├── llm/            # 模型客户端和协议适配
+├── runtime/        # 启动器、管理命令、服务端和本机 Worker
+└── telemetry/      # 日志、Trace 和诊断投递
+frontend/src/       # features/ 业务页面，shared/ 共用控件
+tests/              # 按业务分组的单元和集成测试
+config/             # 系统配置、配置样例和提示词
+migrations/         # 数据库迁移历史
+docs/               # 开发、配置和协议文档
+```
 
-- PostgreSQL 保存资讯元数据、来源详情、筛选结果、采集历史和报告证据。可选作者、排名、版本等放在 `source_details`，空值不重复存储。
-- 完整正文和设备原始回传只放 Redis，供 AI 按需读取；数据库只保留缓存引用及已交付的证据片段。缓存过期后需重新获取原文。
-- 迁移 `20261216_29` 先把旧正文转入 24 小时缓存，再移除正文列；缓存失败会中止迁移。已有 MySQL 原文归档同步移走正文，其余历史记录保留。MySQL 仅用于可选匹配记录。
-- 资讯检索覆盖库内标题、摘要和有效缓存正文；查看全文请打开原文链接。
+## 验证
 
-本机客户端连接失败时在设备凭证同目录记录 `connection-errors-*.json`，重连后补报到 PostgreSQL `device_connection_events`；只保存故障类型、时间、次数与状态码。`./start` 自动重启异常退出的客户端，直接运行客户端也会恢复运行异常，重试间隔最长 60 秒。
+在项目根目录执行。后端集成测试需要 PostgreSQL 和 Redis，使用隔离数据库模式。
 
-配置见 [docs/configuration.md](docs/configuration.md)，模型设置见 [docs/llm.md](docs/llm.md)。服务端配置放 `.env` / `config/`，个人偏好及加密 API Key 通过网页保存。
+```bash
+uv run python -m unittest discover -s tests -t .
+npm --prefix frontend run build
+npm --prefix frontend run test:errors
+```
+
+## 文档
+
+- [项目结构与开发入口](docs/architecture.md)
+- [Workflow 性能与 Agent 检索](docs/performance.md)
+- [配置、采集规则和数据存储](docs/configuration.md)
+- [模型设置](docs/llm.md)
+- [上下文工程与继续追问](docs/context-engineering.md)
+- [错误协议与诊断](docs/errors.md)
