@@ -9,14 +9,14 @@ ai:
   format_retries: 1           # 事件信息提取等结构化调用的格式修正上限。Agent 使用 runtime.format_retries。
 runtime:
   candidate_batch_size: 20    # 每次获取工具最多交付多少条候选；不足不等待，正文片段一起初筛。
-  max_collection_calls: 3      # 每次分析最多发起的不同补采操作数，0 表示禁用。
+  max_collection_calls: 8      # 每次分析最多发起的不同补采操作数，0 表示禁用。
   collection_timeout: 120     # 补采工具独立超时，整体任务时限仍生效。
-  max_turns: 24               # 规划、ReAct、独立复核与最终综合均计入轮数。
-  recursion_limit: 48         # 单次回答的模型调用防护，含重试和压缩；恢复不重置，新追问独立计数。
+  max_turns: 60               # 规划、ReAct、独立复核与最终综合均计入轮数。
+  recursion_limit: 120         # 单次回答的模型调用防护，含重试和压缩；恢复不重置，新追问独立计数。
   max_replans: 3             # 单会话重规划上限，恢复不重置。
   max_reflections: 2         # 同一任务复核失败后允许补证，达到上限触发重规划。
   token_budget: null          # 可选的单次回答硬预算，默认关闭；64k 是 context 下的压缩阈值。
-  deadline_seconds: 900
+  deadline_seconds: 2400
   model_timeout: 120
   tool_timeout: 15
   hook_timeout: 5

@@ -124,7 +124,10 @@ class PlanManager:
                 cls.citations(check.citations, evidence)
                 if check.satisfied and (not check.citations or any(
                         str(c.news_item_id) not in state.evidence_ids for c in check.citations)):
-                    raise CompletionIssue("通过的完成条件必须引用当前任务实际读取的证据")
+                    allowed = ", ".join(state.evidence_ids[:20])
+                    raise CompletionIssue("通过条件必须引用当前任务实际读取的证据。允许的来源 ID：" +
+                        (allowed if allowed else "无；本轮不能通过任何条件，应将 satisfied 设为 false 并说明证据缺失") +
+                        "。无法取得合格引文时不要继续标记 satisfied=true。")
             task.reviews.append(review)
             if all(check.satisfied for check in review.checks) and task.result.findings:
                 task.status = "completed"
@@ -154,4 +157,4 @@ class PlanManager:
         for citation in citations:
             source = evidence.get(str(citation.news_item_id))
             if not source or not citation.quote.strip() or not any(citation.quote in text for text in source["texts"]):
-                raise CompletionIssue("证据引用必须逐字来自实际工具返回内容")
+                raise CompletionIssue(f"来源 {citation.news_item_id} 的引文未匹配实际返回原文。请从该来源返回的 texts/原文摘录逐字复制，不要改写、拼接或添加省略号；找不到原文时删除该引用并将对应条件标为未通过，不要重复提交相同引文。")

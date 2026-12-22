@@ -10,15 +10,15 @@ ROOT = Path(__file__).resolve().parents[2] / "config"
 
 class RuntimeSettings(BaseModel):
     model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
-    max_turns: int = Field(default=24, ge=1, le=100)
-    recursion_limit: int = Field(default=48, ge=1, le=500)
+    max_turns: int = Field(default=60, ge=1, le=100)
+    recursion_limit: int = Field(default=120, ge=1, le=500)
     max_replans: int = Field(default=3, ge=0, le=10)
     max_reflections: int = Field(default=2, ge=1, le=5)
     token_budget: int | None = Field(default=None, ge=1000, le=2000000)
     cost_budget_usd: float | None = Field(default=None, gt=0, le=100)
     input_price_per_million: float | None = Field(default=None, ge=0)
     output_price_per_million: float | None = Field(default=None, ge=0)
-    deadline_seconds: int = Field(default=900, ge=10, le=7200)
+    deadline_seconds: int = Field(default=2400, ge=10, le=7200)
     model_timeout: float = Field(default=120, gt=0, le=600)
     tool_timeout: float = Field(default=15, gt=0, le=120)
     hook_timeout: float = Field(default=5, gt=0, le=60)
@@ -31,7 +31,7 @@ class RuntimeSettings(BaseModel):
     max_resumes: int = Field(default=3, ge=0, le=20)
     no_progress_limit: int = Field(default=3, ge=1, le=20)
     completion_retries: int = Field(default=2, ge=0, le=5)
-    max_collection_calls: int = Field(default=3, ge=0, le=20)
+    max_collection_calls: int = Field(default=8, ge=0, le=20)
     collection_timeout: float = Field(default=120, gt=0, le=600)
     candidate_batch_size: int = Field(default=20, ge=1, le=60)
 

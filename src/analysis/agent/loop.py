@@ -203,6 +203,25 @@ class AgentLoop:
                 else "根据已有结果选择下一步，避免连续重复相同调用"}}
         if conversation := self.store.snapshot.get("conversation"):
             payload["conversation"] = conversation
+        seconds_left = max(0, (state["deadline_at"] - now()).total_seconds())
+        tokens_left = remaining_budget(self.settings, state["usage"])
+        turns_left = payload["turns_remaining"]
+        # 为提交、复核和综合保留时间；重试也会消耗这些余额。
+        reserve_seconds = min(self.settings.get("deadline_seconds", 900) / 3,
+                              3 * self.settings.get("model_timeout", 120) + 30)
+        reserve_turns = min(6, max(3, self.settings["max_turns"] // 4))
+        constrained = (turns_left <= reserve_turns * 2 or seconds_left <= reserve_seconds * 2
+                       or tokens_left <= closing_reserve(self.store.snapshot) * 2)
+        payload["budget"] = {
+            "turns_remaining": max(0, turns_left),
+            "seconds_remaining": round(seconds_left),
+            "tokens_remaining": tokens_left if math.isfinite(tokens_left) else None,
+            "collection_calls_limit": self.settings.get("max_collection_calls", 3),
+            "strategy": "converge" if constrained else "investigate",
+            "instruction": ("预算开始收紧：不再扩展问题或增加非必要子任务，优先解决直接影响答案的证据缺口；"
+                "无法核实的内容标为未知或受阻，保留时间提交、复核并综合已有结果。不要为达到条件编造引用。"
+                if constrained else "按剩余轮数、时间和 Token 安排调查，每个子任务预留执行、复核与综合开销；优先高价值证据，避免重复搜索。"),
+        }
         if state["plan_state"] is not None:
             # 阶段行为由快照中的提示词说明；此处仅传递服务器确定的执行状态。
             payload["orchestration"] = {"phase": state["plan_state"]["phase"]}
@@ -220,7 +239,9 @@ class AgentLoop:
             if phase == "executing" and not pending:
                 if close_now or remaining <= reserve:
                     close_reason = "token_budget"
-                elif payload["turns_remaining"] <= 3:
+                elif seconds_left <= reserve_seconds:
+                    close_reason = "deadline_approaching"
+                elif payload["turns_remaining"] <= reserve_turns:
                     close_reason = ("recursion_limit" if self.settings.get("recursion_limit", 48)
                         - state["usage"].get("answer_model_calls", 0) <= 3 else "max_turns")
                 elif state["no_progress"] >= self.settings.get("no_progress_limit", 3):
@@ -252,7 +273,8 @@ class AgentLoop:
                         "root_fields": ["reflection", "assessments", "open_questions"],
                         "reflection_fields": ["task_id", "checks"],
                         "assessment_fields": ["finding_index", "supported", "explanation"],
-                        "instruction": "assessments 和 open_questions 必须放在根对象，assessments 不接受 citations。仅 reflection.checks 接受 citations。无法核对或来源未保留时，条件必须标为 satisfied=false，说明缺口；不要要求当前阶段调用筛选工具。",
+                        "eligible_evidence_ids": state["plan_state"].get("evidence_ids", []),
+                        "instruction": "assessments 和 open_questions 必须放在根对象，assessments 不接受 citations。仅 reflection.checks 接受 citations。eligible_evidence_ids 为空时所有条件均须 satisfied=false；有证据时仅使用该列表中的 ID 和逐字原文。无法核对或来源未保留时，条件必须标为 satisfied=false，说明缺口；不要要求当前阶段调用筛选工具。",
                     }
                 excerpts = self.store.retained_body_excerpt(state)
                 if excerpts:
