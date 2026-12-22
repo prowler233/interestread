@@ -1,11 +1,8 @@
-"""任务终态通知的真实数据库触发器与模拟邮件发送。"""
-from importlib import import_module
+"""任务终态通知的 MySQL 触发器与模拟邮件发送。"""
 from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import UUID
 
-from alembic.migration import MigrationContext
-from alembic.operations import Operations
 from sqlalchemy import select, update
 
 from src.db.database import now
@@ -18,16 +15,6 @@ from tests.accounts.test_accounts import AccountDatabaseFixture
 class TaskNotificationsTests(AccountDatabaseFixture):
     async def asyncSetUp(self):
         await super().asyncSetUp()
-        migration = import_module("migrations.versions.20261216_34_task_notifications")
-
-        def apply_migration(connection):
-            # 公共 fixture 通过 metadata 创建表；这里重建通知表以验证实际迁移和触发器。
-            run_notification_outbox.drop(connection)
-            with Operations.context(MigrationContext.configure(connection)):
-                migration.upgrade()
-
-        async with self.engine.begin() as connection:
-            await connection.run_sync(apply_migration)
         self.owner = UUID((await self.register())["id"])
         self.headers_owner = self.headers(await self.login())
         self.mail = SimpleNamespace(smtp_from_email="no-reply@example.org")

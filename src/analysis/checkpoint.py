@@ -108,7 +108,7 @@ class AgentCheckpoint:
         settings = CheckpointSettings()
         url = settings.redis_url
         if url is None:
-            from config.api_settings import QueueSettings
+            from src.tasks.settings import QueueSettings
             url = QueueSettings().redis_url
         cls = RedisCluster if settings.cluster else Redis
         client = cls.from_url(url.get_secret_value(), decode_responses=True,

@@ -8,18 +8,18 @@ from uuid import UUID, uuid4
 
 import httpx
 from sqlalchemy import func, select, text
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from src.db.mysql import async_sessionmaker, create_async_engine
 
-from config.api_settings import APISettings
-from config.connect_settings import DatabaseSettings
-from config.crawl_settings import CrawlSettings, NewsNowSettings, PlatformSettings, RAJSettings, RAJSource
-from config.filter_settings import FilterSettings, KeywordSettings
+from src.api.settings import APISettings
+from src.db.settings import DatabaseSettings
+from src.sources.settings import CrawlSettings, NewsNowSettings, PlatformSettings, RAJSettings, RAJSource
+from src.workflow.settings import FilterSettings, KeywordSettings
 from src.db.tables import metadata, processing_runs, task_outbox
 from src.api.app import create_app
 from src.contracts.schemas import RunCreate
 from src.workflow.pipeline import prepare_run
 from src.tasks.runs import begin_run, mark_terminated, require_run, submit_run
-from src.runtime.worker import execute_run
+from src.tasks.worker import execute_run
 
 
 def client_for(sessions):
@@ -42,7 +42,7 @@ class ModeAdmissionTests(unittest.IsolatedAsyncioTestCase):
             path.write_text("default_task_type: workflow\n", encoding="utf-8")
             original = path.read_bytes()
             with patch.dict(os.environ, {"TASK_DEFAULT_TASK_TYPE": "workflow"}), \
-                 patch("config.agent_settings.load_agent_snapshot", return_value={"fixture": "analysis"}):
+                 patch("src.analysis.settings.load_agent_snapshot", return_value={"fixture": "analysis"}):
                 self.assertEqual(prepare_run(RunCreate(question="Nova"))["execution"]["resolved_mode"], "agent")
                 self.assertEqual(prepare_run(RunCreate(question="Nova"), {"default_task_type": "agent"})["execution"]["resolved_mode"], "agent")
             self.assertEqual(path.read_bytes(), original)
@@ -67,14 +67,14 @@ class ModeAdmissionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await client.post("/api/runs", json={"task_type": "workflow", "question": "Nova"})).status_code, 422)
 
 
-class ModePostgresTests(unittest.IsolatedAsyncioTestCase):
+class ModeDatabaseTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.schema = "test_modes_" + uuid4().hex
         url = DatabaseSettings().sqlalchemy_url()
         self.admin = create_async_engine(url)
         async with self.admin.begin() as connection:
-            await connection.execute(text(f'CREATE SCHEMA "{self.schema}"'))
-        self.engine = create_async_engine(url, connect_args={"options": f"-csearch_path={self.schema}"})
+            await connection.execute(text(f'CREATE DATABASE `{self.schema}` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs'))
+        self.engine = create_async_engine(url.set(database=self.schema))
         self.sessions = async_sessionmaker(self.engine)
         async with self.engine.begin() as connection:
             await connection.run_sync(metadata.create_all)
@@ -92,11 +92,11 @@ class ModePostgresTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.engine.dispose()
         async with self.admin.begin() as connection:
-            await connection.execute(text(f'DROP SCHEMA "{self.schema}" CASCADE'))
+            await connection.execute(text(f'DROP DATABASE `{self.schema}`'))
         await self.admin.dispose()
 
     async def test_default_agent_and_explicit_workflow_override_are_per_task(self):
-        with patch("config.agent_settings.load_agent_snapshot", return_value={"fixture": "analysis"}):
+        with patch("src.analysis.settings.load_agent_snapshot", return_value={"fixture": "analysis"}):
             async with client_for(self.sessions) as client:
                 for body in ({"question": "Nova"}, {"task_type": "workflow"}, {"question": "Nova"}):
                     response = await client.post("/api/runs", json=body)

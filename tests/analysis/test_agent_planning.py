@@ -6,7 +6,7 @@ from uuid import uuid5
 
 from sqlalchemy import select
 
-from config.agent_settings import AgentSettings
+from src.analysis.settings import AgentSettings
 
 import tests.analysis.test_agent_loop as fixtures
 from src.analysis.agent.loop import AgentLoop
@@ -73,13 +73,13 @@ class PlanManagerTests(unittest.TestCase):
         self.assertEqual(state.tasks[0].status, "blocked")
 
 
-class PlanningPostgresTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp = fixtures.AgentPostgresTests.asyncSetUp
-    asyncTearDown = fixtures.AgentPostgresTests.asyncTearDown
-    snapshot = fixtures.AgentPostgresTests.snapshot
-    final = fixtures.AgentPostgresTests.final
-    read = fixtures.AgentPostgresTests.read
-    rows = fixtures.AgentPostgresTests.rows
+class PlanningDatabaseTests(unittest.IsolatedAsyncioTestCase):
+    asyncSetUp = fixtures.AgentDatabaseTests.asyncSetUp
+    asyncTearDown = fixtures.AgentDatabaseTests.asyncTearDown
+    snapshot = fixtures.AgentDatabaseTests.snapshot
+    final = fixtures.AgentDatabaseTests.final
+    read = fixtures.AgentDatabaseTests.read
+    rows = fixtures.AgentDatabaseTests.rows
 
     def snapshot_dag(self, **limits):
         snapshot = self.snapshot(max_turns=30, token_budget=1000000, **limits)

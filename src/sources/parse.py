@@ -10,7 +10,7 @@ from datetime import UTC, datetime
 import feedparser
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from config.crawl_settings import NewsNowSource, PlatformSource, RAJSource, Source
+from src.sources.settings import NewsNowSource, PlatformSource, RAJSource, Source
 from src.news.models import Channel, NewsItem
 from src.sources.mapping import (
     OPENCLI_MAPPINGS, newsnow_fields, opencli_fields, to_news_item,

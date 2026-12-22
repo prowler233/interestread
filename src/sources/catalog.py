@@ -3,8 +3,8 @@ from typing import Literal
 
 from pydantic import BaseModel
 
-from config.crawl_settings import CrawlSettings
-from config.snapshot_settings import restore_crawl_settings
+from src.sources.settings import CrawlSettings
+from src.tasks.snapshots import restore_crawl_settings
 
 
 class CollectionCapability(BaseModel):

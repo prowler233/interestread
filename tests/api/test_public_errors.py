@@ -11,7 +11,7 @@ from sqlalchemy import select, text
 from alembic.migration import MigrationContext
 from alembic.operations import Operations
 
-from config.api_settings import APISettings
+from src.api.settings import APISettings
 from src.api.app import create_app
 from src.contracts.errors import AppError, ErrorCode, CATALOG, classify_failure, error_info, stop_error
 from src.tasks.failures import ProcessingError, save_run_failure
@@ -98,10 +98,10 @@ class ApiErrorTests(unittest.IsolatedAsyncioTestCase):
 
 
 class ErrorRecordTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp = fixtures.AgentPostgresTests.asyncSetUp
-    asyncTearDown = fixtures.AgentPostgresTests.asyncTearDown
-    snapshot = fixtures.AgentPostgresTests.snapshot
-    http = fixtures.AgentPostgresTests.http
+    asyncSetUp = fixtures.AgentDatabaseTests.asyncSetUp
+    asyncTearDown = fixtures.AgentDatabaseTests.asyncTearDown
+    snapshot = fixtures.AgentDatabaseTests.snapshot
+    http = fixtures.AgentDatabaseTests.http
 
     async def test_failure_keeps_safe_code_and_can_be_explained_without_trace(self):
         snapshot = self.snapshot()
@@ -121,24 +121,3 @@ class ErrorRecordTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("凭据", item["error"]["title"])
         self.assertIn("API 密钥", item["error"]["suggestion"])
         self.assertNotIn("provider-private-token", response.text)
-
-    async def test_error_code_migration_preserves_existing_error_records(self):
-        path = Path(__file__).resolve().parents[2] / "migrations/versions/20261220_39_public_error_codes.py"
-        spec = importlib.util.spec_from_file_location("public_error_migration", path)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
-        async with self.engine.begin() as connection:
-            await connection.execute(text("ALTER TABLE processing_errors DROP COLUMN error_code"))
-            run_id = (await connection.execute(select(processing_runs.c.id).limit(1))).scalar_one()
-            old_id = uuid4()
-            await connection.execute(processing_errors.insert().values(id=old_id, run_id=run_id,
-                occurred_at=now(), stage="fetch", attempts=1, error_count=1, trace_id="a" * 32))
-            def migrate(sync):
-                with Operations.context(MigrationContext.configure(sync)):
-                    module.upgrade()
-            await connection.run_sync(migrate)
-            columns = (await connection.execute(text("SELECT column_name FROM information_schema.columns WHERE table_schema=:schema AND table_name='processing_errors'"), {"schema": self.schema})).scalars().all()
-            self.assertIn("error_code", columns)
-            row = (await connection.execute(select(processing_errors).where(processing_errors.c.id == old_id))).mappings().one()
-            self.assertEqual(row["error_code"], ErrorCode.UNKNOWN)
-            self.assertEqual(row["stage"], "fetch")

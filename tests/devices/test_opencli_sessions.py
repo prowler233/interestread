@@ -12,8 +12,8 @@ from datetime import timedelta
 
 import httpx
 
-from config.filter_settings import FilterSettings
-from src.runtime import local_worker
+from src.workflow.settings import FilterSettings
+from src.devices import local_worker
 from src.sources.errors import OpenCliAuthError, OpenCliCommandUnavailable, OpenCliError
 from src.devices import opencli
 from src.devices.service import _platform_result
@@ -169,7 +169,7 @@ class OpenCLISessionTests(unittest.IsolatedAsyncioTestCase):
 
 class DeviceTokenTests(unittest.IsolatedAsyncioTestCase):
     async def test_worker_slots_use_device_token_and_run_different_sites_concurrently(self):
-        from config.crawl_settings import CrawlSettings
+        from src.sources.settings import CrawlSettings
 
         started, release, parallel, completed = (asyncio.Event() for _ in range(4))
         jobs = [{"job_id": str(uuid4()), "claim": str(uuid4()), "run_id": str(uuid4()),
@@ -259,7 +259,7 @@ class DeviceSiteClaimTests(AccountDatabaseFixture):
         from sqlalchemy import insert, update
         from src.db.database import now
         from src.db.tables import device_jobs, processing_runs
-        from config.crawl_settings import CrawlSettings
+        from src.sources.settings import CrawlSettings
 
         owner = UUID((await self.register())["id"])
         web_headers = self.headers(await self.login())

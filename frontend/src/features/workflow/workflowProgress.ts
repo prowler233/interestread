@@ -83,15 +83,10 @@ export function useWorkflowProgress(
               const result = await api<{ status: string; summary: { filter?: { kept: number }; target_shortfall?: number } }>("/runs/" + id).catch(() => undefined);
               if (result && !["queued", "running", "paused"].includes(result.status)) {
                 const kept = result.summary.filter?.kept ?? 0;
-                notify(`任务 ${id.slice(0, 8)} ${result.status === "failed" ? "执行失败，请查看错误详情" : result.status === "cancelled" ? "已取消" : "已完成，保留 " + kept + " 条资讯"}` +
+                notify(`任务 ${id.slice(0, 8)} ${result.status === "failed" ? "未完成，你可以稍后重试或更换来源" : result.status === "cancelled" ? "已取消" : "已完成，保留 " + kept + " 条资讯"}` +
                   (result.summary.target_shortfall ? `，距目标还差 ${result.summary.target_shortfall} 条` : ""),
                   result.status === "failed" || result.status === "partial");
               }
-            } else if ((((data.active[id].processing_error_count ?? 0) > (p.processing_error_count ?? 0)) ||
-                        ((data.active[id].failed_source_count ?? 0) > (p.failed_source_count ?? 0))) && !alerted.has(id)) {
-              alerted.add(id);
-              const current = data.active[id];
-              notify(`任务 ${id.slice(0, 8)} 出现处理异常 ${current.processing_error_count ?? 0}、整源失败 ${current.failed_source_count ?? 0}，请查看任务详情`, true);
             }
           }
           for (const id of alerted) if (!data.active[id]) alerted.delete(id);

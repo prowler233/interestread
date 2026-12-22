@@ -4,13 +4,10 @@ defineProps<{ error?: PublicError | null; traceId?: string }>();
 </script>
 <template>
   <div class="error-card" role="alert">
-    <strong>{{ error?.title || "此步骤未完成" }}</strong>
-    <p>{{ error?.message || "旧记录尚未保存具体错误分类，请展开技术详情查看原因。" }}</p>
-    <p class="suggestion">建议：{{ error?.suggestion || "请检查对应阶段和来源，必要时重试。" }}</p>
-    <details v-if="error?.code || traceId"><summary>排查标识</summary>
-      <small v-if="error?.code">错误类型：{{ error.code }}</small>
-      <small v-if="traceId">Trace ID：{{ traceId }}</small>
-    </details>
+    <strong>本次操作未完成</strong>
+    <p v-if="error?.category === 'authentication'">请重新登录后再试。</p>
+    <p v-else-if="error?.category === 'validation'">请检查填写的内容后重新提交。</p>
+    <p v-else>你可以稍后重试，或更换来源后再试。</p>
   </div>
 </template>
 <style scoped>

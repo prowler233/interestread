@@ -42,7 +42,7 @@ const nav = [
   ["news", "资讯库", Newspaper],
   ["workflow", "采集设置", Rss],
   ["preferences", "通用设置", SlidersHorizontal],
-  ["keys", "API 密钥", KeyRound],
+  ["keys", "AI 服务", KeyRound],
   ["security", "账户安全", ShieldCheck],
 ] as const;
 function investigationId() {

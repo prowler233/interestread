@@ -17,6 +17,9 @@ const prefs = settings.value?.effective;
 const mode = ref(prefs?.default_task_type),
   email = ref(prefs?.notification_email ?? "");
 const saving = ref(false);
+const analysisDefault = ref(prefs?.analysis_provider && prefs?.analysis_model ? JSON.stringify([prefs.analysis_provider, prefs.analysis_model]) : "");
+const searchEnabled = ref(prefs?.search_enabled !== false);
+const searchDefault = ref(prefs?.search_provider ?? '');
 async function save() {
   saving.value = true;
   try {
@@ -24,6 +27,10 @@ async function save() {
       ...settings.value!.effective,
       default_task_type: mode.value,
       notification_email: email.value.trim() || null,
+      search_provider: searchDefault.value || null,
+      search_enabled: searchEnabled.value,
+      analysis_provider: analysisDefault.value ? JSON.parse(analysisDefault.value)[0] : null,
+      analysis_model: analysisDefault.value ? JSON.parse(analysisDefault.value)[1] : null,
     });
     await loadSettings();
     notify("个人设置已保存");
@@ -37,7 +44,7 @@ const catalog = computed(() => settings.value?.server.llm);
 const connections = computed(() => purpose.value === "analysis"
   ? catalog.value?.providers ?? []
   : catalog.value?.search.enabled
-    ? [{ provider: catalog.value.search.provider, protocol: catalog.value.search.provider + "_search", models: [] }]
+    ? (catalog.value.search.providers ?? [{ provider: catalog.value.search.provider, protocol: catalog.value.search.protocol || catalog.value.search.provider + "_search" }]).map(item => ({ ...item, models: [] as string[] }))
     : []);
 const protocols = computed(() => [...new Set(connections.value.map(connection => connection.protocol))]);
 const protocol = ref<string>(protocols.value[0] || "");
@@ -62,6 +69,20 @@ function keyLabel(key: Key) {
     : protocolLabel(key.provider + "_search");
 }
 const keys = computed(() => settings.value?.server.credentials ?? []);
+const savedSearchServices = computed(() => (catalog.value?.search.providers ?? []).filter(service => keys.value.some(key => key.purpose === 'search' && key.provider === service.provider)));
+const savedModels = computed(() => (catalog.value?.providers ?? []).filter(service => keys.value.some(key => key.purpose === "analysis" && key.provider === service.provider)).flatMap(service => service.models.map(model => ({value: JSON.stringify([service.provider, model]), label: `${service.provider} / ${model}`}))));
+const activeAnalysis = computed(() => {
+  const selected = settings.value?.effective;
+  return selected?.analysis_provider ? `${selected.analysis_provider} / ${selected.analysis_model}` : `服务端默认 · ${catalog.value?.default_provider ?? "未设置"}`;
+});
+const activeSearch = computed(() => {
+  if (settings.value?.effective.search_enabled === false) return "联网搜索已关闭";
+  if (!catalog.value?.search.enabled) return '搜索已被服务端关闭';
+  const selected = settings.value?.effective.search_provider;
+  const services = savedSearchServices.value;
+  const service = selected ? services.find(item => item.provider === selected) : services.find(item => item.provider === catalog.value?.search.provider) ?? services[0];
+  return service ? `当前新任务使用：${service.name}` : selected ? '所选搜索配置不可用，请保存对应密钥或重新选择' : '未启用搜索：请先添加搜索密钥';
+});
 const replacing = computed(() =>
   keys.value.some(
     (k) => k.purpose === purpose.value && k.provider === provider.value,
@@ -124,6 +145,7 @@ async function change() {
       </select></label
     >
     <p>Workflow 的主题、关键词和来源在<a href="#workflow/rules">采集设置</a>中管理。</p>
+    <p>模型与联网搜索统一在<a href="#keys">AI 服务</a>中配置。</p>
     <label
       >通知邮箱<input
         id="email"
@@ -136,6 +158,25 @@ async function change() {
     <button :disabled="saving"><Check />保存设置</button>
   </form>
   <template v-else-if="tab === 'keys'">
+    <form class="card" @submit.prevent="save">
+      <h3>当前使用</h3>
+      <label>分析模型<select v-model="analysisDefault">
+        <option value="">使用服务端默认模型</option>
+        <option v-if="analysisDefault && !savedModels.some(item => item.value === analysisDefault)" :value="analysisDefault" disabled>原配置不可用，请重新选择</option>
+        <option v-for="item in savedModels" :key="item.value" :value="item.value">{{ item.label }}</option>
+      </select></label>
+      <label>联网搜索<select v-model="searchEnabled"><option :value="true">开启</option><option :value="false">关闭</option></select></label>
+    <label>默认搜索服务<select v-model="searchDefault">
+      <option value="">自动选择已保存的配置</option>
+      <option v-if="searchDefault && !savedSearchServices.some(service => service.provider === searchDefault)" :value="searchDefault" disabled>原配置不可用，请重新选择</option>
+      <option v-for="service in savedSearchServices" :key="service.provider" :value="service.provider">{{ service.name }}（已保存密钥）</option>
+    </select></label>
+    <p role="status">{{ activeSearch }}</p>
+    <p>在下方添加连接并保存 Key。修改仅对新调查生效；调用失败不会自动切换到其他付费服务。</p>
+      <p role="status">当前分析：{{ activeAnalysis }}</p>
+      <p>已保存表示凭据已存储，当前使用表示新任务会选用；未执行真实调用验证。已有任务保留原配置。</p>
+      <button :disabled="saving"><Check />保存为默认</button>
+    </form>
     <div class="key-layout">
     <form id="keyForm" class="card" @submit.prevent="put">
       <h3>{{ replacing ? "更新密钥" : "添加密钥" }}</h3>
@@ -152,7 +193,7 @@ async function change() {
             <option value="search">搜索</option>
           </select></label
         >
-        <label>接口协议<select v-model="protocol" required :disabled="!protocols.length || saving">
+        <label>{{ purpose === 'search' ? '搜索服务商' : '接口协议' }}<select v-model="protocol" required :disabled="!protocols.length || saving">
           <option v-for="item in protocols" :key="item" :value="item">{{ protocolLabel(item) }}</option>
         </select></label>
       </div>
@@ -166,14 +207,14 @@ async function change() {
           maxlength="8192"
           placeholder="输入新的密钥"
       /></label>
-      <p>选择接口协议并填写对应 API Key。分析与搜索密钥分别保存。</p>
+        <p>分析与搜索密钥分别保存。搜索可选择 Tavily、Exa、Brave、Serper 或博查，填写对应平台的 Key；不需要模型名称或分析接口地址。可分别保存多家服务的 Key，并在上方选择当前使用的搜索服务。</p>
       <p v-if="!protocols.length">当前用途尚未配置可用协议。</p>
       <p v-else-if="!provider" class="alert">该协议有多个接口，需先在服务器设置默认模型后保存密钥。</p>
       <button :disabled="!provider || !protocol || saving">
         <KeyRound />{{ replacing ? "替换" : "保存" }}密钥
       </button>
     </form>
-    <section class="card protocol-help" aria-label="常见 API 支持的接口协议">
+    <section v-if="purpose === 'analysis'" class="card protocol-help" aria-label="常见 API 支持的接口协议">
       <h3>常见 API 支持什么协议？</h3>
       <table>
         <thead><tr><th scope="col">接口协议</th><th scope="col">常见 API</th></tr></thead>
@@ -184,10 +225,18 @@ async function change() {
       </table>
       <p>点击 API 名称查看官方说明。支持多种协议的 API，可按所用接口地址选择；Key 需与当前模型的接口地址对应。</p>
     </section>
+    <section v-else class="card protocol-help" aria-label="搜索服务商配置帮助">
+      <h3>搜索 API Key 去哪里获取？</h3>
+      <p>注册对应服务商并创建 API Key，然后在左侧选择同一家服务商保存。</p>
+      <p v-for="service in catalog?.search.providers || []" :key="service.provider">
+        <a v-if="service.documentation" :href="service.documentation" target="_blank" rel="noopener noreferrer">{{ service.name }} 官方说明 ↗</a>
+      </p>
+      <p>部分搜索服务只提供链接和摘要；它们的摘要不会被当作已取得的网页全文。</p>
+    </section>
     </div>
     <div id="saved" class="card">
       <h3>
-        已配置 <em>{{ keys.length }}</em>
+        我的连接 · 已保存 <em>{{ keys.length }}</em>
       </h3>
       <p v-if="!keys.length">尚未配置密钥。</p>
       <div v-for="k in keys" :key="k.purpose + k.provider" class="item row">

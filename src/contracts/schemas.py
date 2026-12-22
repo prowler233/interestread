@@ -8,7 +8,8 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, computed_field, field_validator, model_validator
 from src.telemetry.tracing import trace_id as run_trace_id
 
-from config.filter_settings import KeywordSettings
+from src.workflow.settings import KeywordSettings
+from src.news.search_adapters import SearchProvider
 from src.tasks.failures import ErrorRead
 from src.contracts.errors import ErrorCode
 from src.devices.diagnostics import ConnectionEvent
@@ -137,6 +138,10 @@ class UserPreferencesBody(BaseModel):
     """个人设置仅存用户表；null 清除该项个人覆盖。"""
     model_config = ConfigDict(extra="forbid")
     default_task_type: ExecutionMode | None = None
+    search_provider: SearchProvider | None = None
+    search_enabled: bool = True
+    analysis_provider: str | None = None
+    analysis_model: str | None = None
     source_ids: list[str] | None = None
     keyword: KeywordSettings | None = None
     notification_email: str | None = Field(default=None, min_length=3, max_length=320,

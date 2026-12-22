@@ -1,9 +1,7 @@
 <script setup lang="ts">
-import TraceDetails from "../../shared/TraceDetails.vue";
 import ErrorCard from "../../shared/ErrorCard.vue";
 import type { PublicError, TaskFailure } from "../../api";
 import WorkflowProgress from "../workflow/WorkflowProgress.vue";
-import WorkflowErrorMap from "../workflow/WorkflowErrorMap.vue";
 import ProgressMeter from "../../shared/ProgressMeter.vue";
 import { useWorkflowProgress, type Progress } from "../workflow/workflowProgress";
 import { ref, computed, onMounted, onUnmounted } from "vue";
@@ -156,7 +154,7 @@ const configured = (provider: string, purpose: string) =>
 const provider = computed(() =>
   model.value
     ? models[+model.value].provider
-    : settings.value?.server.llm.default_provider,
+    : settings.value?.effective.analysis_provider || settings.value?.server.llm.default_provider,
 );
 const hasAnalysis = computed(
   () => provider.value && configured(provider.value, "analysis"),
@@ -286,18 +284,8 @@ async function refresh(start = offset.value) {
     runs.value = list;
     const selectedId = selected.value?.run_id;
     if (selectedId) {
-      const selectedErrorOffset = errorOffset.value;
-      const [latest, failures] = await Promise.all([
-        api<Run>("/runs/" + selectedId),
-        api<Page<(typeof errors.value)[number]>>("/runs/" + selectedId + "/errors?limit=100&offset=" + selectedErrorOffset),
-      ]);
-      if (selected.value?.run_id === selectedId) {
-        selected.value = latest;
-        if (errorOffset.value === selectedErrorOffset) {
-          errors.value = failures.items;
-          errorTotal.value = failures.total;
-        }
-      }
+      const latest = await api<Run>("/runs/" + selectedId);
+      if (selected.value?.run_id === selectedId) selected.value = latest;
     }
     offset.value = start;
     const visible = new Set(list.items.map((item) => item.run_id));
@@ -357,22 +345,7 @@ function openInvestigation(run: Run) {
   location.hash = "investigation/" + run.run_id;
 }
 async function inspect(run: Run) {
-  const page = await api<Page<(typeof errors.value)[number]>>(
-      "/runs/" + run.run_id + "/errors?limit=100",
-    );
-  errors.value = page.items;
-  errorTotal.value = page.total;
-  errorOffset.value = 0;
   selected.value = run;
-}
-async function changeErrorPage(start: number) {
-  const id = selected.value?.run_id;
-  if (!id) return;
-  const page = await api<Page<TaskFailure>>("/runs/" + id + "/errors?limit=100&offset=" + start);
-  if (selected.value?.run_id !== id) return;
-  errors.value = page.items;
-  errorTotal.value = page.total;
-  errorOffset.value = start;
 }
 const changingRuns = ref(new Set<string>());
 async function change(run: Run, action: "pause" | "resume" | "cancel") {
@@ -411,8 +384,8 @@ async function removeRuns(ids: string[], message: string) {
 function confirmDelete(run: Run) {
   const active = ["queued", "running", "paused"].includes(run.status);
   const prompt = active
-    ? "该任务尚未结束，删除前会先取消并撤销执行权。确认删除？\n\n将清理任务、错误记录和检查点；已入库资讯、事件和报告会保留。"
-    : "确认删除这项任务？\n\n将清理任务、错误记录和检查点；已入库资讯、事件和报告会保留。";
+    ? "该任务尚未结束，删除前会先取消并撤销执行权。确认删除？\n\n任务将被删除，已入库资讯和报告会保留。"
+    : "确认删除这项任务？\n\n任务将被删除，已入库资讯和报告会保留。";
   if (!window.confirm(prompt)) return;
   void removeRuns([run.run_id], "任务已删除");
 }
@@ -572,7 +545,6 @@ onUnmounted(() => clearInterval(timer));
           >{{ states[run.status] }}</b
         >
         <div class="actions">
-          <button v-if="run.error_count" class="link" @click="inspect(run)">错误记录 {{ run.error_count }} 条</button>
           <button
             v-if="['success', 'partial'].includes(run.status)"
             class="link"
@@ -645,7 +617,7 @@ onUnmounted(() => clearInterval(timer));
         <label
           >分析模型<select id="model" v-model="model">
             <option value="">
-              默认模型 · {{ settings?.server.llm.default_provider }}
+              默认模型 · {{ settings?.effective.analysis_provider || settings?.server.llm.default_provider }} {{ settings?.effective.analysis_model || "" }}
             </option>
             <option v-for="(m, i) in models" :key="i" :value="String(i)">
               {{ m.provider }} / {{ m.model
@@ -757,123 +729,20 @@ onUnmounted(() => clearInterval(timer));
     <p>{{ states[selected.status] }} · 创建 {{ date(selected.started_at) }}<template v-if="selected.finished_at"> · 结束 {{ date(selected.finished_at) }}</template></p>
     <WorkflowProgress v-if="selected.task_type === 'workflow' && ['queued', 'running', 'paused'].includes(selected.status)"
       :active="progressFor(selected)" />
-    <WorkflowErrorMap v-if="selected.task_type === 'workflow' && !selected.summary.diagnostics && !['queued', 'running', 'paused'].includes(selected.status)"
-      :key="selected.run_id" :failures="errors" :source-names="sourceNames" historical />
     <div v-if="selected.summary.filter" class="card">
       <strong>保留 {{ selected.summary.filter.kept }} 条资讯</strong>
       <p class="metrics-line">
         <span>筛选淘汰 <b>{{ selected.summary.filter_excluded_count ?? ((selected.summary.filter.excluded ?? 0) + (selected.summary.filter.insufficient ?? 0)) }}</b> 条</span>
-        <span>处理异常 <b>{{ selected.summary.processing_error_count ?? 0 }}</b></span>
-        <span>整源失败 <b>{{ selected.summary.failed_source_count ?? selected.summary.diagnostics?.funnel?.sources?.failed ?? 0 }}</b> 个来源</span>
       </p>
       <p v-if="selected.summary.max_items">目标 {{ selected.summary.max_items }} 条通过筛选且 URL 去重的资讯。</p>
       <p v-if="selected.summary.target_shortfall" class="alert">本次距目标还差 {{ selected.summary.target_shortfall }} 条；{{
         selected.summary.completion_reason === "errors_limited"
-          ? "部分来源或处理失败，请查看错误详情。"
-          : "可用来源已处理完，具体未保留原因见下方汇总。"
+          ? "部分来源暂不可用，你可以稍后重试或更换来源。"
+          : "可用来源已处理完，你可以增加来源或调整关键词后再次采集。"
       }}</p>
-      <p v-else-if="selected.summary.filter.kept === 0">本次没有资讯完成筛选并入库，请查看“未保留原因汇总”和错误详情。</p>
+      <p v-else-if="selected.summary.filter.kept === 0">本次未收录资讯，你可以调整关键词或更换来源后重试。</p>
       <br />
       <a :href="'#news/run/' + selected.run_id">查看本次任务的分类资讯 →</a>
-    </div>
-    <div v-if="selected.summary.diagnostics" class="card diagnostics">
-      <WorkflowErrorMap v-if="selected.task_type === 'workflow'" :key="selected.run_id"
-        :failures="selected.summary.diagnostics.failures || []" :source-names="sourceNames" />
-      <h4>采集诊断 · 分阶段结果</h4>
-      <dl v-if="selected.summary.diagnostics.funnel" class="diag-grid">
-        <template v-if="selected.summary.diagnostics.funnel.sources">
-          <dt>来源状态</dt>
-          <dd>
-            成功 {{ selected.summary.diagnostics.funnel.sources.success }} ·
-            无数据 {{ selected.summary.diagnostics.funnel.sources.empty }} ·
-            整源失败
-            {{ selected.summary.diagnostics.funnel.sources.failed }}
-            <template v-if="selected.summary.diagnostics.funnel.sources.skipped"
-              >· 未执行
-              {{
-                selected.summary.diagnostics.funnel.sources.skipped
-              }}</template
-            >
-          </dd>
-        </template>
-        <template v-if="selected.summary.diagnostics.funnel.limit">
-          <dt>采集上限</dt>
-          <dd>
-            任务上限
-            {{ selected.summary.diagnostics.funnel.limit.max_items ?? "不限" }}
-            · 全局截断
-            {{ selected.summary.diagnostics.funnel.limit.global_dropped }} ·
-            来源截断
-            {{ selected.summary.diagnostics.funnel.limit.source_dropped }}
-            <template v-if="selected.summary.diagnostics.funnel.limit.balance_dropped"
-              >· 公平配额截断
-              {{ selected.summary.diagnostics.funnel.limit.balance_dropped }}</template
-            >
-          </dd>
-        </template>
-        <template v-if="selected.summary.diagnostics.funnel.keyword">
-          <dt>关键词相关性筛选</dt>
-          <dd>
-            保留 {{ selected.summary.diagnostics.funnel.keyword.kept }} · 筛选淘汰
-            {{ selected.summary.diagnostics.funnel.keyword.excluded }} · 处理异常
-            {{ selected.summary.diagnostics.funnel.keyword.failed }}
-          </dd>
-        </template>
-        <template v-if="selected.summary.diagnostics.funnel.duplicate">
-          <dt>URL 去重</dt>
-          <dd>
-            搜索重复
-            {{ selected.summary.diagnostics.funnel.duplicate.search }}
-          </dd>
-        </template>
-        <template v-if="selected.summary.diagnostics.funnel.enrich">
-          <dt>AI 补全</dt>
-          <dd>
-            失败 {{ selected.summary.diagnostics.funnel.enrich.failed }} 条
-          </dd>
-        </template>
-        <template v-if="selected.summary.diagnostics.funnel.store">
-          <dt>数据库写入</dt>
-          <dd>
-            失败 {{ selected.summary.diagnostics.funnel.store.failed }} 次
-          </dd>
-        </template>
-      </dl>
-      <details
-        v-if="selected.summary.diagnostics.failures?.length"
-        class="diag-failures"
-      >
-        <summary>
-          具体失败分类 · {{ selected.summary.diagnostics.failures.length }} 项
-        </summary>
-        <div
-          v-for="(f, i) in selected.summary.diagnostics.failures"
-          :key="i"
-          class="diag-failure"
-        >
-          <b>
-            {{ stageLabel(f.stage) }}
-            <template v-if="f.source_id"> · {{ sourceLabel(f.source_id) }}</template>
-          </b>
-          <span>尝试 {{ f.attempts }} 次</span>
-          <ErrorCard :error="f.error" :trace-id="f.trace_id" />
-        </div>
-      </details>
-      <details
-        v-if="
-          selected.summary.diagnostics.not_kept_reasons &&
-          Object.keys(selected.summary.diagnostics.not_kept_reasons).length
-        "
-      >
-        <summary>未保留原因汇总</summary>
-        <div
-          v-for="(n, reason) in selected.summary.diagnostics.not_kept_reasons"
-          :key="reason"
-          class="diag-reason"
-        >
-          <span>{{ reason }}</span><b>{{ n }}</b>
-        </div>
-      </details>
     </div>
     <iframe
       v-if="
@@ -886,17 +755,7 @@ onUnmounted(() => clearInterval(timer));
       referrerpolicy="no-referrer"
       :src="'/api/runs/' + selected.run_id + '/report/preview'"
     ></iframe>
-    <small>任务 ID</small><code>{{ selected.run_id }}</code>
-    <TraceDetails :trace-id="selected.trace_id" />
-    <details v-if="errorTotal || errors.length">
-    <summary>完整错误记录（含恢复前历史） · {{ errorTotal }} 条</summary>
-    <div v-for="e in errors" :key="e.occurred_at + e.stage" class="alert">
-      {{ date(e.occurred_at) }} · {{ stageLabel(e.stage) }} · 尝试 {{ e.attempts }} 次
-      <span v-if="e.source_id"> · {{ sourceLabel(e.source_id) }}</span>
-      <ErrorCard :error="e.error" :trace-id="e.trace_id" />
-    </div>
-    <Pager :total="errorTotal" :offset="errorOffset" :size="errorPageSize" @move="changeErrorPage" />
-    </details>
+    
     <button
       v-if="['queued', 'running'].includes(selected.status)"
       :disabled="changingRuns.has(selected.run_id)"

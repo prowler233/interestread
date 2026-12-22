@@ -1,5 +1,5 @@
 # 仅保存服务端查询拆分限制，不接受 keyword。
-# 个人关键词通过 PUT /api/me/preferences 写入 PostgreSQL user_preferences。
+# 个人关键词通过 PUT /api/me/preferences 写入 MySQL user_preferences。
 search_max_terms: 4
 search_max_chars: 200
 # 多信号关键词相关性引擎：中文二元词元/英文整词的最低覆盖率（0-1，默认 0.6）。

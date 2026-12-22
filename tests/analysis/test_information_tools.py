@@ -8,8 +8,8 @@ from unittest.mock import patch
 import httpx
 from sqlalchemy import select
 
-from config.agent_settings import AgentSettings
-from config.crawl_settings import CrawlSettings, NewsNowSettings, NewsNowSource, PlatformSettings, PlatformSource, RAJSettings, RAJSource
+from src.analysis.settings import AgentSettings
+from src.sources.settings import CrawlSettings, NewsNowSettings, NewsNowSource, PlatformSettings, PlatformSource, RAJSettings, RAJSource
 from src.analysis.agent.hooks import HookRegistry
 from src.analysis.agent.models import AgentAction
 from src.llm.client import AISettings
@@ -20,7 +20,7 @@ from src.sources.collect import collect_result
 from src.news.identity import item_identity
 from src.news.models import NewsItem
 from src.tasks.runs import require_run, resume_run, submit_run
-from src.runtime.worker import execute_run
+from src.tasks.worker import execute_run
 from tests.accounts.test_accounts import AccountDatabaseFixture
 from tests.analysis.test_agent_loop import ScriptedModel
 

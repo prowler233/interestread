@@ -8,9 +8,8 @@ from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID
 import httpx
 from sqlalchemy import select
-from src.runtime import local_worker
+from src.devices import local_worker
 from src.devices.diagnostics import ConnectionJournal
-from src.runtime.start import LocalWorkerSupervisor
 from src.db.tables import device_connection_events
 from tests.accounts.test_accounts import AccountDatabaseFixture
 
@@ -29,31 +28,11 @@ class JournalTests(unittest.TestCase):
             self.assertEqual(restored.pending(), [])
             self.assertNotEqual(journal.path, ConnectionJournal(Path(root)/"device.json", "https://other.example").path)
 
-    def test_restart_crashed_child_but_not_clean_exit(self):
-        with TemporaryDirectory() as root, patch("src.runtime.local_worker.credential_path", return_value=Path(root)/"device.json"), patch("src.runtime.start.time.monotonic", return_value=0) as clock:
-            supervisor = LocalWorkerSupervisor("http://localhost:8000")
-            crashed = Mock(returncode=7)
-            crashed.poll.return_value = 7
-            children = {"Local Worker": crashed}
-            launch = Mock()
-            supervisor.check(children, launch)
-            self.assertEqual(children, {})
-            self.assertEqual(supervisor.restart_at, 1)
-            launch.assert_not_called()
-            clock.return_value = 1
-            supervisor.check(children, launch)
-            launch.assert_called_once_with("Local Worker", "src.runtime.local_worker", "http://localhost:8000")
-            self.assertEqual(supervisor.journal.pending()[0]["exit_code"], 7)
-            clean = Mock(returncode=0)
-            clean.poll.return_value = 0
-            children["Local Worker"] = clean
-            supervisor.check(children, launch)
-            self.assertIsNone(supervisor.restart_at)
 
 
 class ReplayTests(unittest.IsolatedAsyncioTestCase):
     async def test_direct_worker_recovers_unexpected_failure(self):
-        with TemporaryDirectory() as root, patch("src.runtime.local_worker.credential_path", return_value=Path(root)/"device.json"), patch("src.runtime.local_worker.run", side_effect=[RuntimeError("password=private"), None]) as run, patch("src.runtime.local_worker.asyncio.sleep", new_callable=AsyncMock) as sleep:
+        with TemporaryDirectory() as root, patch("src.devices.local_worker.credential_path", return_value=Path(root)/"device.json"), patch("src.devices.local_worker.run", side_effect=[RuntimeError("password=private"), None]) as run, patch("src.devices.local_worker.asyncio.sleep", new_callable=AsyncMock) as sleep:
             await local_worker.run_resilient("http://localhost:8000", open_browser=False)
             self.assertEqual(run.await_count, 2)
             sleep.assert_awaited_once_with(1)
@@ -78,7 +57,7 @@ class ReplayTests(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, json={"accepted_connection_events": [e["id"] for e in data.get("connection_events", [])], "accepted_trace_batches": [b["id"] for b in data.get("trace_batches", [])]})
         def client(**kwargs):
             return real_client(**kwargs, transport=httpx.MockTransport(handler))
-        with TemporaryDirectory() as root, patch("src.runtime.local_worker.credential_path", return_value=Path(root)/"device.json"), patch("src.runtime.local_worker.httpx.AsyncClient", side_effect=client), patch("src.runtime.local_worker.log_exception_once", return_value=True):
+        with TemporaryDirectory() as root, patch("src.devices.local_worker.credential_path", return_value=Path(root)/"device.json"), patch("src.devices.local_worker.httpx.AsyncClient", side_effect=client), patch("src.devices.local_worker.log_exception_once", return_value=True):
             task = asyncio.create_task(local_worker._run_connected("http://localhost:8000", "test-token", None, ["http_collect"], "missing", False, True))
             try:
                 await asyncio.wait_for(delivered.wait(), 2)

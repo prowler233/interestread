@@ -5,7 +5,7 @@ import unicodedata
 
 from pydantic import BaseModel, Field
 
-from config.filter_settings import FilterSettings, FilterSystemSettings, ROOT
+from src.workflow.settings import FilterSettings, FilterSystemSettings, ROOT
 from src.tasks.failures import ProcessingError
 from src.news.models import NewsItem
 from src.workflow.preprocess import basic_filter_reason

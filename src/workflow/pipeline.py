@@ -14,12 +14,12 @@ from datetime import datetime
 from uuid import uuid4
 
 from sqlalchemy import select
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from src.db.mysql import async_sessionmaker, create_async_engine
 from yaml import YAMLError
 
-from config.connect_settings import DatabaseSettings
-from config.crawl_settings import CrawlSettings
-from config.filter_settings import FilterSettings, topics_task_name
+from src.db.settings import DatabaseSettings
+from src.sources.settings import CrawlSettings
+from src.workflow.settings import FilterSettings, topics_task_name
 from src.sources.collect import CollectionCoordinator, collect_result
 from src.db.database import ExecutionLost
 from src.news.batch_writer import NewsBatchWriter, PendingWriteError
@@ -27,7 +27,7 @@ from src.tasks.failures import ProcessingError, RunFailureRecorder, SOURCE_FAILU
 from src.workflow.filter import (
     KeywordFilter, load_filter_settings, search_query_tags,
 )
-from config.snapshot_settings import restore_settings, snapshot_settings
+from src.tasks.snapshots import restore_settings, snapshot_settings
 from src.contracts.schemas import PipelineResult
 from src.tasks.runs import (begin_run, get_run_execution, get_run_record, maintain_run_lease,
                                      load_run, mark_terminated, raise_if_lease_lost, require_run, submit_run)
@@ -125,7 +125,7 @@ def prepare_run(body, preferences=None, *, owner_id=None, personal=None):
     if from_default and raw_preferences.get("default_task_type"):
         selection["mode_reason"] = "使用个人默认执行方式"
     if selection["resolved_mode"] == "agent":
-        from config.agent_settings import load_agent_snapshot
+        from src.analysis.settings import load_agent_snapshot
         analysis = load_agent_snapshot(body.question)
         analysis["tool_result_protocol"] = "direct_v1"
         from src.analysis.scope import apply_scope
@@ -141,7 +141,7 @@ def prepare_run(body, preferences=None, *, owner_id=None, personal=None):
                 + ("仅资讯库模式缺失内容写入限制，不联网补取。"
                    if analysis["investigation_scope"] == "library" else "信息不足时自主选择后续工具，避免重复获取相同资料。"))
         if analysis.get("collection") is not None:
-            from config.snapshot_settings import restore_crawl_settings
+            from src.tasks.snapshots import restore_crawl_settings
             frozen = restore_crawl_settings(analysis["collection"], CrawlSettings.model_construct())
             analysis["collection"] = authorized_crawl(merge_directory(frozen, personal), owner_id).model_dump(
                 mode="json", exclude={"newsnow": {"headers"}})
@@ -677,7 +677,7 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
             outcomes=[o.model_dump(mode="json", exclude={"summary"}) for o in outcomes]))
         return None
 
-    # 报告和最终结果只使用 PostgreSQL 本轮实际保存的 kept 数据。
+    # 报告和最终结果只使用 MySQL 本轮实际保存的 kept 数据。
     async with session_factory() as session:
         kept_news = await load_kept_news(session, run_id, owner_id)
         kept_rows = (await session.execute(select(
@@ -728,7 +728,7 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
         run_id, collected, outcomes, kept_news, summary, enrichment_summary,
         errors, error_store_failed,
     )
-    # 最终结果只携带 PostgreSQL 中本轮 kept 的记录；释放候选原文引用。
+    # 最终结果只携带 MySQL 中本轮 kept 的记录；释放候选原文引用。
     collected.items = []
     result.summary["report_ids"] = identities
     if topics_mode:

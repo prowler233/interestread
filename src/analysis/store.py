@@ -6,7 +6,7 @@ from datetime import timedelta
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from sqlalchemy import delete, func, or_, select, update
-from sqlalchemy.dialects.postgresql import insert
+from src.db.mysql import insert
 
 from src.analysis.agent.models import AgentLimit, ToolCallBusy, ToolCallConflict, ToolClaim
 from src.analysis.agent.context import evidence_items, remaining_budget
@@ -365,7 +365,7 @@ class AnalysisStore:
                                    and all(p is not None for p in prices) else None)
             await session.execute(update(sessions_table).where(sessions_table.c.id == self.session_id).values(usage=totals))
             await session.execute(update(models).where(models.c.id == call_id).values(status=status,
-                response=response, usage={**{key: value for key, value in usage.items() if key not in ("http_status", "input_bytes", "duration_ms")}, "basis": "actual" if known else "unknown"},
+                response=response, usage={**{key: value for key, value in usage.items() if key not in ("http_status", "duration_ms")}, "basis": "actual" if known else "unknown"},
                 finished_at=now(), retry_class=retry_class(error_type, status, usage), trace_id=trace_id(self.run_id)))
             await self.message(session, "event", {"type": "model_end", "model_call_id": str(call_id),
                                                    "status": status}, call["turn_id"])
@@ -707,6 +707,8 @@ class AnalysisStore:
                          "sources": [{"news_item_id": key, "title": item["title"], "url": item["url"]}
                                      for key, item in state["evidence"].items()
                                      if key in ids]}))
+            from src.notifications.service import queue_terminal_notification
+            await queue_terminal_notification(session, self.run_id)
             await self.message(session, "event", {"type": "analysis_end", "status": status, "reason": reason})
         current = trace.get_current_span()
         if status == "failed":
@@ -716,7 +718,7 @@ class AnalysisStore:
     async def retain_candidate_evidence(self, items, *, library_ids=(), origin="collected",
                                         content_request_key=None, content_result=None):
         """数据库仅冻结元数据；完整正文按不可变批次保存在会话缓存。"""
-        from src.analysis.candidate_cache import CandidateCache, CandidateBatch
+        from src.analysis.candidate_cache import CACHE_UNAVAILABLE, CandidateCache, CandidateBatch
         from src.news.identity import item_identity
         snapshots = {}
         cache = CandidateCache(self.session_id, ttl=max(86400, self.limits.get("deadline_seconds", 0)))
@@ -725,9 +727,14 @@ class AnalysisStore:
             snapshot = item.model_dump(mode="json", exclude={"content"}, exclude_none=True, exclude_defaults=True)
             if item.content.strip():
                 cache_key = "body:" + key_for("content", item.model_dump(mode="json"))
-                await cache.put(cache_key, CandidateBatch(items=[item], output={}))
-                snapshot["cache_key"] = cache_key
-                snapshot["content_hash"] = hashlib.sha256(" ".join(item.content.split()).encode()).hexdigest()
+                try:
+                    await cache.put(cache_key, CandidateBatch(items=[item], output={}))
+                except CACHE_UNAVAILABLE:
+                    # 候选缓存不可用时仍保留元数据快照，正文可继续由用户正文缓存补取。
+                    pass
+                else:
+                    snapshot["cache_key"] = cache_key
+                    snapshot["content_hash"] = hashlib.sha256(" ".join(item.content.split()).encode()).hexdigest()
             snapshots[key] = snapshot
         async with self.transaction() as session:
             state = await self.state(session)

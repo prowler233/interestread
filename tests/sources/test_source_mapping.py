@@ -5,8 +5,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import patch
 
-from config.crawl_settings import CrawlSettings, NewsNowSource, PlatformSource, RAJSource
-from src.runtime import local_worker
+from src.sources.settings import CrawlSettings, NewsNowSource, PlatformSource, RAJSource
+from src.devices import local_worker
 from src.news.models import NewsItem
 from src.sources.errors import OpenCliCommandUnavailable
 from src.sources.parse import ParseStats, parse_feed, parse_newsnow, parse_opencli

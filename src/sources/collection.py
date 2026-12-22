@@ -3,7 +3,7 @@ from uuid import uuid5
 
 from sqlalchemy import select
 
-from config.crawl_settings import CrawlSettings
+from src.sources.settings import CrawlSettings
 from src.sources.collect import collect_result
 from src.news.identity import item_identity
 from src.analysis.candidate_cache import CandidateCache, CandidateBatch

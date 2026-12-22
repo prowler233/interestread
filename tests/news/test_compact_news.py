@@ -11,8 +11,8 @@ from alembic.config import Config
 from redis import Redis, RedisError
 from sqlalchemy import MetaData, Table, create_engine, insert, inspect, select, text
 
-from config.api_settings import QueueSettings
-from config.connect_settings import DatabaseSettings
+from src.tasks.settings import QueueSettings
+from src.db.settings import DatabaseSettings
 from src.analysis.store import AnalysisStore
 from src.analysis.candidate_cache import CandidateCache, PayloadCache
 from src.db.database import now
@@ -105,68 +105,24 @@ class CompactNewsDatabaseTests(AccountDatabaseFixture):
             clear_cache(self.schema)
 
 
-class CompactNewsMigrationTests(TestCase):
-    def test_old_columns_move_without_losing_metadata_or_body(self):
-        schema = "test_compact_" + uuid4().hex
-        engine = create_engine(DatabaseSettings().sqlalchemy_url(), hide_parameters=True)
-        root = Path(__file__).resolve().parents[2]
-        client = Redis.from_url(QueueSettings().redis_url.get_secret_value())
+class CompactNewsBaselineTests(TestCase):
+    def test_mysql_baseline_has_compact_columns_without_legacy_body_columns(self):
+        from src.db.initialization import initialize_database
+        schema = "test_compact_baseline_" + uuid4().hex
+        admin = create_engine(DatabaseSettings().sqlalchemy_url().set(database=None), isolation_level="AUTOCOMMIT")
+        with admin.begin() as db:
+            db.execute(text(f'CREATE DATABASE `{schema}` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs'))
+        engine = create_engine(DatabaseSettings().sqlalchemy_url().set(database=schema))
         try:
-            with engine.begin() as db:
-                db.execute(text(f'CREATE SCHEMA "{schema}"'))
-                db.execute(text(f'SET LOCAL search_path TO "{schema}"'))
-                config = Config(str(root / "alembic.ini"))
-                config.attributes["connection"] = db
-                command.upgrade(config, "20261216_28")
-                meta = MetaData()
-                runs = Table("processing_runs", meta, autoload_with=db)
-                news = Table("news_items", meta, autoload_with=db)
-                sessions = Table("analysis_sessions", meta, autoload_with=db)
-                observations = Table("collection_observations", meta, autoload_with=db)
-                run_id, session_id = uuid4(), uuid4()
-                original = item()
-                stamp = now()
-                db.execute(insert(runs).values(id=run_id, status="success", execution_version=1,
-                    lease_expires_at=stamp, started_at=stamp, config_snapshot={}, summary={}))
-                db.execute(insert(news).values(id=item_identity(original), title=original.title,
-                    url=str(original.url), normalized_url=str(original.url), channel="feed", source_id="wire",
-                    source_excerpt="原摘要", content=original.content, author="作者", rank=0,
-                    source_updated_at=original.source_updated_at, version_summary="第二版", filter_status="kept",
-                    filter_reason="相关", tags=["召回"], last_run_id=run_id, first_seen_at=stamp, last_seen_at=stamp))
-                db.execute(insert(sessions).values(id=session_id, run_id=run_id, status="success",
-                    next_turn=1, resume_count=0, no_progress=0, started_at=stamp, deadline_at=stamp, expires_at=stamp,
-                    context_summary="", evidence={str(item_identity(original)): {"snapshot": original.model_dump(mode="json")}}, usage={}))
-                db.execute(insert(observations).values(run_id=run_id, position=1,
-                    news_item_id=item_identity(original), channel="feed", source_id="wire", source_item_id="external",
-                    rank=0, source_position=2, filter_status="kept", filter_reason="相关", tags=[]))
-            with patch.dict(os.environ, {"TASK_QUEUE_NAME": schema}):
-                # 缓存失败时旧正文和旧列仍在。
-                with engine.begin() as db:
-                    db.execute(text(f'SET LOCAL search_path TO "{schema}"'))
-                    config.attributes["connection"] = db
-                    with patch("redis.Redis.set", side_effect=RedisError("unavailable")), self.assertRaises(RedisError):
-                        command.upgrade(config, "head")
-                    self.assertIn("content", {c["name"] for c in inspect(db).get_columns("news_items")})
-                with engine.begin() as db:
-                    db.execute(text(f'SET LOCAL search_path TO "{schema}"'))
-                    config.attributes["connection"] = db
-                    command.upgrade(config, "head")
-                    row = db.execute(text("SELECT * FROM news_items")).mappings().one()
-                    self.assertNotIn("content", row)
-                    self.assertEqual(row["source_details"]["author"], "作者")
-                    self.assertEqual(row["source_details"]["rank"], 0)
-                    self.assertEqual(row["source_details"]["version_summary"], "第二版")
-                    self.assertEqual(row["source_excerpt"], "原摘要")
-                    self.assertEqual(db.scalar(text("SELECT source_details FROM collection_observations")),
-                                     {"source_item_id": "external", "rank": 0, "source_position": 2})
-                    evidence = db.scalar(text("SELECT evidence FROM analysis_sessions"))
-                    snapshot = evidence[str(item_identity(original))]["snapshot"]
-                    self.assertNotIn("content", snapshot)
-                batch = json.loads(client.hget(f"{schema}:candidates:{session_id}", snapshot["cache_key"]))
-                self.assertEqual(batch["items"][0]["content"], original.content)
-                clear_cache(schema)
+            initialize_database(engine.url)
+            news_columns = {column["name"] for column in inspect(engine).get_columns("news_items")}
+            self.assertIn("source_details", news_columns)
+            self.assertNotIn("content", news_columns)
+            observation_columns = {column["name"] for column in inspect(engine).get_columns("collection_observations")}
+            self.assertIn("source_details", observation_columns)
+            self.assertNotIn("content", observation_columns)
         finally:
-            client.close()
-            with engine.begin() as db:
-                db.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
             engine.dispose()
+            with admin.begin() as db:
+                db.execute(text(f'DROP DATABASE `{schema}`'))
+            admin.dispose()

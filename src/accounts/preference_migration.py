@@ -10,11 +10,11 @@ from pathlib import Path
 from dotenv import dotenv_values
 from dotenv.parser import parse_stream
 from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert
+from src.db.mysql import insert
 import yaml
 
-from config.crawl_settings import CrawlSettings
-from config.filter_settings import FilterSystemSettings
+from src.sources.settings import CrawlSettings
+from src.workflow.settings import FilterSystemSettings
 from src.db.database import now
 from src.db.tables import users, user_preferences
 from src.contracts.schemas import UserPreferencesBody

@@ -6,7 +6,7 @@ from unittest.mock import patch
 import httpx
 from pydantic import ValidationError
 
-from config.agent_settings import AgentSettings
+from src.analysis.settings import AgentSettings
 from src.analysis.agent.retry import classify_error, retry_delay
 
 

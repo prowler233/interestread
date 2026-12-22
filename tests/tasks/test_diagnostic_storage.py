@@ -175,37 +175,11 @@ class TraceDeviceTests(AccountDatabaseFixture):
 
 
 class MigrationTests(AccountDatabaseFixture):
-    async def test_export_failure_rolls_back_and_success_preserves_business_rows(self):
-        file = Path(__file__).resolve().parents[2]/'migrations/versions/20261218_36_trace_diagnostics.py'
-        spec=importlib.util.spec_from_file_location('diagnostic_migration_test',file)
-        migration=importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(migration)
-        def apply(conn, operation):
-            with Operations.context(MigrationContext.configure(conn)):
-                operation()
-        run=uuid4()
-        async with self.engine.begin() as connection:
-            await connection.run_sync(lambda conn:apply(conn,migration.downgrade))
-            await connection.execute(text("INSERT INTO processing_runs(id,status,execution_version,lease_expires_at,started_at,config_snapshot,summary) VALUES(:id,'failed',1,now(),now(),'{}','{}')"), {'id':run})
-            await connection.execute(text("INSERT INTO processing_errors(run_id,occurred_at,stage,error_type,reason) VALUES(:id,now(),'fetch','TimeoutError','legacy-detail')"), {'id':run})
-        with patch.object(migration,'record',side_effect=transport.TraceUnavailable()):
-            with self.assertRaises(transport.TraceUnavailable):
-                async with self.engine.begin() as connection:
-                    await connection.run_sync(lambda conn:apply(conn,migration.upgrade))
+    async def test_errors_table_uses_trace_fields_instead_of_legacy_columns(self):
+        from sqlalchemy import inspect
         async with self.engine.connect() as connection:
-            self.assertEqual(await connection.scalar(text('SELECT reason FROM processing_errors')), 'legacy-detail')
-        captured=[]
-        def receive(details, **kwargs):
-            self.assertTrue(kwargs['strict'])
-            captured.append(details)
-            return kwargs.get('tid') or trace_id(kwargs['run_id'])
-        with patch.object(migration,'record',side_effect=receive):
-            async with self.engine.begin() as connection:
-                await connection.run_sync(lambda conn:apply(conn,migration.upgrade))
-        self.assertEqual(captured[0]['exception.message'],'legacy-detail')
-        async with self.engine.connect() as connection:
-            row=(await connection.execute(text('SELECT * FROM processing_errors'))).mappings().one()
-            self.assertEqual(row['error_count'],1)
-            self.assertEqual(row['trace_id'],trace_id(run))
-            self.assertNotIn('reason',row)
-            self.assertNotIn('error_type',row)
+            columns = await connection.run_sync(
+                lambda sync: {column["name"] for column in inspect(sync).get_columns("processing_errors")})
+        self.assertTrue({"id", "run_id", "stage", "error_count", "trace_id", "error_code"} <= columns)
+        self.assertNotIn("reason", columns)
+        self.assertNotIn("error_type", columns)

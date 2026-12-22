@@ -10,8 +10,8 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import select, update
 
-from config.agent_settings import AgentSettings
-from config.crawl_settings import CrawlSettings
+from src.analysis.settings import AgentSettings
+from src.sources.settings import CrawlSettings
 from src.analysis.agent.models import AgentAction, CompletionIssue
 from src.llm.client import AISettings
 from src.analysis.store import AnalysisStore, purge_expired_traces
@@ -24,7 +24,7 @@ from src.reports.render import render_analysis_report, report_csp
 from src.tasks.runs import begin_run, resume_run, submit_run
 from src.analysis.statistics import calculate
 from src.reports.visualization import Visualization
-from src.runtime.worker import execute_run
+from src.tasks.worker import execute_run
 from tests.accounts.test_accounts import AccountDatabaseFixture
 from tests.analysis.test_agent_loop import ScriptedModel
 

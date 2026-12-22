@@ -42,7 +42,7 @@ const reasonLabels: Record<string, string> = {
   connection_failed: "连接失败",
   not_logged_in: "未登录",
   login_error: "登录检测失败",
-  login_unknown: "登录状态待确认",
+  login_unknown: "未连接",
   status_stale: "状态待同步",
   local_http_required: "本机客户端未连接",
 };
@@ -61,13 +61,17 @@ const failureLabels: Record<string, string> = {
   no_login_probe: "该平台未提供可用的登录检测结果",
   catalog_failed: "OpenCLI 能力目录读取失败",
 };
-const sourceReason = (s: { unavailable_reason: string | null; failure_reason?: string | null }) =>
-  s.unavailable_reason
-    ? ((reasonLabels[s.unavailable_reason] ?? s.unavailable_reason) + (s.failure_reason ? "：" + (failureLabels[s.failure_reason] ?? s.failure_reason) : ""))
-    : "";
+const sourceReason = (s: { unavailable_reason: string | null; failure_reason?: string | null }) => {
+  if (!s.unavailable_reason) return "";
+  if (s.unavailable_reason === "not_logged_in" || s.failure_reason === "login_required")
+    return "请先在本机浏览器登录对应平台，再刷新来源。";
+  if (s.unavailable_reason === "disabled_by_server") return "此来源暂不可用，请选择其他来源。";
+  if (s.unavailable_reason === "not_authorized") return "请在本机设备中授权此来源。";
+  return "请启动或重新连接本机客户端，再刷新来源。";
+};
 function opencliStatus(source: (typeof allSources.value)[number]) {
   if (source.login_status === "not_logged_in") return "需要登录";
-  if (source.unavailable_reason === "login_unknown") return "登录待确认";
+  if (source.unavailable_reason === "login_unknown") return "未连接";
   if (source.unavailable_reason === "login_error") return "检测失败";
   if (!source.available) return "未连接";
   if (source.login_status === "public") return "无需登录";

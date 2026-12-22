@@ -15,10 +15,10 @@ from fastapi.staticfiles import StaticFiles
 from src.tasks.limits import LimitExceeded, LimiterUnavailable
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from src.db.mysql import async_sessionmaker, create_async_engine
 
-from config.api_settings import APISettings
-from config.connect_settings import DatabaseSettings
+from src.api.settings import APISettings
+from src.db.settings import DatabaseSettings
 from src.db.database import initialize_database
 from src.api import router
 from src.api.errors import error_response, error_run_id, HTTP_CODES, validation_details

@@ -283,7 +283,8 @@ async def workflow_report(sessions,run,prior):
                     link = f'<a href="{escape(row["url"])}" rel="noopener noreferrer">{link} ↗</a>'
                 # 无 AI 摘要时只展示清洗并限长的来源摘要，避免整页导航/长文挤满报告。
                 summary_text = row["ai_summary"] or concise_excerpt(row["source_excerpt"] or "", 300)
-                sections.append(f'<article class="story">{link}<small>{escape(row["source_id"])}</small>'
+                from src.reports.source_labels import platform_label
+                sections.append(f'<article class="story">{link}<small>{escape(platform_label(row["source_id"]))}</small>'
                                 + paragraphs(summary_text)+'</article>')
         distribution.append((topic["title"],included))
         sections.append("</section>")

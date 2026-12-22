@@ -14,13 +14,13 @@ from alembic import command
 from alembic.config import Config
 from pydantic import SecretStr, ValidationError
 from sqlalchemy import func, select, text, update
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from src.db.mysql import async_sessionmaker, create_async_engine
 
-from config.connect_settings import DatabaseSettings
-from config.crawl_settings import (
+from src.db.settings import DatabaseSettings
+from src.sources.settings import (
     CrawlSettings, NewsNowSettings, PlatformSettings, PlatformSource, RAJSettings, RAJSource,
 )
-from config.filter_settings import FilterSettings, KeywordSettings
+from src.workflow.settings import FilterSettings, KeywordSettings
 from src.news.batch_writer import NewsBatchWriter
 from src.db.database import ExecutionLost, now
 from src.db.tables import collection_observations, metadata, news_items, processing_runs
@@ -33,7 +33,7 @@ from src.accounts import recovery as recovery_service
 from src.accounts.auth import InvalidSession
 from src.workflow.pipeline import prepare_run
 from src.tasks.runs import begin_run, require_run, submit_run
-from src.runtime.worker import execute_run
+from src.tasks.worker import execute_run
 from tests.accounts.test_accounts import AccountDatabaseFixture
 
 
@@ -76,7 +76,7 @@ class ImprovementUnitTests(unittest.IsolatedAsyncioTestCase):
             smtp_from_email="InterestRead <bot@example.org>",
         )
         with (
-            patch.object(recovery_service, "ConnectSettings", return_value=settings),
+            patch.object(recovery_service, "MailSettings", return_value=settings),
             patch("src.notifications.mail.smtplib.SMTP_SSL") as smtp,
             patch("src.notifications.mail.ssl.create_default_context"),
         ):
@@ -141,7 +141,7 @@ class ImprovementUnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(diag["not_kept_reasons"], {"命中排除关键词": 1})
 
 
-class BatchWriterPostgresTests(AccountDatabaseFixture):
+class BatchWriterDatabaseTests(AccountDatabaseFixture):
     async def new_run(self):
         run = uuid4()
         snapshot = {"fixture": "batch_writer"}
@@ -256,13 +256,13 @@ class WorkflowDeliveryTests(AccountDatabaseFixture):
             {"id": str(uuid4()), "title": "Section B", "keywords": ["gamma"]}]}
         saved = await self.client.put("/api/me/preferences", headers=self.ah, json={
             "default_task_type": "workflow", "source_ids": ["wire", "other"],
-            "keyword": {"name": "My Workflow", "threshold": 0.7, "include": [], "exclude": ["广告"],
+            "keyword": {"name": "My Workflow", "include": [], "exclude": ["广告"],
                         "topics": [t1, t2]},
             "notification_email": None,
         })
         self.assertEqual(saved.status_code, 200, saved.text)
         single = await self.create_workflow(self.ah, keyword={
-            "name": t1["title"], "threshold": 0.7, "topics": [t1],
+            "name": t1["title"], "topics": [t1],
             "include": [], "exclude": ["广告"],
         }, max_items=500)
         row = await require_run(self.sessions, single, owner_id=self.aid)
@@ -277,7 +277,7 @@ class WorkflowDeliveryTests(AccountDatabaseFixture):
         item = next(run for run in page["items"] if run["run_id"] == str(single))
         self.assertEqual(item["task_title"], "Topic One")
         multiple = await self.create_workflow(self.ah, keyword={
-            "threshold": 0.7, "topics": [t1, t2], "include": [], "exclude": ["广告"],
+            "topics": [t1, t2], "include": [], "exclude": ["广告"],
         })
         row = await require_run(self.sessions, multiple, owner_id=self.aid)
         snapshot = row["config_snapshot"]
@@ -307,83 +307,53 @@ class IdentityMigrationTests(unittest.IsolatedAsyncioTestCase):
         url = DatabaseSettings().sqlalchemy_url()
         self.admin = create_async_engine(url)
         async with self.admin.begin() as connection:
-            await connection.execute(text(f'CREATE SCHEMA "{self.schema}"'))
-        self.engine = create_async_engine(url, connect_args={"options": f"-csearch_path={self.schema}"})
+            await connection.execute(text(f'CREATE DATABASE `{self.schema}` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs'))
+        self.engine = create_async_engine(url.set(database=self.schema))
 
     async def asyncTearDown(self):
         await self.engine.dispose()
         async with self.admin.begin() as connection:
-            await connection.execute(text(f'DROP SCHEMA "{self.schema}" CASCADE'))
+            await connection.execute(text(f'DROP DATABASE `{self.schema}`'))
         await self.admin.dispose()
 
-    async def test_migration_merges_duplicates_updates_foreign_keys_and_json_references(self):
-        owner = uuid4()
-        old_user_id = uuid5(NAMESPACE_URL, "title-a")
-        old_dup_id = uuid5(NAMESPACE_URL, "title-b")
-        old_system_id = uuid5(NAMESPACE_URL, "system")
-        run = uuid4()
+    async def test_mysql_baseline_enforces_normalized_identity_uniqueness(self):
+        from sqlalchemy.exc import IntegrityError
+        from src.db.initialization import initialize_database
 
-        def migrate_upgrade(connection):
-            config = Config(str(ROOT / "alembic.ini"))
-            config.attributes["connection"] = connection
-            command.upgrade(config, "20261215_23")
-            connection.execute(text(
-                "INSERT INTO users(id,username,password_hash,created_at) VALUES(:id,'mig','h',now())"), {"id": owner})
-            connection.execute(text(
-                "INSERT INTO processing_runs(id,owner_id,status,execution_version,lease_expires_at,"
-                "started_at,finished_at,collected_at,config_snapshot,summary,source_results,source_failures) "
-                "VALUES(:id,:o,'success',1,now(),now(),now(),now(),'{}'::jsonb,CAST(:s AS jsonb),'[]','[]')"),
-                {"id": run, "o": owner, "s": json.dumps({"report_ids": [str(old_user_id), str(old_dup_id)]})})
-
-            def insert_news(item_id, title, url, owner_id):
-                connection.execute(text(
-                    "INSERT INTO news_items(id,owner_id,title,url,channel,source_id,source_excerpt,content,"
-                    "version_summary,filter_status,filter_reason,tags,last_run_id,first_seen_at,last_seen_at) "
-                    "VALUES(:id,:o,:title,:url,'feed','wire','','body','','kept','ok','[]'::jsonb,:run,now(),now())"),
-                    {"id": item_id, "o": owner_id, "title": title, "url": url, "run": run})
-
-            insert_news(old_user_id, "Title A", "https://Example.com/a?utm_source=x#frag", owner)
-            insert_news(old_dup_id, "Title B", "https://example.com/a", owner)
-            insert_news(old_system_id, "System A", "https://example.com/a?fbclid=1", None)
-            for position, news_id in ((1, old_user_id), (2, old_dup_id)):
-                connection.execute(text(
-                    "INSERT INTO collection_observations(run_id,position,news_item_id,channel,source_id,"
-                    "filter_status,filter_reason,tags) VALUES(:r,:p,:n,'feed','wire','kept','ok','[]'::jsonb)"),
-                    {"r": run, "p": position, "n": news_id})
-            command.upgrade(config, "head")
-            rows = connection.execute(text(
-                "SELECT id, owner_id, normalized_url, title, first_seen_at, last_seen_at FROM news_items")).mappings().all()
-            self.assertEqual(len(rows), 2)
-            user_row = next(row for row in rows if row["owner_id"] == owner)
-            system_row = next(row for row in rows if row["owner_id"] is None)
-            expected_user = uuid5(owner, "https://example.com/a")
-            expected_system = uuid5(NAMESPACE_URL, "https://example.com/a")
-            self.assertEqual(user_row["id"], expected_user)
-            self.assertEqual(system_row["id"], expected_system)
-            self.assertEqual(user_row["normalized_url"], "https://example.com/a")
-            observations = connection.execute(text(
-                "SELECT position, news_item_id FROM collection_observations ORDER BY position")).all()
-            self.assertEqual([row[0] for row in observations], [1, 2])
-            self.assertEqual({row[1] for row in observations}, {expected_user})
-            summary = connection.execute(text("SELECT summary FROM processing_runs")).scalar_one()
-            self.assertEqual(summary["report_ids"], [str(expected_user), str(expected_user)])
-            indexes = connection.execute(text(
-                "SELECT indexname FROM pg_indexes WHERE schemaname=current_schema() "
-                "AND tablename='news_items' AND indexdef ILIKE '%UNIQUE%'")).scalars().all()
-            self.assertIn("uq_news_items_owner_normalized_url", indexes)
-            self.assertIn("uq_news_items_system_normalized_url", indexes)
-            with self.assertRaises(Exception):
-                with connection.begin_nested():
-                    insert_news(uuid4(), "Duplicate", "https://example.com/a?utm_source=z", owner)
-            command.downgrade(config, "20261215_23")
-            self.assertFalse(connection.execute(text(
-                "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema() "
-                "AND table_name='news_items' AND column_name='normalized_url')")).scalar_one())
-            command.upgrade(config, "head")
-            self.assertEqual(connection.execute(text("SELECT count(*) FROM news_items")).scalar_one(), 2)
-
+        await asyncio.to_thread(initialize_database,
+            DatabaseSettings().sqlalchemy_url().set(database=self.schema))
+        owner, run, stamp = uuid4(), uuid4(), now()
+        expected_user = uuid5(owner, "https://example.com/a")
+        expected_system = uuid5(NAMESPACE_URL, "https://example.com/a")
         async with self.engine.begin() as connection:
-            await connection.run_sync(migrate_upgrade)
+            await connection.execute(text(
+                "INSERT INTO users(id,username,password_hash,created_at) VALUES(:id,'mig','h',:stamp)"),
+                {"id": owner.hex, "stamp": stamp})
+            await connection.execute(text(
+                "INSERT INTO processing_runs(id,trace_id,owner_id,status,execution_version,lease_expires_at,"
+                "started_at,config_snapshot,summary) VALUES(:id,:trace,:o,'success',1,:stamp,:stamp,'{}','{}')"),
+                {"id": run.hex, "trace": "a" * 32, "o": owner.hex, "stamp": stamp})
+
+            def row(item_id, row_owner, title, url, normalized_url):
+                return dict(id=item_id, owner_id=row_owner, title=title, url=url,
+                            normalized_url=normalized_url, channel="feed", source_id="wire",
+                            source_excerpt="", filter_status="kept", filter_reason="ok", tags=[],
+                            last_run_id=run, first_seen_at=stamp, last_seen_at=stamp)
+
+            await connection.execute(news_items.insert(), [
+                row(expected_user, owner, "Title A", "https://Example.com/a?utm_source=x#frag",
+                    "https://example.com/a"),
+                row(expected_system, None, "System A", "https://example.com/a?fbclid=1",
+                    "https://example.com/a"),
+            ])
+        self.assertEqual(item_identity("https://Example.com/a?utm_source=x#frag", owner), expected_user)
+        self.assertEqual(item_identity("https://example.com/a?fbclid=1"), expected_system)
+        for duplicate_owner in (owner, None):
+            with self.assertRaises(IntegrityError):
+                async with self.engine.begin() as connection:
+                    await connection.execute(news_items.insert(), row(
+                        uuid4(), duplicate_owner, "Duplicate", "https://example.com/a?utm_source=z",
+                        "https://example.com/a"))
 
 
 if __name__ == "__main__":

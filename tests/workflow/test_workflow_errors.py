@@ -2,13 +2,13 @@
 import unittest
 from uuid import uuid4
 
-from config.crawl_settings import RAJSource
+from src.sources.settings import RAJSource
 from src.contracts.errors import ErrorCode, classify_failure, source_failure_code
 from src.sources.collect import CollectionFailure
 from src.sources.errors import SourceFormatError
 from src.sources.parse import parse_feed
 from src.devices.service import _platform_result, _validate_http_collect_result
-from src.runtime.worker import execute_run
+from src.tasks.worker import execute_run
 from src.tasks.runs import get_run_record, workflow_progress
 from src.tasks.failures import ProcessingError, save_run_failure
 import tests.workflow.test_local_collection_streaming as fixtures

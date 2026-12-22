@@ -142,7 +142,7 @@ async def save_connection_events(session, device, events, *, strict=True):
     import asyncio
     from uuid import uuid5
     from sqlalchemy import func, select
-    from sqlalchemy.dialects.postgresql import insert
+    from src.db.mysql import insert
     from src.db.database import now
     from src.db.tables import device_connection_events as table
     from src.telemetry.transport import diagnostic_payload, send, TraceQueue
@@ -183,7 +183,7 @@ async def save_trace_batches(session, device, batches):
     import re
     from uuid import uuid5
     from sqlalchemy import select
-    from sqlalchemy.dialects.postgresql import insert
+    from src.db.mysql import insert
     from src.db.tables import processing_runs, device_connection_events as table
     from src.db.database import now
     from src.telemetry.transport import batch_id, iter_spans, send, TraceRejected

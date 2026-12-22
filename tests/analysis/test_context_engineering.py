@@ -74,10 +74,10 @@ class MicroCompactTests(unittest.IsolatedAsyncioTestCase):
 class ContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
     asyncSetUp = conversation.ConversationTests.asyncSetUp
     asyncTearDown = conversation.ConversationTests.asyncTearDown
-    snapshot = fixtures.AgentPostgresTests.snapshot
-    read = fixtures.AgentPostgresTests.read
-    final = fixtures.AgentPostgresTests.final
-    rows = fixtures.AgentPostgresTests.rows
+    snapshot = fixtures.AgentDatabaseTests.snapshot
+    read = fixtures.AgentDatabaseTests.read
+    final = fixtures.AgentDatabaseTests.final
+    rows = fixtures.AgentDatabaseTests.rows
 
     async def active(self, **limits):
         snapshot = self.snapshot(**limits)
@@ -187,7 +187,7 @@ class ContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
         async def large(args):
             return payload
         registry = ToolRegistry([Tool(name="large", arguments=StrictModel, description="fixture", execute=large)])
-        await fixtures.AgentPostgresTests.save_tool_decision(self, store, AgentAction(tool_calls=[{"name": "large", "arguments": {}}]), registry)
+        await fixtures.AgentDatabaseTests.save_tool_decision(self, store, AgentAction(tool_calls=[{"name": "large", "arguments": {}}]), registry)
         loop = AgentLoop(store, fixtures.ScriptedModel(), registry,
             lambda: heartbeat(self.sessions, store.run_id, store.version), secrets=("private-key",))
         await loop.execute_tool((await store.pending_tools())[0])
@@ -231,7 +231,7 @@ class ContextRuntimeTests(unittest.IsolatedAsyncioTestCase):
         async with store.transaction() as session:
             await store.message(session, "assistant", {"final": {"summary": "useful prior decision " * 800}})
         action = AgentAction(tool_calls=[{"name": "compact_context", "arguments": {}}, self.read().tool_calls[0]])
-        await fixtures.AgentPostgresTests.save_tool_decision(self, store, action, registry)
+        await fixtures.AgentDatabaseTests.save_tool_decision(self, store, action, registry)
         model = fixtures.ScriptedModel(json.dumps({"notes": "Goal and prior decisions retained."}), self.final())
         loop = AgentLoop(store, model, registry, lambda: heartbeat(self.sessions, store.run_id, store.version))
         await loop.run()

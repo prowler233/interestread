@@ -1,3 +1,4 @@
+from src.db.mysql import notify_workflow
 """任务生命周期、执行权、结果查询及可靠投递记录；资讯查询由 news_service 提供。"""
 import asyncio
 import logging
@@ -9,7 +10,7 @@ from uuid import NAMESPACE_URL, uuid4, uuid5
 
 from sqlalchemy import delete, func, or_, select, update, text
 from pydantic import BaseModel
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from src.db.mysql import insert as pg_insert
 
 from src.db.database import ExecutionLost, fetch_page, guard, now
 from src.tasks.limits import check_admission
@@ -20,6 +21,7 @@ from src.db.tables import (
 )
 from src.tasks.failures import (ErrorRead, ProcessingError, SOURCE_FAILURE_STAGES, errors_for,
                              failure_context, insert_failure, list_failures)
+from src.notifications.service import queue_terminal_notification
 from src.sources.collect import CollectionFailure, CollectionResult, CollectionSourceResult
 from src.contracts.schemas import PipelineResult
 from src.news.library import load_filter_outcomes, load_kept_news
@@ -166,6 +168,7 @@ async def mark_terminated(sessions, run_id, version, status):
         await guard(session, run_id, version)
         await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
             status=status, finished_at=now()))
+        await queue_terminal_notification(session, run_id)
 
 async def pause_run(sessions, run_id, *, owner_id=None):
     """撤销当前执行权，保留已提交的资讯与调查检查点。"""
@@ -208,6 +211,7 @@ async def cancel_run(sessions, run_id, *, owner_id=None):
             log_event(logging.getLogger(__name__), logging.INFO, "cancel_requested", run_id=run_id)
             await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
                 status="cancelled", finished_at=now(), execution_version=row["execution_version"] + 1))
+            await queue_terminal_notification(session, run_id)
         await session.execute(update(task_outbox).where(task_outbox.c.run_id == run_id).values(workflow=None))
         await session.execute(update(analysis_sessions).where(analysis_sessions.c.run_id == run_id).values(
             status="cancelled", finished_at=now(), termination_reason="user_cancelled"))
@@ -323,7 +327,7 @@ async def resume_run(sessions, run_id, *, owner_id=None, limits=None):
         await session.execute(pg_insert(task_outbox).values(
             run_id=run_id, available_at=timestamp, pending_since=timestamp, dispatch_count=0
         ).on_conflict_do_update(index_elements=[task_outbox.c.run_id], set_=outbox_update))
-        await session.execute(text("NOTIFY interestread_workflow"))
+        await notify_workflow(session)
     with span("api.resume", run_id=run_id, start_time=started, kind=trace.SpanKind.SERVER):
         return "queued"
 
@@ -340,6 +344,7 @@ async def fail_unclaimed(sessions, run_id, error_type, *, expected_version):
         await insert_failure(session, failure_context(run_id, error))
         await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
             status="failed", finished_at=now(), execution_version=row["execution_version"] + 1))
+        await queue_terminal_notification(session, run_id)
 
 
 def _run_query():
@@ -420,7 +425,8 @@ async def record_dispatch(session, run_id, *, timestamp, redispatch_seconds, fai
 
 async def lock_dispatcher(session):
     """跨进程串行化巡检与投递，事务结束自动释放；不阻塞其他领取者。"""
-    return (await session.execute(text("SELECT pg_try_advisory_xact_lock(784257110358302)"))).scalar_one()
+    from src.db.mysql import transaction_lock
+    return await transaction_lock(session, 'dispatcher', wait=False)
 
 
 class ReconcileResult(BaseModel):
@@ -466,6 +472,7 @@ async def reconcile_runs(sessions, settings):
                     await insert_failure(session, failure_context(row["id"], error))
                 await session.execute(update(processing_runs).where(processing_runs.c.id == row["id"]).values(
                     status="failed", finished_at=timestamp, execution_version=row["execution_version"] + 1))
+                await queue_terminal_notification(session, row["id"])
                 await session.execute(update(analysis_sessions).where(
                     analysis_sessions.c.run_id == row["id"], analysis_sessions.c.status == "running").values(
                         status="failed", finished_at=timestamp, termination_reason="pending_timeout" if timed_out else "dispatch_exhausted"))

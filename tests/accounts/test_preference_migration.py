@@ -6,13 +6,11 @@ from io import StringIO
 from pathlib import Path
 from unittest.mock import patch
 
-from alembic import command
-from alembic.config import Config
 from dotenv import dotenv_values
 from sqlalchemy import delete, select, update
 import yaml
 
-from config.filter_settings import FilterSystemSettings
+from src.workflow.settings import FilterSystemSettings
 from src.db.tables import users, user_preferences
 from src.contracts.schemas import AccountCredentials, UserPreferencesBody
 from src.accounts.auth import get_preferences, save_preferences
@@ -79,22 +77,3 @@ class PreferenceMigrationTests(AccountDatabaseFixture):
         self.assertEqual(list((self.root / "config").glob(".personal-settings-*")), [])
         await migrate_personal_settings(self.sessions, "admin", self.root)
         self.assertNotIn("SMTP_TO_EMAIL", dotenv_values(self.root / ".env"))
-
-    async def test_database_backfill_keeps_existing_values_and_neutralizes_missing_users(self):
-        other = await self.register("other")
-        async with self.engine.begin() as connection:
-            await connection.execute(delete(user_preferences).where(user_preferences.c.user_id != self.user.id))
-            def migrate(sync):
-                config = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
-                config.attributes["connection"] = sync
-                command.stamp(config, "20261201_14")
-                command.upgrade(config, "20261202_15")
-            await connection.run_sync(migrate)
-        admin = await get_preferences(self.sessions, self.user.id)
-        self.assertEqual(admin.keyword.include, ["legacy"])
-        async with self.sessions() as session:
-            rows = (await session.execute(select(user_preferences.c.preferences))).scalars().all()
-        self.assertEqual(len(rows), 2)
-        neutral = next(row for row in rows if row["source_ids"] == [])
-        self.assertEqual(neutral["keyword"], {"include": [], "exclude": []})
-        self.assertEqual(neutral["default_task_type"], "agent")

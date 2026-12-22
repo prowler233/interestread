@@ -2,7 +2,7 @@
 import json
 import unittest
 
-from config.crawl_settings import RAJSource
+from src.sources.settings import RAJSource
 from src.sources.parse import ParseStats, parse_feed
 
 

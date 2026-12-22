@@ -11,20 +11,10 @@ timeout: 20                   # 单次 HTTP 请求超时（秒）。
 retries: 2                    # HTTP 可重试错误的额外重试次数，0 表示只请求一次。
 max_response_bytes: 5000000   # 单次响应体大小上限（字节）。
 user_agent: InteretRead/0.1    # 公共请求标识，可被来源专属请求头覆盖。
-public_content_cache_ttl: 3600 # 公开网页正文 Redis 缓存秒数，0 表示关闭缓存。
-public_content_lock_seconds: 15 # 跨进程抓取同一公开 URL 的等待上限（秒）。
-public_content_domain_concurrency: 2 # 同一公开域名的并发抓取上限。
 user_content_cache_ttl: 3600   # 按用户隔离的本机 URL 正文缓存秒数。
 local_fetch_window: 8         # 每个个人 Workflow 在途正文请求上限；Local Worker 内置 HTTP 槽位 8、OpenCLI 搜索槽位 2。
 local_fetch_timeout: 15        # 等待本机 Local Worker 读取 URL 的超时秒数。
 local_collect_timeout: 30      # 等待本机 Worker 返回 NewsNow/RSS/Atom 来源采集结果的超时秒数。
-
-# 预留给后续来源检测流程。
-checks:
-  # baseline_dir 默认是项目目录下的 .state/source_checks，可设置为持久化挂载目录。
-  field_drop: 0.5
-  count_ratio: 0.2
-  min_baseline_rows: 10
 
 # NewsNow 热榜来源，统一接口按 id 分别请求，每次返回一个来源的热榜。
 newsnow:

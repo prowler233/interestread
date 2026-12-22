@@ -3,7 +3,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from src.runtime import local_worker
+from src.devices import local_worker
 from src.sources.mapping import OPENCLI_MAPPINGS
 
 
@@ -69,7 +69,7 @@ class LocalLoginTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(run.await_args.args[1:], ("a", "search", "关键词", "--site-session", "persistent", "-f", "json"))
 
     async def test_local_http_collect_retries_timeout_with_bounded_attempt_timeout(self):
-        from config.crawl_settings import CrawlSettings, RAJSource
+        from src.sources.settings import CrawlSettings, RAJSource
         source = RAJSource(id="wire", name="Wire", url="https://wire.example/feed")
         descriptor = {"kind": "feed", "source": source.model_dump(mode="json"),
                       "url": str(source.url), "limit": source.limit}

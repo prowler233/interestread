@@ -4,7 +4,7 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from pydantic import Field
 
-from config.api_settings import QueueSettings
+from src.tasks.settings import QueueSettings
 from src.analysis.agent.models import StrictModel
 from src.news.models import NewsItem
 from src.news.identity import item_identity

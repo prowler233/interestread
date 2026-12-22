@@ -12,10 +12,10 @@ from dotenv import dotenv_values
 from dotenv.parser import parse_stream
 from pydantic import SecretStr
 from sqlalchemy import func, select
-from sqlalchemy.dialects.postgresql import insert
+from src.db.mysql import insert
 import yaml
 
-from config.llm_settings import load_llm_settings
+from src.llm.settings import load_llm_settings
 from src.db.database import now
 from src.db.tables import user_credentials, users
 from src.contracts.schemas import CredentialBody

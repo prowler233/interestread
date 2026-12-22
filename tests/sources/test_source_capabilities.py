@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from pydantic import ValidationError
 
-from config.crawl_settings import (
+from src.sources.settings import (
     CrawlSettings, NewsNowSettings, NewsNowSource, PlatformSettings, PlatformSource, RAJSettings, RAJSource,
 )
 from src.analysis.agent.models import ToolExecutionContext

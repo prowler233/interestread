@@ -150,8 +150,8 @@ class CollectionTargetAndCategoryTests(LocalStreamingFixture):
             await session.execute(insert(processing_runs).values(id=uid, owner_id=self.owner, status="failed",
                 execution_version=1, started_at=stamp, finished_at=stamp, lease_expires_at=stamp,
                 config_snapshot=snapshot, summary={}))
-            await session.execute(insert(processing_errors).values(run_id=uid, occurred_at=stamp,
-                stage="filter", error_type="TypeError", reason="恢复前错误"))
+            await session.execute(insert(processing_errors).values(id=uuid4(), run_id=uid, occurred_at=stamp,
+                stage="filter", trace_id="a" * 32, error_code="PROCESSING_FAILED"))
         self.assertEqual(await resume_run(self.sessions, uid, owner_id=self.owner, limits=self.settings), "queued")
         first = (await workflow_progress(self.sessions, self.owner))["active"][str(uid)]
         self.assertEqual(first["error_count"], 1)

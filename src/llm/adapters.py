@@ -6,6 +6,10 @@ import httpx
 from src.llm.models import LLMRequest, LLMResponse
 
 
+class StructuredSubmissionError(ValueError):
+    """可安全反馈给模型的结构化提交约束。"""
+
+
 def usage(raw, protocol):
     """归一化实际用量，缺失保持未知；计入缓存输入及推理输出。"""
     keys = {"anthropic": ("input_tokens", "output_tokens"), "openai_responses": ("input_tokens", "output_tokens"),
@@ -70,7 +74,8 @@ class OpenAIChatAdapter(ProtocolAdapter):
             fmt = schema_format(self.schema(r, p))
             body["response_format"] = {"type": fmt.pop("type"), "json_schema": fmt}
         elif p.output_mode == "tool":
-            fn = {"name": "submit_result", "description": "提交结构化结果", "parameters": self.schema(r, p)}
+            messages.insert(0, {"role": "system", "content": "每次回复必须且只能调用一次 submit_result。所有行动放在该调用的同一个 JSON 参数中；不要拆成多个 submit_result 调用。"})
+            fn = {"name": "submit_result", "description": "一次性提交完整结构化结果，每次回复只调用一次", "parameters": self.schema(r, p)}
             if p.strict_tools:
                 fn["strict"] = True
             body.update(tools=[{"type": "function", "function": fn}],
@@ -89,7 +94,19 @@ class OpenAIChatAdapter(ProtocolAdapter):
         if message.get("refusal") or reason not in ("stop", "tool_calls"):
             raise ValueError("模型拒答、输出截断或未正常完成")
         if profile.output_mode == "tool":
-            call, = message["tool_calls"]
+            calls = message.get("tool_calls", [])
+            # 部分兼容服务重复提交同一结果；仅合并完全相同的函数与 JSON 参数。
+            unique = {}
+            for item in calls:
+                fn = item.get("function", {})
+                try:
+                    arguments = json.dumps(json.loads(fn.get("arguments", "")), sort_keys=True, ensure_ascii=False)
+                except (ValueError, TypeError):
+                    raise StructuredSubmissionError("submit_result 参数必须是完整、有效的 JSON 对象") from None
+                unique[(fn.get("name"), arguments)] = item
+            if len(unique) != 1:
+                raise StructuredSubmissionError("上次回复提交了零个或多个结果。请只调用一次 submit_result，将全部行动合并到同一个符合 Schema 的参数对象中。")
+            call, = unique.values()
             if call["function"]["name"] != "submit_result" or reason != "tool_calls":
                 raise ValueError("未提交约定的唯一结构化结果")
             content = call["function"]["arguments"]
@@ -234,7 +251,11 @@ class UnifiedLLMClient:
                     data.extend(chunk)
                     if len(data) > 5_000_000:
                         raise ValueError("模型响应超过大小限制")
-                buffered = httpx.Response(response.status_code, headers=response.headers,
+                # aiter_bytes() 已解压；重新包装时不能再次声明压缩编码。
+                decoded_headers = response.headers.copy()
+                decoded_headers.pop("content-encoding", None)
+                decoded_headers.pop("content-length", None)
+                buffered = httpx.Response(response.status_code, headers=decoded_headers,
                     content=bytes(data), request=response.request)
                 buffered.raise_for_status()
                 parsed = buffered.json()

@@ -10,9 +10,9 @@ from uuid import UUID, uuid4
 from urllib.parse import urlsplit
 
 from sqlalchemy import and_, or_, delete, func, insert, select, update
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from src.db.mysql import insert as pg_insert
 
-from config.crawl_settings import CrawlSettings, NewsNowSource, RAJSource
+from src.sources.settings import CrawlSettings, NewsNowSource, RAJSource
 from src.db.database import ExecutionLost, guard, now
 from src.db.tables import (
     device_jobs as jobs, device_pairings as pairings, processing_runs as runs,

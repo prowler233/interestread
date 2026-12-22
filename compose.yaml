@@ -1,0 +1,163 @@
+name: interestread
+
+x-app: &app
+  image: interestread:local
+  build: .
+  restart: unless-stopped
+  env_file:
+    - path: .env
+      required: false
+  environment: &environment
+    INTERESTREAD_CONTAINER_DATABASE: "true"
+    INTERESTREAD_SECRETS_DIR: /data/secrets
+    MYSQL_USER: interestread
+    MYSQL_DATABASE: interestread
+    REDIS_URL: redis://redis:6379/0
+    AGENT_CHECKPOINT_REDIS_URL: redis://redis:6379/0
+    TRACING_ENABLED: "true"
+    TRACING_ENDPOINT: http://collector:4318/v1/traces
+    TRACING_QUERY_ENDPOINT: http://jaeger:16686
+    INTERESTREAD_DEVICE_FILE: /home/app/.config/interestread/device.json
+    INTERESTREAD_PUBLIC_URL: http://127.0.0.1:${INTERESTREAD_PORT:-8000}
+  volumes:
+    - ./config:/app/config
+    - state:/app/.state
+    - secrets:/data/secrets
+
+services:
+  init:
+    <<: *app
+    restart: "no"
+    command: ["init"]
+
+  mysql:
+    image: mysql:8.4
+    restart: unless-stopped
+    command: ["--default-time-zone=+00:00"]
+    depends_on:
+      init:
+        condition: service_completed_successfully
+    environment:
+      MYSQL_USER: interestread
+      MYSQL_DATABASE: interestread
+      MYSQL_RANDOM_ROOT_PASSWORD: "yes"
+      MYSQL_PASSWORD_FILE: /run/interestread/mysql.password
+    volumes:
+      - mysql:/var/lib/mysql
+      - secrets:/run/interestread:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 --silent"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:7.4-bookworm
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    volumes:
+      - redis:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  api:
+    <<: *app
+    ports:
+      - "127.0.0.1:${INTERESTREAD_PORT:-8000}:8000"
+      - "127.0.0.1:${INTERESTREAD_BRIDGE_PORT:-19825}:19826"
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      collector:
+        condition: service_started
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/ready', timeout=3)"]
+      start_period: 90s
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    stop_grace_period: 45s
+
+  worker:
+    <<: *app
+    command: ["celery", "-A", "src.tasks.worker:celery_app", "worker", "--loglevel=INFO"]
+    depends_on:
+      api:
+        condition: service_healthy
+    stop_grace_period: 120s
+
+  dispatcher:
+    <<: *app
+    command: ["python", "-m", "src.tasks.worker"]
+    depends_on:
+      api:
+        condition: service_healthy
+
+  browser-bridge:
+    <<: *app
+    command: ["node", "docker/browser-bridge.mjs"]
+    network_mode: service:api
+    volumes:
+      - opencli:/home/app/.opencli
+      - state:/app/.state
+      - secrets:/data/secrets
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; q=urllib.request.Request('http://127.0.0.1:19825/status', headers={'X-OpenCLI':'1'}); urllib.request.urlopen(q, timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  local-worker:
+    <<: *app
+    command: ["python", "-m", "src.devices.local_worker", "http://127.0.0.1:8000", "--no-browser"]
+    network_mode: service:api
+    volumes:
+      - ./config:/app/config
+      - device:/home/app/.config/interestread
+      - opencli:/home/app/.opencli
+      - state:/app/.state
+      - secrets:/data/secrets
+    depends_on:
+      api:
+        condition: service_healthy
+      browser-bridge:
+        condition: service_healthy
+
+  jaeger:
+    image: jaegertracing/jaeger:2.15.0
+    restart: unless-stopped
+    command: ["--config=/etc/jaeger/interestread.yaml"]
+    ports:
+      - "127.0.0.1:16686:16686"
+    volumes:
+      - ./config/tracing/jaeger.yaml:/etc/jaeger/interestread.yaml:ro
+      - badger:/tmp
+
+  collector:
+    image: otel/opentelemetry-collector:0.145.0
+    restart: unless-stopped
+    depends_on: [jaeger]
+    command: ["--config=/etc/otelcol/interestread.yaml"]
+    ports:
+      - "127.0.0.1:4318:4318"
+    volumes:
+      - ./config/tracing/collector.yaml:/etc/otelcol/interestread.yaml:ro
+
+volumes:
+  mysql:
+  redis:
+  state:
+  secrets:
+  device:
+  opencli:
+  badger:
+    # Preserve traces created before the project was renamed.
+    name: ${INTERESTREAD_TRACE_VOLUME:-interestread-tracing_badger}

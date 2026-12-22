@@ -6,9 +6,9 @@ from getpass import getpass
 from pathlib import Path
 
 from pydantic import ValidationError
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from src.db.mysql import async_sessionmaker, create_async_engine
 
-from config.connect_settings import DatabaseSettings
+from src.db.settings import DatabaseSettings
 from src.db.database import initialize_database
 from src.contracts.schemas import AccountCredentials
 from src.accounts.auth import InvalidSession, UsernameTaken, reset_password

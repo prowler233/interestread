@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
-from config.agent_settings import AgentSettings
+from src.analysis.settings import AgentSettings
 from src.analysis.agent.loop import AgentLoop
 from src.analysis.agent.models import CompletionIssue
 from src.analysis.agent.phases import decode_action, phase_output, supported_findings

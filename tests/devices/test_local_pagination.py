@@ -3,7 +3,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from src.runtime import local_worker
+from src.devices import local_worker
 from src.sources.mapping import OPENCLI_MAPPINGS
 
 

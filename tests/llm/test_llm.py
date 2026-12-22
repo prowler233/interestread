@@ -11,8 +11,8 @@ from cryptography.fernet import Fernet
 from pydantic import BaseModel, ConfigDict, SecretStr, Field
 from sqlalchemy import select, update
 
-from config.agent_settings import load_agent_settings
-from config.llm_settings import LLMSettings, ProviderSettings, load_llm_settings
+from src.analysis.settings import load_agent_settings
+from src.llm.settings import LLMSettings, ProviderSettings, load_llm_settings
 from src.llm.client import AIClient, AISettings, strict_schema
 from src.llm.adapters import UnifiedLLMClient, encode_request, decode_response
 from src.llm.models import LLMMessage, LLMRequest
@@ -39,6 +39,17 @@ def profile(protocol="openai_chat", mode="json_schema", **kwargs):
 
 
 class UnifiedProtocolTests(unittest.IsolatedAsyncioTestCase):
+    async def test_duplicate_submissions_only_accept_identical_results(self):
+        from src.llm.adapters import StructuredSubmissionError
+        def call(arguments):
+            return {"function": {"name": "submit_result", "arguments": arguments}}
+        data = {"choices": [{"finish_reason": "tool_calls", "message": {"tool_calls": [
+            call('{"answer":"ok"}'), call('{ "answer": "ok" }')]}}]}
+        self.assertEqual(json.loads(decode_response(data, request(), profile(mode="tool"), "fixture").content), {"answer": "ok"})
+        data["choices"][0]["message"]["tool_calls"][1] = call('{"answer":"different"}')
+        with self.assertRaises(StructuredSubmissionError):
+            decode_response(data, request(), profile(mode="tool"), "fixture")
+
     async def test_protocols_share_input_output_and_preserve_real_usage(self):
         cases = [
             ("openai_chat", "json_schema", {"choices": [{"finish_reason": "stop", "message": {"content": '{"answer":"ok"}'}}],
@@ -121,6 +132,14 @@ class UnifiedProtocolTests(unittest.IsolatedAsyncioTestCase):
                 decode_response(data, request(), p, "fixture")
 
     async def test_no_redirect_no_internal_retry_and_http_classification(self):
+        import gzip
+        compressed = UnifiedLLMClient("fixture", profile(), SecretStr("key"),
+            transport=httpx.MockTransport(lambda req: httpx.Response(429,
+                headers={"Content-Encoding": "gzip"},
+                content=gzip.compress(b'{"error":{"code":"rate_limit"}}'))))
+        with self.assertRaises(httpx.HTTPStatusError) as compressed_error:
+            await compressed.call_once(request())
+        self.assertEqual(compressed_error.exception.response.json()["error"]["code"], "rate_limit")
         calls = []
         def respond(req):
             calls.append(req)
@@ -145,7 +164,7 @@ class UnifiedProtocolTests(unittest.IsolatedAsyncioTestCase):
             calls.append(req)
             return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {
                 "content": '{"bad":1}' if len(calls) == 1 else '{"answer":"ok"}'}}]})
-        with patch("config.llm_settings.load_llm_settings", return_value=catalog):
+        with patch("src.llm.settings.load_llm_settings", return_value=catalog):
             result = await AIClient(settings, prompt="规则", transport=httpx.MockTransport(respond)).complete({}, Result)
         self.assertEqual(result.answer, "ok")
         self.assertEqual(len(calls), 2)
@@ -313,26 +332,17 @@ class UserCredentialTests(AccountDatabaseFixture):
         from pathlib import Path
         from alembic import command
         from alembic.config import Config
-        from sqlalchemy import text
-        async with self.engine.begin() as connection:
-            # 夹具由当前 metadata 建表；先移除空的新表，还原旧版再实际执行迁移。
-            def migrate(sync):
-                config = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
-                config.attributes["connection"] = sync
-                # 本迁移测试专门验证较早版本的数据保护，先在隔离夹具中清除后来新增的邮箱。
-                sync.exec_driver_sql("UPDATE users SET recovery_email=NULL")
-                command.stamp(config, "head")
-                command.downgrade(config, "20261202_15")
-                command.upgrade(config, "head")
-                self.assertIsNotNone(sync.scalar(text("SELECT to_regclass('user_credentials')")))
-            await connection.run_sync(migrate)
+        from sqlalchemy import inspect
+        # MySQL 基线包含 user_credentials；不能按旧 MySQL 版本回退。
         self.assertEqual((await self.put()).status_code, 200)
         async with self.engine.begin() as connection:
             def downgrade(sync):
                 config = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
                 config.attributes["connection"] = sync
-                with self.assertRaisesRegex(RuntimeError, "存在用户凭据"):
-                    command.downgrade(config, "20261202_15")
+                self.assertTrue(inspect(sync).has_table("user_credentials"))
+                command.stamp(config, "head")
+                with self.assertRaisesRegex(RuntimeError, "数据库包含业务数据"):
+                    command.downgrade(config, "base")
             await connection.run_sync(downgrade)
         self.assertEqual((await read_credential(self.sessions, self.owner, "analysis", "deepseek")).get_secret_value(),
                          "fixture-analysis")

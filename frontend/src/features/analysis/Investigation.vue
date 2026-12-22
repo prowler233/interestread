@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import TraceDetails from "../../shared/TraceDetails.vue";
 import ErrorCard from "../../shared/ErrorCard.vue";
 import type { PublicError, TaskFailure } from "../../api";
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
@@ -260,9 +259,7 @@ async function refresh(start = offset.value) {
     if (p.report_ready && !result.value)
       result.value = await api<Result>(path + "/result");
     if (!active.value) {
-      errors.value = (
-        await api<Page<(typeof errors.value)[number]>>(path + "/errors")
-      ).items;
+      errors.value = [];
     } else {
       errors.value = [];
       result.value = undefined;
@@ -404,13 +401,6 @@ onUnmounted(() => {
         <small v-if="active && data.plan?.phase === 'synthesis'">子任务已完成，正在综合证据并生成报告。</small>
       </div>
       <template v-if="tab === 'plan'">
-        <div v-if="errors.length" class="card">
-          <h3>错误记录</h3>
-          <div class="alert" v-for="e in errors" :key="e.occurred_at + e.stage">
-            {{ date(e.occurred_at) }} · {{ stageLabel(e.stage) }} · 尝试 {{ e.attempts }} 次
-            <ErrorCard :error="e.error" :trace-id="e.trace_id" />
-          </div>
-        </div>
         <div v-if="data.expired" class="card">
           执行记录已过保留期。{{
             data.report_ready ? "仍可查看最终来源和报告。" : ""
@@ -507,11 +497,7 @@ onUnmounted(() => {
             />
           </div>
         </template>
-        <details class="card">
-          <summary>任务标识</summary>
-          <small>Run ID</small><code>{{ id }}</code
-          ><TraceDetails :trace-id="data.trace_id" />
-        </details>
+
       </template>
       <template v-if="tab === 'sources'">
         <div class="card" v-if="data.screening">

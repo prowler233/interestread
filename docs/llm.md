@@ -6,7 +6,7 @@
 
 - `config/llm.yaml`：服务商部署、精确模型白名单、协议、端点和输出能力；不存在时采用版本化的 `llm.example.yaml`。
 - `config/agent.yaml`：服务器默认分析服务商、模型顺序、预算、超时和提示词。
-- PostgreSQL `user_credentials`：按用户、`analysis/search` 用途、服务商保存加密 API Key。模型目录及端点不入此表。
+- MySQL `user_credentials`：按用户、`analysis/search` 用途、服务商保存加密 API Key。模型目录及端点不入此表。
 - `USER_CREDENTIALS_ENCRYPTION_KEY`：部署环境或根目录 `.env` 中的 Fernet 主密钥，由 API、worker 使用同一值；数据库备份必须与主密钥分开保管。不要直接替换已有主密钥，否则旧凭据无法解密。
 - 全局 AI Key/URL 入口已删除，服务器模型设置拒绝 `url/api_key` 字段。运行时连接仅由模型目录和本人数据库凭据组合，不从环境变量读取 AI Key。数据库/Redis/SMTP 连接与加密主密钥仍为服务器配置。
 
@@ -79,6 +79,6 @@ search:
 
 主要参考 [OpenAI Responses](https://developers.openai.com/api/reference/resources/responses/methods/create)、[Anthropic Messages](https://platform.claude.com/docs/en/api/messages)、[Gemini generateContent](https://ai.google.dev/api/generate-content)、[Cohere Chat V2](https://docs.cohere.com/v2/reference/chat)、[DeepSeek 工具调用](https://api-docs.deepseek.com/guides/tool_calls/)、[千问兼容接口](https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope)。
 
-`PYTHONPATH=.:tests uv run python -m unittest test_llm -q` 覆盖五类协议、四种输出方式、错误/截断/拒答、用量归一化、服务端白名单、跨用户隔离、用途分离、轮换撤销、HTTP 任务快照及迁移保护。使用模拟 HTTP 和隔离 PostgreSQL，不代表真实平台服务验收。
+`PYTHONPATH=.:tests uv run python -m unittest test_llm -q` 覆盖五类协议、四种输出方式、错误/截断/拒答、用量归一化、服务端白名单、跨用户隔离、用途分离、轮换撤销、HTTP 任务快照及迁移保护。使用模拟 HTTP 和隔离 MySQL，不代表真实平台服务验收。
 
 本轮验证：完整 unittest 共 212 项通过；末次归属检查加固后的模型/搜索专项 24 项通过。实际开发库已升级到 `20261204_16`。后续配置收尾已将旧 DeepSeek 分析 Key 加密迁入唯一账户 admin 的 analysis 凭据，已初始化主密钥并清理实际 .env/agent.yaml 旧字段。未发现独立搜索 Key，search 仍未配置；已核对原 9 个来源和 2 条关键词规则保留，未调用付费服务。

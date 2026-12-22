@@ -9,14 +9,34 @@ from email.message import EmailMessage
 
 from sqlalchemy import delete, select, update
 
-from config.connect_settings import ConnectSettings
+from src.notifications.settings import MailSettings
 from src.db.database import now
+from src.db.mysql import insert
 from src.db.tables import processing_runs, run_notification_outbox, user_preferences, users
 from src.notifications.mail import send_message
 
 logger = logging.getLogger(__name__)
 MAX_ATTEMPTS = 5
 STATUS_LABELS = {"success": "已完成", "partial": "部分完成", "failed": "执行失败", "cancelled": "已取消"}
+
+
+async def queue_terminal_notification(session, run_id):
+    """在任务结案事务内写入通知发件箱；仅通知启用账户的有效邮箱。"""
+    run = processing_runs.c
+    row = (await session.execute(select(run.status, run.owner_id, run.execution_version)
+                                 .where(run.id == run_id))).mappings().one_or_none()
+    if row is None or row["owner_id"] is None or row["status"] not in STATUS_LABELS:
+        return
+    preference = await session.scalar(
+        select(user_preferences.c.preferences)
+        .join(users, users.c.id == user_preferences.c.user_id)
+        .where(user_preferences.c.user_id == row["owner_id"], users.c.disabled_at.is_(None)))
+    email = (preference or {}).get("notification_email")
+    if not isinstance(email, str) or not email.strip():
+        return
+    await session.execute(insert(run_notification_outbox).values(
+        run_id=run_id, execution_version=row["execution_version"], status=row["status"],
+        available_at=now()).on_conflict_do_nothing())
 
 
 def task_message(row, sender, recipient):
@@ -76,7 +96,7 @@ async def deliver_one(sessions, settings):
 
 async def notification_loop(sessions):
     try:
-        settings = ConnectSettings()
+        settings = MailSettings()
     except ValueError:
         logger.warning("任务通知 SMTP 配置无效")
         return

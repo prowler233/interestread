@@ -9,9 +9,9 @@ from email.message import EmailMessage
 from html import escape
 
 from sqlalchemy import delete, select, update
-from sqlalchemy.dialects.postgresql import insert
+from src.db.mysql import insert
 
-from config.connect_settings import ConnectSettings
+from src.notifications.settings import MailSettings
 from src.db.database import now
 from src.db.tables import account_codes as codes, users, user_sessions
 from src.accounts.auth import InvalidSession, hash_password, verify_password, token_digest, revoke_access
@@ -39,7 +39,7 @@ def code_message(email, code, purpose, sender=None):
     action = {"bind": "绑定恢复邮箱", "register": "注册账户", "reset": "重置登录密码"}[purpose]
     message = EmailMessage()
     message["Subject"] = f"InterestRead · {action}"
-    message["From"] = sender if sender is not None else ConnectSettings().smtp_from_email
+    message["From"] = sender if sender is not None else MailSettings().smtp_from_email
     message["To"] = email
     text = (
         f"InterestRead\n\n你正在{action}。\n\n"
@@ -79,7 +79,7 @@ def code_message(email, code, purpose, sender=None):
 
 
 def send_code(email, code, purpose):
-    settings = ConnectSettings()
+    settings = MailSettings()
     send_message(settings, code_message(email, code, purpose, settings.smtp_from_email))
 
 
@@ -144,7 +144,7 @@ async def redeem(sessions, body, *, identity=None):
 async def registration(email, code=None):
     from redis.asyncio import Redis
     from redis.exceptions import RedisError
-    from config.api_settings import QueueSettings
+    from src.tasks.settings import QueueSettings
     config = QueueSettings()
     email = email.lower()
     key = f"{config.queue_name}:signup:{token_digest(email)}"

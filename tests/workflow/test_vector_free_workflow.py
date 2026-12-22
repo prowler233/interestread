@@ -3,8 +3,8 @@ import unittest
 from uuid import uuid4
 
 from sqlalchemy import select
-from config.filter_settings import FilterSettings
-from config.snapshot_settings import restore_settings, snapshot_settings
+from src.workflow.settings import FilterSettings
+from src.tasks.snapshots import restore_settings, snapshot_settings
 from src.db.tables import news_items
 from src.workflow.filter import filter_items
 from src.news.models import NewsItem
@@ -22,7 +22,6 @@ class KeywordWorkflowTests(LocalStreamingFixture):
     async def test_topic_workflow_filters_metadata_and_never_fetches_body(self):
         settings = FilterSettings(keyword=keyword())
         old = snapshot_settings(self.crawl, settings)
-        old["crawl"]["history_min_content_chars"] = 1
         _, restored = restore_settings(old, self.crawl, FilterSettings())
         self.assertEqual(restored.keyword.groups(), settings.keyword.groups())
         run = await self.create_workflow(settings.keyword.model_dump(mode="json"))

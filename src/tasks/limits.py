@@ -1,4 +1,4 @@
-"""跨进程请求限流和个人任务准入。任务计数以 PostgreSQL 为准。"""
+"""跨进程请求限流和个人任务准入。任务计数以 MySQL 为准。"""
 from datetime import timedelta
 from hashlib import sha256
 
@@ -6,7 +6,7 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy import func, select
 
-from config.api_settings import QueueSettings
+from src.tasks.settings import QueueSettings
 from src.db.database import now
 from src.db.tables import processing_runs as runs, users
 
@@ -63,7 +63,8 @@ async def check_admission(session, owner_id, limits, *, resumed=False):
     """写入后在同一事务内按用户串行核算，超额时连同任务和投递一起回滚。"""
     if owner_id is None or limits is None:
         return
-    await session.execute(select(func.pg_advisory_xact_lock(owner_id.int & ((1 << 63) - 1))))
+    from src.db.mysql import transaction_lock
+    await transaction_lock(session, f'admission:{owner_id}')
     counts = await usage(session, owner_id, limits)
     if not resumed and counts["today"] > counts["daily_limit"]:
         raise LimitExceeded("今日新任务已达上限", (counts["resets_at"] - now()).total_seconds())

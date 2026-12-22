@@ -3,12 +3,12 @@ import asyncio
 from datetime import timedelta
 from uuid import uuid4
 
-from sqlalchemy.dialects.postgresql import insert
+from src.db.mysql import insert
 from yaml import YAMLError
 
-from config.agent_settings import load_agent_settings
-from config.crawl_settings import CrawlSettings
-from config.filter_settings import FilterSystemSettings
+from src.analysis.settings import load_agent_settings
+from src.sources.settings import CrawlSettings
+from src.workflow.settings import FilterSystemSettings
 from src.db.database import now
 from src.db.tables import user_preferences, users
 from src.contracts.schemas import SettingsSource, UserRead, UserSettingsRead
@@ -21,7 +21,7 @@ class SettingsUnavailable(ValueError):
 
 
 LOCATIONS = [
-    {"key": "default_task_type, source_ids, keyword, notification_email", "scope": "user", "storage": "PostgreSQL user_preferences",
+    {"key": "default_task_type, source_ids, keyword, notification_email", "scope": "user", "storage": "MySQL user_preferences",
      "edit_via": "PUT /api/me/preferences；整体替换，null 清除个人覆盖"},
     {"key": "source_catalog, source_enabled, collection_limits", "scope": "server", "storage": "config/crawl.yaml",
      "edit_via": "部署者修改服务端文件或 CRAWL_* 环境变量；用户选择来源不改变目录和授权"},
@@ -29,7 +29,7 @@ LOCATIONS = [
      "edit_via": "部署者设置查询拆分限制和关键词相关性门槛"},
     {"key": "model, agent_limits, prompts", "scope": "server", "storage": "config/agent.yaml, config/prompts/",
      "edit_via": "部署者修改服务端策略；不接受个人设置覆盖预算上限和提示词"},
-    {"key": "analysis_credentials, search_credentials", "scope": "user", "storage": "PostgreSQL user_credentials（加密）",
+    {"key": "analysis_credentials, search_credentials", "scope": "user", "storage": "MySQL user_credentials（加密）",
      "edit_via": "PUT/DELETE /api/me/credentials/{purpose}/{provider}；分析与搜索独立，不回退服务器 Key"},
     {"key": "provider_protocols, allowed_models", "scope": "server", "storage": "config/llm.yaml",
      "edit_via": "部署者维护协议、端点和模型白名单；不存在时采用 llm.example.yaml"},
@@ -112,9 +112,9 @@ def build_user_settings(preferences, owner_id, personal=None):
             login_status=status,
         ))
     origins = {field: "user_preferences" if field in saved else "application_default"
-               for field in ("default_task_type", "source_ids", "keyword", "notification_email")}
+               for field in ("default_task_type", "source_ids", "keyword", "notification_email", "search_provider", "search_enabled", "analysis_provider", "analysis_model")}
     from src.analysis.providers import model_catalog
-    from config.api_settings import RetentionSettings
+    from src.news.settings import RetentionSettings
     agent = load_agent_settings()
     return UserSettingsRead(preferences=preferences, defaults=defaults, effective=effective, origins=origins,
         sources=sources, locations=LOCATIONS, server={

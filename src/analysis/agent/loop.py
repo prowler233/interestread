@@ -33,7 +33,7 @@ def validate_citations(action, evidence):
         for citation in finding.citations:
             source = evidence.get(str(citation.news_item_id))
             if not source or not citation.quote.strip() or not any(citation.quote in t for t in source["texts"]):
-                raise ValueError("引用必须逐字来自实际工具返回的资讯")
+                raise CompletionIssue("引用必须逐字来自实际工具返回的资讯；请使用已返回的原文，不要改写引文或编造来源 ID")
 
 
 def bounded_result(value, max_chars, on_truncate=None):
@@ -64,9 +64,7 @@ class AgentLoop:
         self.settings = store.limits
         self.action_model = tools.action_model()
         self.phased = store.snapshot.get("phase_protocol") == "bounded_v1"
-        # 历史 semantic_v1 只兼容报告输出结构，不启用嵌入模型或向量检索。
-        self.report_output = (store.snapshot.get("presentation_protocol") == "evidence_views_v1"
-                              or bool(store.snapshot.get("semantic_v1")))
+        self.report_output = store.snapshot.get("presentation_protocol") == "evidence_views_v1"
         self.secrets = tuple(s for s in secrets if s)
         self.hooks = hooks if hooks is not None else HookRegistry(timeout=self.settings.get("hook_timeout", 5))
 
@@ -249,6 +247,13 @@ class AgentLoop:
                 payload["progress"].update(close_reason=close_reason,
                     instruction="本轮开始收尾。提交已有发现，并说明尚未执行的补查及收尾原因。")
             if phase == "reflecting" or closing:
+                if phase == "reflecting":
+                    payload["review_output_rules"] = {
+                        "root_fields": ["reflection", "assessments", "open_questions"],
+                        "reflection_fields": ["task_id", "checks"],
+                        "assessment_fields": ["finding_index", "supported", "explanation"],
+                        "instruction": "assessments 和 open_questions 必须放在根对象，assessments 不接受 citations。仅 reflection.checks 接受 citations。无法核对或来源未保留时，条件必须标为 satisfied=false，说明缺口；不要要求当前阶段调用筛选工具。",
+                    }
                 excerpts = self.store.retained_body_excerpt(state)
                 if excerpts:
                     payload["investigation"]["retained_body_excerpts"] = excerpts
@@ -599,9 +604,10 @@ class AgentLoop:
                     status, error = "invalid", "InvalidModelOutput"
                     diagnostic = {"validation_feedback": [{"field": list(e["loc"]), "type": e["type"]}
                         for e in exc.errors(include_input=False, include_context=False)[:8]]}
-                except (ValueError, KeyError, TypeError):
+                except (ValueError, KeyError, TypeError) as exc:
                     status, error = "invalid", "InvalidModelOutput"
-                    diagnostic = {"validation_feedback": "输出结构或引用无效；引用必须逐字出现在已返回的来源原文中"}
+                    from src.llm.adapters import StructuredSubmissionError
+                    diagnostic = {"validation_feedback": str(exc) if isinstance(exc, StructuredSubmissionError) else "输出结构或引用无效；引用必须逐字出现在已返回的来源原文中"}
                 except Exception as exc:
                     policy = classify_error(exc)
                     status = "failed"

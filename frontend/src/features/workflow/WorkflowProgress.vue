@@ -2,7 +2,6 @@
 import { onMounted, onUnmounted, ref } from "vue";
 import type { useWorkflowProgress } from "./workflowProgress";
 import ProgressMeter from "../../shared/ProgressMeter.vue";
-import WorkflowErrorMap from "./WorkflowErrorMap.vue";
 import { computed } from "vue";
 import { settings } from "../../api";
 const sourceNames = computed(() => Object.fromEntries((settings.value?.sources || []).map(s => [s.id, s.name])));
@@ -62,11 +61,6 @@ function elapsed(started: string | null | undefined) {
         >采集 <b>{{ p.collected ?? 0 }}</b></span
       >
       <span v-if="p.duplicate_urls">入队前识别重复链接 <b>{{ p.duplicate_urls }}</b></span>
-      <span v-if="p.inflight_high"
-        >管道在途 In-flight <b>{{ p.inflight ?? 0 }}</b> / 高水位 {{ p.inflight_high }} · 低水位
-        {{ p.inflight_low }}</span
-      >
-      <span v-if="p.inflight_paused">采集已暂停 · 下游继续处理</span>
       <span
         >已筛选 <b>{{ p.filtered ?? 0 }}</b></span
       >
@@ -77,12 +71,7 @@ function elapsed(started: string | null | undefined) {
         >已入库 <b>{{ p.stored }}</b></span
       >
       <span>筛选淘汰 <b>{{ p.filter_excluded_count ?? 0 }}</b> 条</span>
-      <span>处理异常 <b>{{ p.processing_error_count ?? p.filter_failed ?? 0 }}</b></span>
-      <span>整源失败 <b>{{ p.failed_source_count ?? p.failed_sources ?? 0 }}</b></span>
-      <a v-if="p.error_count" :href="'#tasks/run/' + id">错误记录明细 {{ p.error_count }} 条（含来源失败）</a>
     </div>
-    <WorkflowErrorMap v-if="p.error_count" :failures="p.error_preview || []" :stage-counts="p.error_stage_counts"
-      :source-names="sourceNames" historical :detail-href="'#tasks/run/' + id" />
   </section>
 </template>
 

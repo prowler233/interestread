@@ -1,4 +1,4 @@
-"""用户本机非 AI 采集、历史正文、流式筛选入库与 PostgreSQL 报告范围。"""
+"""用户本机非 AI 采集、历史正文、流式筛选入库与 MySQL 报告范围。"""
 import asyncio
 import json
 import os
@@ -10,14 +10,14 @@ from uuid import UUID, uuid4
 import httpx
 from sqlalchemy import func, select, update
 
-from config.crawl_settings import CrawlSettings, NewsNowSettings, PlatformSettings, RAJSettings, RAJSource
+from src.sources.settings import CrawlSettings, NewsNowSettings, PlatformSettings, RAJSettings, RAJSource
 from src.db.database import now
 from src.news.persistence import save_kept_batch
 from src.db.tables import collection_observations, news_items, user_devices
 from src.workflow.filter import FilterOutcome
 from src.news.models import NewsItem
 from src.tasks.runs import begin_run, get_run_record, submit_run
-from src.runtime.worker import execute_run
+from src.tasks.worker import execute_run
 from tests.accounts.test_accounts import AccountDatabaseFixture
 
 
@@ -332,7 +332,7 @@ class KeptBatchWriterTests(AccountDatabaseFixture):
 
 class LocalHttpCollectionUnitTests(unittest.IsolatedAsyncioTestCase):
     async def test_doctor_reads_only_connection_state(self):
-        from src.runtime import local_worker
+        from src.devices import local_worker
         for connected, expected in ((True, "connected"), (False, "disconnected")):
             data = {"daemonRunning": True, "extensionConnected": connected, "profiles": ["private"]}
             with patch.object(local_worker, "_run_opencli", return_value=json.dumps({"ok": True, "data": data})) as cli:
@@ -343,8 +343,8 @@ class LocalHttpCollectionUnitTests(unittest.IsolatedAsyncioTestCase):
 
 
     async def test_newsnow_and_feed_run_on_worker_without_opencli_and_serialization_helpers(self):
-        from config.crawl_settings import NewsNowSource
-        from src.runtime import local_worker as worker
+        from src.sources.settings import NewsNowSource
+        from src.devices import local_worker as worker
         from src.devices.service import _http_collect_descriptor
         settings = CrawlSettings(_env_file=None, newsnow=NewsNowSettings(
             api_url="https://hot.example/api", sources=[NewsNowSource(id="hot", name="热榜")]),
@@ -464,100 +464,25 @@ class StreamingRecoveryTests(LocalStreamingFixture):
         self.assertEqual({row["filter_status"] for row in after}, {"kept"})
 
 
-class PendingMigrationTests(unittest.IsolatedAsyncioTestCase):
-    async def asyncSetUp(self):
-        from sqlalchemy.ext.asyncio import create_async_engine
-        from config.connect_settings import DatabaseSettings
-        from sqlalchemy import text
-        self.text = text
-        self.schema = "test_pending_migration_" + uuid4().hex
-        url = DatabaseSettings().sqlalchemy_url()
-        self.admin = create_async_engine(url)
-        async with self.admin.begin() as connection:
-            await connection.execute(text(f'CREATE SCHEMA "{self.schema}"'))
-        self.engine = create_async_engine(url, connect_args={"options": f"-csearch_path={self.schema}"})
+class PendingConstraintTests(AccountDatabaseFixture):
+    async def test_baseline_constraints_reject_pending_status(self):
+        from sqlalchemy.exc import DatabaseError
+        from src.news.identity import item_identity
 
-    async def asyncTearDown(self):
-        await self.engine.dispose()
-        async with self.admin.begin() as connection:
-            await connection.execute(self.text(f'DROP SCHEMA "{self.schema}" CASCADE'))
-        await self.admin.dispose()
-
-    async def test_pending_rows_are_backed_up_restored_or_removed_and_constraints_reject_pending(self):
-        import json
-        from alembic import command
-        from alembic.config import Config
-        from pathlib import Path
-
-        def upgrade(connection):
-            config = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
-            config.attributes["connection"] = connection
-            command.upgrade(config, "20261215_24")
-            owner = uuid4()
-            run = uuid4()
-            old_run = uuid4()
-            valid_id = uuid4()
-            overwritten_id = uuid4()
-            pending_id = uuid4()
-            connection.execute(self.text(
-                "INSERT INTO users(id,username,password_hash,created_at) VALUES(:id,'migrated','h',now())"),
-                {"id": owner})
-            for run_id, status in ((run, "running"), (old_run, "success")):
-                connection.execute(self.text(
-                    "INSERT INTO processing_runs(id,owner_id,status,execution_version,lease_expires_at,started_at,"
-                    "finished_at,collected_at,config_snapshot,summary,source_results,source_failures) "
-                    "VALUES(:id,:o,:status,1,now(),now(),now(),now(),'{}'::jsonb,'{}'::jsonb,'[]','[]')"),
-                    {"id": run_id, "o": owner, "status": status})
-
-            def add_news(item_id, title, url, status, content):
-                connection.execute(self.text(
-                    "INSERT INTO news_items(id,owner_id,normalized_url,title,url,channel,source_id,source_excerpt,"
-                    "content,version_summary,filter_status,filter_reason,tags,last_run_id,first_seen_at,last_seen_at) "
-                    "VALUES(:id,:o,:url,:title,:url,'feed','wire','',:content,'',:status,'old reason','[]'::jsonb,:run,now(),now())"),
-                    {"id": item_id, "o": owner, "title": title, "url": url, "content": content,
-                     "status": status, "run": run})
-            add_news(valid_id, "Valid", "https://example.org/valid", "kept", "valid body")
-            add_news(overwritten_id, "Overwritten", "https://example.org/overwritten", "pending", "pending body")
-            add_news(pending_id, "Pending only", "https://example.org/pending", "pending", "pending only body")
-            for position, item_id, status in ((1, valid_id, "kept"), (2, overwritten_id, "pending"),
-                                                (3, pending_id, "pending")):
-                connection.execute(self.text(
-                    "INSERT INTO collection_observations(run_id,position,news_item_id,channel,source_id,"
-                    "filter_status,filter_reason,tags) VALUES(:r,:p,:n,'feed','wire',:st,'r','[]'::jsonb)"),
-                    {"r": run, "p": position, "n": item_id, "st": status})
-            connection.execute(self.text(
-                "INSERT INTO collection_observations(run_id,position,news_item_id,channel,source_id,"
-                "filter_status,filter_reason,tags) VALUES(:r,1,:n,'feed','wire','kept','historical ok','[]'::jsonb)"),
-                {"r": old_run, "n": overwritten_id})
-            command.upgrade(config, "head")
-
-        async with self.engine.begin() as connection:
-            await connection.run_sync(upgrade)
-            backups = (await connection.execute(self.text(
-                "SELECT count(*) FROM migration_25_news_items_pending_backup"))).scalar_one()
-            obs_backups = (await connection.execute(self.text(
-                "SELECT count(*) FROM migration_25_collection_observations_pending_backup"))).scalar_one()
-            self.assertEqual(backups, 2)
-            self.assertEqual(obs_backups, 2)
-            statuses = dict((await connection.execute(self.text(
-                "SELECT title, filter_status FROM news_items"))).all())
-            self.assertEqual(statuses.get("Valid"), "kept")
-            self.assertEqual(statuses.get("Overwritten"), "kept")
-            self.assertNotIn("Pending only", statuses)
-            self.assertEqual((await connection.execute(self.text(
-                "SELECT count(*) FROM collection_observations WHERE filter_status='pending'"))).scalar_one(), 0)
-            self.assertEqual((await connection.execute(self.text(
-                "SELECT count(*) FROM collection_observations WHERE run_id IS NOT NULL"))).scalar_one(), 2)
-            # 新约束不再接受 pending 状态。
-            from sqlalchemy.exc import IntegrityError
-            with self.assertRaises(IntegrityError):
-                async with connection.begin_nested():
-                    await connection.execute(self.text(
-                        "UPDATE news_items SET filter_status='pending' WHERE title='Valid'"))
-            with self.assertRaises(IntegrityError):
-                async with connection.begin_nested():
-                    await connection.execute(self.text(
-                        "UPDATE collection_observations SET filter_status='pending'"))
+        owner = UUID((await self.register())["id"])
+        item = NewsItem(channel="feed", source="wire", title="Valid", url="https://example.org/valid",
+                        content="valid body")
+        run = await submit_run(self.sessions, {}, owner_id=owner)
+        await begin_run(self.sessions, run, {})
+        async with self.sessions.begin() as session:
+            await save_kept_batch(session, run, [(1, item, None)], owner_id=owner)
+        with self.assertRaises(DatabaseError):
+            async with self.sessions.begin() as session:
+                await session.execute(update(news_items).where(
+                    news_items.c.id == item_identity(item, owner)).values(filter_status="pending"))
+        with self.assertRaises(DatabaseError):
+            async with self.sessions.begin() as session:
+                await session.execute(update(collection_observations).values(filter_status="pending"))
 
 
 class MetadataEnrichmentTests(LocalStreamingFixture):

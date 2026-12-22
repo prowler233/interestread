@@ -61,6 +61,9 @@ class ContentService:
             row = await find_news_url(store.sessions, str(args.url), owner_id=store.owner_id)
         if row:
             library = NewsItem.model_validate({**row, "source": row["source_id"]})
+            if not args.refresh and not library.content.strip():
+                from src.news.content_cache import hydrate
+                library, = await hydrate([library], store.owner_id)
             if args.refresh or library.content.strip():
                 return library, {str(row["id"])}
 

@@ -1,7 +1,7 @@
 from alembic import context
 from sqlalchemy import create_engine, pool
 
-from config.connect_settings import DatabaseSettings
+from src.db.settings import DatabaseSettings
 from src.db.tables import metadata
 
 
@@ -13,7 +13,7 @@ def migrate(connection):
 
 if context.is_offline_mode():
     context.configure(
-        dialect_name="postgresql", target_metadata=metadata, literal_binds=True,
+        dialect_name="mysql", target_metadata=metadata, literal_binds=True,
         dialect_opts={"paramstyle": "named"},
     )
     with context.begin_transaction():

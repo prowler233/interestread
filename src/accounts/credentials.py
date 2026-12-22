@@ -3,9 +3,9 @@ import json
 from cryptography.fernet import Fernet, InvalidToken
 from pydantic import SecretStr
 from sqlalchemy import delete, select
-from sqlalchemy.dialects.postgresql import insert
-from config.credential_settings import CredentialSettings
-from config.llm_settings import load_llm_settings
+from src.db.mysql import insert
+from src.accounts.credential_settings import CredentialSettings
+from src.llm.settings import load_llm_settings
 from src.db.database import now
 from src.db.tables import user_credentials, users
 from src.contracts.schemas import CredentialRead
@@ -28,7 +28,7 @@ def validate_provider(purpose, provider):
         profile = catalog.providers.get(provider)
         if profile is None or not profile.enabled:
             raise ValueError("服务器未启用此分析服务商")
-    elif provider != catalog.search.provider or not catalog.search.enabled:
+    elif not catalog.search.supports(provider):
         raise ValueError("服务器未启用此搜索服务商")
 
 

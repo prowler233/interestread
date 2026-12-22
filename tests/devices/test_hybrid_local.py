@@ -8,8 +8,8 @@ from uuid import UUID, uuid4
 import httpx
 from sqlalchemy import func, select, update
 
-from config.crawl_settings import CrawlSettings, NewsNowSettings, PlatformSettings, RAJSettings
-from config.crawl_settings import RAJSource
+from src.sources.settings import CrawlSettings, NewsNowSettings, PlatformSettings, RAJSettings
+from src.sources.settings import RAJSource
 from src.db.database import now
 from src.db.tables import device_jobs, user_devices
 from src.sources.page_fetch import (
@@ -27,7 +27,7 @@ ROOT = __import__("pathlib").Path(__file__).resolve().parents[2]
 
 
 def cleanup_keys(namespace):
-    from config.api_settings import QueueSettings
+    from src.tasks.settings import QueueSettings
     from redis import Redis
     client = Redis.from_url(QueueSettings().redis_url.get_secret_value())
     keys = list(client.scan_iter(f"{namespace}:*"))
@@ -116,7 +116,7 @@ class LocalContentUnitTests(unittest.IsolatedAsyncioTestCase):
                         200, headers={"content-type": "text/plain"}, content=b"x" * 100)))
 
     async def test_local_worker_fetch_url_capability_and_execute(self):
-        from src.runtime import local_worker as worker
+        from src.devices import local_worker as worker
         self.assertEqual(await worker.login_states(None, ["fetch_url"]), {"fetch_url": "public"})
         page = {"title": "本地标题", "url": "https://example.org/a", "content": "本机读取的正文" * 3000,
                 "author": "Bob", "source_excerpt": "摘要", "published_at": "2026-01-01"}
@@ -147,7 +147,7 @@ class LocalContentUnitTests(unittest.IsolatedAsyncioTestCase):
                 cleanup_keys(namespace)
 
 
-class LocalWorkerFetchPostgresTests(AccountDatabaseFixture):
+class LocalWorkerFetchDatabaseTests(AccountDatabaseFixture):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         user = await self.register("alice")

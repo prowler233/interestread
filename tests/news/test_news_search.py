@@ -5,8 +5,8 @@ from uuid import UUID
 
 from sqlalchemy import select, update
 
-from config.agent_settings import AgentSettings
-from config.crawl_settings import CrawlSettings
+from src.analysis.settings import AgentSettings
+from src.sources.settings import CrawlSettings
 from src.analysis.agent.models import AgentAction
 from src.llm.client import AISettings
 from src.analysis.store import AnalysisStore
@@ -20,7 +20,7 @@ from src.news.models import NewsItem
 from src.news.library import list_news, search_news_ranked
 from src.tasks.runs import begin_run, require_run, submit_run
 from src.analysis.tools.news_tools import NewsTools, ReadArgs, SearchArgs
-from src.runtime.worker import execute_run
+from src.tasks.worker import execute_run
 from tests.accounts.test_accounts import AccountDatabaseFixture
 from tests.analysis.test_agent_loop import ScriptedModel
 

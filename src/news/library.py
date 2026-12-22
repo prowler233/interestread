@@ -2,13 +2,14 @@
 import logging
 from uuid import UUID
 from datetime import timedelta
-from config.api_settings import RetentionSettings
+from src.news.settings import RetentionSettings
 
 from sqlalchemy import case, cast, delete, false, func, literal, or_, select, true, update, Text
-from sqlalchemy.dialects.postgresql import JSONB
+from src.db.mysql import JSONDocument as JSONB
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db.database import fetch_page, now
+from src.db.mysql import uuid_text
 from src.news.storage import expand_news
 from src.db.tables import collection_observations, news_items, processing_runs
 from src.workflow.filter import FilterOutcome
@@ -98,7 +99,7 @@ async def cleanup_expired_news(sessions, policy=None, batch=500):
         select(run.id).where(run.owner_id.is_not_distinct_from(item.owner_id),
             or_(run.status.in_(["queued", "running", "paused"]),
                 run.summary["sources"].contains(func.jsonb_build_array(
-                    func.jsonb_build_object("news_item_id", item.id.cast(Text)))))).exists(),
+                    func.jsonb_build_object("news_item_id", uuid_text(item.id)))))).exists(),
     ]
     eligible = [age_filter("expired", policy, stamp), item.purged_at.is_(None),
                 or_(item.source_excerpt != "", item.ai_summary.is_not(None)), ~or_(*protected)]
@@ -117,21 +118,24 @@ async def list_news(sessions, *, status, source_id, q, limit, offset, search_fie
                     group_by_category=False, include_tasks=False, run_id=None):
     observations = collection_observations
     historical = func.jsonb_array_elements_text(observations.c.tags).table_valued("tag").render_derived()
-    history_query = select(func.jsonb_agg(func.distinct(historical.c.tag))).select_from(
+    history_query = select(observations.c.news_item_id,
+        func.jsonb_agg(func.distinct(historical.c.tag)).label("history_tags")).select_from(
         observations.join(processing_runs).join(historical, true())).where(
-        observations.c.news_item_id == news_items.c.id, processing_runs.c.owner_id == owner_id,
+        processing_runs.c.owner_id == owner_id,
         observations.c.filter_status == "kept")
     if run_id is not None:
         history_query = history_query.where(observations.c.run_id == run_id)
-    history = history_query.correlate(news_items).scalar_subquery()
+    history_rows = history_query.group_by(observations.c.news_item_id).subquery("observed_tags")
+    history = history_rows.c.history_tags
     tag_values = func.jsonb_array_elements_text(news_items.c.tags.op("||")(
-        func.coalesce(history, cast("[]", JSONB)))).table_valued("tag").render_derived()
-    all_tags = select(func.coalesce(func.jsonb_agg(func.distinct(tag_values.c.tag)), cast("[]", JSONB)))\
+        func.coalesce(history, cast(literal("[]"), JSONB)))).table_valued("tag").render_derived()
+    all_tags = select(func.coalesce(func.jsonb_agg(func.distinct(tag_values.c.tag)), cast(literal("[]"), JSONB)))\
         .select_from(tag_values).correlate(news_items).scalar_subquery().cast(JSONB)
     if run_id is not None:
-        all_tags = func.coalesce(history, cast("[]", JSONB)).cast(JSONB)
+        all_tags = func.coalesce(history, cast(literal("[]"), JSONB)).cast(JSONB)
     library = select(*[column for column in news_items.c if column.name != "tags"],
-                     all_tags.label("tags")).subquery("library_news")
+                     all_tags.label("tags")).select_from(news_items.outerjoin(
+                         history_rows, history_rows.c.news_item_id == news_items.c.id)).subquery("library_news")
     n = library.c
     conditions = [n.owner_id == owner_id, n.filter_status != "pending"]
     if run_id is not None:
@@ -361,16 +365,23 @@ async def search_news_ranked(sessions, *, query, search_field="all", source_id=N
     if published_before is not None:
         conditions.append(news_items.c.published_at <= published_before)
     score = literal(0)
+    scored = False
     for term in terms:
         matches = [(func.lower(news_items.c[field]).contains(term, autoescape=True), FIELD_WEIGHTS[field])
                    for field in fields if field in news_items.c]
         if not matches:
             continue
+        scored = True
         score += case((or_(*(match for match, _ in matches)), 1000), else_=0)
         score += sum(case((match, weight), else_=0) for match, weight in matches)
-    conditions.append(score > 0)
+    ordering = (score.desc(), news_items.c.last_seen_at.desc(), news_items.c.id)
+    if scored:
+        conditions.append(score > 0)
+    else:
+        # A bare bound parameter is treated as an ORDER BY column ordinal by MySQL.
+        ordering = (news_items.c.last_seen_at.desc(), news_items.c.id)
     ranking = select(news_items.c.id, news_items.c.last_seen_at, score.label("relevance")).where(
-        *conditions).order_by(score.desc(), news_items.c.last_seen_at.desc(), news_items.c.id)
+        *conditions).order_by(*ordering)
     async with sessions() as session:
         total = (await session.execute(select(func.count()).select_from(news_items).where(*conditions))).scalar_one()
         # 大偏移只读取排名元数据，完整正文仅为最终选中的至多 limit 条读取。

@@ -7,7 +7,7 @@ from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import delete, insert, select, update
-from sqlalchemy.dialects.postgresql import insert as pg_insert
+from src.db.mysql import insert as pg_insert
 
 from src.db.database import now
 from src.db.tables import account_codes, user_preferences, user_sessions, users
@@ -68,7 +68,7 @@ def token_digest(token):
 
 def initial_preferences():
     """仅在新建账户时预选可用的知乎热榜，后续允许保存空选择。"""
-    from config.crawl_settings import CrawlSettings
+    from src.sources.settings import CrawlSettings
     from yaml import YAMLError
     preferences = neutral_preferences()
     try:
@@ -189,6 +189,14 @@ class InvalidSourceSelection(ValueError):
 
 
 async def save_preferences(sessions, user_id: UUID, preferences: UserPreferencesBody):
+    if bool(preferences.analysis_provider) != bool(preferences.analysis_model):
+        raise ValueError("请选择完整的分析服务和模型")
+    if preferences.analysis_provider:
+        from src.llm.settings import load_llm_settings
+        load_llm_settings().target(preferences.analysis_provider, preferences.analysis_model)
+    if preferences.search_provider is not None:
+        from src.accounts.credentials import validate_provider
+        validate_provider('search', preferences.search_provider)
     selected = {key for key in preferences.source_ids or [] if key.startswith("device-")}
     if selected:
         from src.sources.feeds import directory, usable_keys, device_source, is_platform_capability

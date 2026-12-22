@@ -42,7 +42,8 @@ async def set_registration(sessions, actor, settings, enabled):
     if enabled and not settings.registration_enabled:
         raise ValueError("服务器未允许开放注册")
     async with sessions.begin() as session:
-        await session.execute(select(func.pg_advisory_xact_lock(-2026121320)))
+        from src.db.mysql import transaction_lock
+        await transaction_lock(session, 'registration')
         await audit(session, actor, "registration", "open" if enabled else "close")
         with NamedTemporaryFile(mode="w", dir=REGISTRATION_FILE.parent, delete=False) as file:
             json.dump({"enabled": enabled}, file)

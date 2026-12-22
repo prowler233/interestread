@@ -11,7 +11,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field, model_validator
 
-from config.crawl_settings import CrawlSettings, NewsNowSource, RAJSource, PlatformSource
+from src.sources.settings import CrawlSettings, NewsNowSource, RAJSource, PlatformSource
 from src.tasks.failures import ProcessingError
 from src.contracts.errors import ErrorCode, ErrorInfo, classify_failure, error_info
 from src.workflow.stage import current_stage, DevicePending

@@ -1,0 +1,17 @@
+.git
+.venv
+**/__pycache__
+**/*.pyc
+.env
+.env.*
+.state
+output
+frontend/node_modules
+frontend/dist
+config/*.yaml
+!config/*.example.yaml
+config/registration.json
+config/*.json
+!config/report_policy.json
+*.png
+*.pdf

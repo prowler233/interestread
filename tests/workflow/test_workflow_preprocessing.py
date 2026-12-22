@@ -5,8 +5,8 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import select
 
-from config.filter_settings import FilterSettings
-from config.snapshot_settings import restore_settings, snapshot_settings
+from src.workflow.settings import FilterSettings
+from src.tasks.snapshots import restore_settings, snapshot_settings
 from src.db.tables import news_items
 from src.workflow.filter import filter_items
 from src.news.models import NewsItem
@@ -57,13 +57,11 @@ class WorkflowPreprocessStreamingTests(LocalStreamingFixture):
         self.assertEqual(self.fetch_url_calls, [])
         self.assertEqual(record["summary"]["filter_excluded_count"], 2)
 
-    def test_snapshot_with_retired_simhash_settings_still_restores(self):
+    def test_snapshot_with_retired_simhash_settings_is_rejected(self):
         old = snapshot_settings(self.crawl, FilterSettings())
         old["filter"].update(simhash_max_distance=3, simhash_window_days=30, simhash_recent_limit=2000)
-        _, restored = restore_settings(old, self.crawl, FilterSettings())
-        self.assertNotIn("simhash_max_distance", restored.model_dump())
-        self.assertNotIn("simhash_window_days", restored.model_dump())
-        self.assertNotIn("simhash_recent_limit", restored.model_dump())
+        with self.assertRaises(ValueError):
+            restore_settings(old, self.crawl, FilterSettings())
 
     async def test_streaming_basic_filter_storage_without_fingerprint(self):
         run = await self.create_workflow({"include": ["独立游戏 -> 游戏"], "exclude": []})

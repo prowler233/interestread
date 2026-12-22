@@ -5,32 +5,17 @@ from hashlib import sha256
 from html import escape
 from datetime import timezone, timedelta
 import json
+from src.reports.source_labels import platform_label
 from sqlalchemy import select
 from src.db.tables import processing_runs
 
 
 def version(snapshot):
-    if not snapshot.get("semantic"):
-        if "analysis" in snapshot:
-            a = snapshot["analysis"]
-            scope = ["agent-direct-v1", a.get("question"), a.get("investigation_scope"), a.get("collection")]
-        else:
-            scope = ["workflow-keyword-v1", snapshot.get("filter"), snapshot.get("crawl")]
-        return sha256(json.dumps(scope, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
-    semantic = snapshot.get("semantic") or {}
-    suffix = f"{semantic.get('model_version', 'hybrid-v1')}:{semantic.get('dense_weight', 0.6)}:" \
-             f"{semantic.get('sparse_weight', 0.4)}:{semantic.get('default_threshold', 0.48)}"
     if "analysis" in snapshot:
-        a = snapshot["analysis"]
-        scope = [
-            "agent-hybrid-" + suffix,
-            a.get("question"),
-            a.get("collection"),
-            a.get("semantic_v1"),
-            a.get("news_search_protocol"),
-        ]
+        analysis = snapshot["analysis"]
+        scope = ["agent-direct-v1", analysis.get("question"), analysis.get("investigation_scope"), analysis.get("collection")]
     else:
-        scope = ["workflow-hybrid-" + suffix, snapshot.get("filter"), snapshot.get("crawl")]
+        scope = ["workflow-keyword-v1", snapshot.get("filter"), snapshot.get("crawl")]
     return sha256(json.dumps(scope, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
@@ -74,7 +59,7 @@ async def history(sessions, run):
 
 def overview(run, items, topics, previous, citations=None):
     ids = set(items)
-    sources = Counter(items.values())
+    sources = Counter(platform_label(source) for source in items.values())
     seen = set().union(*(values for _, values in previous))
     cards = [("收录资讯数", len(ids)), ("新增资讯数", len(ids - seen))]
     if citations is not None:

@@ -6,7 +6,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import update
 
-from config.agent_settings import AgentSettings
+from src.analysis.settings import AgentSettings
 from src.analysis.agent.models import AgentAction, AnalysisResult, CompletionIssue
 from src.analysis.store import AnalysisStore
 from src.db.tables import analysis_sessions
@@ -16,7 +16,7 @@ from src.reports.render import render_analysis_report
 from src.tasks.runs import begin_run, submit_run
 from src.analysis.service import analysis_result
 from src.llm.client import AISettings
-from src.runtime.worker import execute_run
+from src.tasks.worker import execute_run
 from src.reports.conclusion import brief_rows, validate_brief_summary
 from tests.analysis.test_agent_loop import ScriptedModel
 from tests.accounts.test_accounts import AccountDatabaseFixture
@@ -110,7 +110,7 @@ class ReportAPITests(AccountDatabaseFixture):
             AgentAction(final={"summary": summary, "findings": [], "limitations": ["证据不足"]}))
         run = await submit_run(self.sessions, snapshot, owner_id=owner)
         from src.telemetry.tracing import trace_headers, trace_id
-        from src.runtime.worker import dispatch_one
+        from src.tasks.worker import dispatch_one
         headers = {}
 
         async def publish(run_id):
@@ -251,13 +251,11 @@ class ReportAPITests(AccountDatabaseFixture):
         def check_downgrade(sync):
             config = Config("alembic.ini")
             config.attributes["connection"] = sync
-            # 本迁移测试专门验证较早版本的数据保护，先在隔离夹具中清除后来新增的邮箱。
-            sync.exec_driver_sql("UPDATE users SET recovery_email=NULL")
             command.stamp(config, "head")
-            with self.assertRaisesRegex(RuntimeError, "存在报告复核记录"):
+            with self.assertRaisesRegex(RuntimeError, "数据库包含业务数据"):
                 # 预期中的降级失败也要回滚先前已执行的迁移，后续接口继续使用最新结构。
                 with sync.begin_nested():
-                    command.downgrade(config, "20261204_16")
+                    command.downgrade(config, "base")
         async with self.engine.begin() as connection:
             await connection.run_sync(check_downgrade)
         pending = await submit_run(self.sessions, snapshot, owner_id=owner)

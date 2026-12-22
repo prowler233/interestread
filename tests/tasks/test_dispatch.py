@@ -1,4 +1,4 @@
-"""在隔离 PostgreSQL 模式和随机 Redis 队列中验证可靠投递策略。"""
+"""在隔离 MySQL 模式和随机 Redis 队列中验证可靠投递策略。"""
 import asyncio
 import unittest
 from datetime import timedelta
@@ -11,28 +11,27 @@ from alembic.config import Config
 from pydantic import ValidationError
 from redis.asyncio import Redis
 from sqlalchemy import create_engine, delete, select, text, update
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from src.db.mysql import async_sessionmaker, create_async_engine
 
-from config.api_settings import QueueSettings
-from config.connect_settings import DatabaseSettings
+from src.tasks.settings import QueueSettings
+from src.db.settings import DatabaseSettings
 from src.db.database import ExecutionLost, guard, now
 from src.analysis.store import AnalysisStore
 from src.db.tables import metadata, processing_runs, processing_errors, task_outbox
 from src.tasks.dispatch import DispatchAdmission, DispatchDecision
 from src.tasks.runs import begin_run, cancel_run, heartbeat, pause_run, reconcile_runs, resume_run, submit_run
-from src.runtime.worker import dispatch_one, execute_run
+from src.tasks.worker import dispatch_one, execute_run
 
 
 class DispatchSettingsTests(unittest.TestCase):
     def test_invalid_thresholds(self):
-        for values in ({"queue_low_watermark": 10, "queue_high_watermark": 10},
-                       {"redispatch_seconds": 60, "redispatch_max_seconds": 30},
+        for values in ({"redispatch_seconds": 60, "redispatch_max_seconds": 30},
                        {"max_dispatch_attempts": 0}, {"dispatch_rate_per_second": 0}):
             with self.assertRaises(ValidationError):
                 QueueSettings(**values)
 
 
-class DispatchPostgresTests(unittest.IsolatedAsyncioTestCase):
+class DispatchDatabaseTests(unittest.IsolatedAsyncioTestCase):
     async def test_deferred_error_keeps_original_time_and_only_five_fields(self):
         from opentelemetry.sdk.trace import TracerProvider
         from src.telemetry.tracing import RunIds, span, current_span_id
@@ -53,22 +52,26 @@ class DispatchPostgresTests(unittest.IsolatedAsyncioTestCase):
                 errors, failed = await recorder.summarize()
         self.assertFalse(failed)
         self.assertEqual(len(errors), 1)
-        self.assertEqual(errors[0].reason, error.reason)
+        from src.contracts.errors import ErrorCode
+        self.assertEqual(errors[0].stage, "fetch")
+        self.assertEqual(errors[0].error_code, ErrorCode.TIMEOUT)
         self.assertNotIn(error.reason, str(logs.output))
         self.assertIn(sid, str(logs.output))
         async with self.sessions() as session:
             row = (await session.execute(select(processing_errors).where(
                 processing_errors.c.run_id == run_id))).mappings().one()
-        self.assertEqual(set(row), {"run_id", "stage", "error_type", "reason", "occurred_at"})
+        self.assertEqual(set(row), {"id", "run_id", "stage", "source_id", "attempts",
+                                    "error_count", "trace_id", "error_code", "occurred_at"})
+        self.assertEqual(row["stage"], "fetch")
+        self.assertEqual(row["error_code"], ErrorCode.TIMEOUT)
         self.assertLessEqual(row["occurred_at"], before_retry)
 
     async def asyncSetUp(self):
         self.schema = "test_dispatch_" + uuid4().hex
         self.admin = create_async_engine(DatabaseSettings().sqlalchemy_url())
         async with self.admin.begin() as connection:
-            await connection.execute(text(f'CREATE SCHEMA "{self.schema}"'))
-        self.engine = create_async_engine(DatabaseSettings().sqlalchemy_url(),
-            connect_args={"options": f"-csearch_path={self.schema}"})
+            await connection.execute(text(f'CREATE DATABASE `{self.schema}` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs'))
+        self.engine = create_async_engine(DatabaseSettings().sqlalchemy_url().set(database=self.schema))
         self.sessions = async_sessionmaker(self.engine)
         async with self.engine.begin() as connection:
             await connection.run_sync(metadata.create_all)
@@ -79,7 +82,7 @@ class DispatchPostgresTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.engine.dispose()
         async with self.admin.begin() as connection:
-            await connection.execute(text(f'DROP SCHEMA "{self.schema}" CASCADE'))
+            await connection.execute(text(f'DROP DATABASE `{self.schema}`'))
         await self.admin.dispose()
 
     async def publish(self, run_id):
@@ -181,10 +184,10 @@ class DispatchPostgresTests(unittest.IsolatedAsyncioTestCase):
             await reconcile_runs(self.sessions, self.settings)
             raise ValueError("旧执行者延迟报错")
 
-        with patch("src.runtime.worker.run_pipeline", delayed_error):
+        with patch("src.tasks.worker.run_pipeline", delayed_error):
             await execute_run(run_id, session_factory=self.sessions)
         self.assertEqual((await self.run_row(run_id))["status"], "queued")
-        with patch("src.runtime.worker.run_pipeline", side_effect=ValueError):
+        with patch("src.tasks.worker.run_pipeline", side_effect=ValueError):
             await execute_run(run_id, session_factory=self.sessions)
         self.assertEqual((await self.run_row(run_id))["status"], "failed")
 
@@ -194,14 +197,14 @@ class DispatchPostgresTests(unittest.IsolatedAsyncioTestCase):
         async def broken(run_id):
             raise ConnectionError("不能保存含凭据的异常详情")
         for attempt, delay in enumerate((5, 10, 12), start=1):
-            with patch("src.runtime.worker.now", return_value=stamp):
+            with patch("src.tasks.worker.now", return_value=stamp):
                 self.assertTrue(await dispatch_one(self.sessions,
                     broken if attempt == 2 else self.publish, settings=self.settings))
             row = await self.outbox(run_id)
             self.assertEqual(row["dispatch_count"], attempt)
             self.assertEqual(row["dispatch_attempts"], attempt)
             self.assertEqual(row["available_at"], stamp + timedelta(seconds=delay))
-            self.assertEqual(row["last_error"], "ConnectionError" if attempt == 2 else None)
+            self.assertEqual(row["delivery_failed"], attempt == 2)
             self.assertFalse(await dispatch_one(self.sessions, self.publish, settings=self.settings))
             stamp = row["available_at"]
         # 最后一次发送仍有完整领取窗口，耗尽后巡检使旧消息无法执行。
@@ -223,18 +226,18 @@ class DispatchPostgresTests(unittest.IsolatedAsyncioTestCase):
                 pending_since=now() - timedelta(seconds=61), available_at=now() + timedelta(hours=1)))
         self.assertEqual((await reconcile_runs(self.sessions, self.settings)).failed, 1)
         self.assertEqual((await reconcile_runs(self.sessions, self.settings)).failed, 0)
-        async with self.sessions() as session:
-            errors = (await session.execute(select(processing_errors).where(
-                processing_errors.c.run_id == run_id))).mappings().all()
-        self.assertEqual([row["error_type"] for row in errors], ["PendingTimeout"])
+        from src.tasks.failures import errors_for
+        errors = await errors_for(self.sessions, run_id)
+        self.assertEqual([row.stage for row in errors], ["dispatch_policy"])
+        self.assertEqual([row.attempts for row in errors], [0])
         self.assertIsNone((await begin_run(self.sessions, run_id, {}))[0])
         self.assertEqual(self.sent, [])
 
-    async def test_backpressure_preserves_attempts_but_not_wait_deadline(self):
+    async def test_rate_limit_preserves_attempts_but_not_wait_deadline(self):
         run_id = await submit_run(self.sessions, {})
         class Paused:
             async def acquire(self):
-                return DispatchDecision(allowed=False, reason="backpressure", queue_depth=1000)
+                return DispatchDecision(allowed=False, reason="rate_limited", queue_depth=1000)
         self.assertFalse(await dispatch_one(self.sessions, self.publish,
             settings=self.settings, admission=Paused()))
         self.assertEqual((await self.outbox(run_id))["dispatch_attempts"], 0)
@@ -293,7 +296,7 @@ class DispatchPostgresTests(unittest.IsolatedAsyncioTestCase):
                 dispatch_attempts=3, dispatch_count=3))
         self.assertEqual((await reconcile_runs(self.sessions, self.settings)).failed, 1)
         state = await store.state()
-        self.assertEqual((state["status"], state["termination_reason"]), ("failed", "DispatchAttemptsExhausted"))
+        self.assertEqual((state["status"], state["termination_reason"]), ("failed", "dispatch_exhausted"))
         await resume_run(self.sessions, run_id)
         version, _ = await begin_run(self.sessions, run_id, {})
         resumed = AnalysisStore(self.sessions, run_id, version, snapshot)
@@ -302,51 +305,10 @@ class DispatchPostgresTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["resume_count"], 1)
         self.assertEqual(state["deadline_at"], original["deadline_at"])
 
-    async def test_migration_preserves_wait_and_dispatch_history(self):
-        def migrate():
-            schema = "test_dispatch_migration_" + uuid4().hex
-            engine = create_engine(DatabaseSettings().sqlalchemy_url())
-            try:
-                with engine.begin() as connection:
-                    connection.execute(text(f'CREATE SCHEMA "{schema}"'))
-                    connection.execute(text(f'SET LOCAL search_path TO "{schema}"'))
-                    root = Path(__file__).resolve().parents[2]
-                    config = Config(str(root / "alembic.ini"))
-                    config.set_main_option("script_location", str(root / "migrations"))
-                    config.attributes["connection"] = connection
-                    command.upgrade(config, "20261129_10")
-                    run_id = uuid4()
-                    stamp = now() - timedelta(minutes=5)
-                    connection.execute(text("INSERT INTO processing_runs "
-                        "(id, status, execution_version, lease_expires_at, started_at, config_snapshot, summary) "
-                        "VALUES (:id, 'queued', 0, :stamp, :stamp, '{}', '{}')"), {"id": run_id, "stamp": stamp})
-                    connection.execute(text("INSERT INTO task_outbox (run_id, available_at, dispatch_count) "
-                        "VALUES (:id, :stamp, 2)"), {"id": run_id, "stamp": stamp})
-                    connection.execute(text("INSERT INTO processing_errors "
-                        "(id, run_id, occurred_at, stage, error_type, reason, item_positions, attempts, key) "
-                        "VALUES (:err, :id, :stamp, 'run', 'TimeoutError', '等待超时', '[]', 2, 'worker_start')"),
-                        {"err": uuid4(), "id": run_id, "stamp": stamp})
-                    command.upgrade(config, "head")
-                    failure = connection.execute(text("SELECT * FROM processing_errors")).mappings().one()
-                    self.assertEqual(dict(failure), {"run_id": run_id, "stage": "worker_start",
-                        "error_type": "TimeoutError", "reason": "等待超时", "occurred_at": stamp})
-                    row = connection.execute(text("SELECT pending_since, dispatch_attempts, dispatch_count "
-                        "FROM task_outbox")).one()
-                    self.assertEqual(tuple(row), (stamp, 2, 2))
-                    command.downgrade(config, "20261129_10")
-                    command.upgrade(config, "head")
-                    self.assertEqual(connection.execute(text("SELECT * FROM processing_errors")).mappings().one(), failure)
-                    self.assertEqual(connection.execute(text("SELECT dispatch_attempts FROM task_outbox")).scalar_one(), 2)
-                    connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
-            finally:
-                engine.dispose()
-        await asyncio.to_thread(migrate)
-
-
 class DispatchRedisTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.settings = QueueSettings(queue_name="test_dispatch_" + uuid4().hex,
-            dispatch_rate_per_second=10, queue_high_watermark=4, queue_low_watermark=1)
+            dispatch_rate_per_second=10)
         self.redis = Redis.from_url(self.settings.redis_url.get_secret_value(),
             socket_timeout=2, socket_connect_timeout=2)
         self.admission = DispatchAdmission(self.redis, self.settings)
@@ -363,18 +325,12 @@ class DispatchRedisTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(0.12)
         self.assertTrue((await other.acquire()).allowed)
 
-    async def test_priority_queue_hysteresis_and_recovery(self):
-        queue, priority = self.admission.keys[2:4]
+    async def test_queue_depth_includes_priority_queues(self):
+        queue, priority = self.admission.keys[1:3]
         await self.redis.rpush(queue, "1", "2")
         await self.redis.rpush(priority, "3", "4")
         decision = await self.admission.acquire()
-        self.assertEqual((decision.allowed, decision.reason, decision.queue_depth), (False, "backpressure", 4))
-        await self.redis.lpop(queue)
-        await self.redis.lpop(priority)
-        self.assertEqual((await self.admission.acquire()).reason, "backpressure")
-        await self.redis.lpop(priority)
-        self.assertTrue((await self.admission.acquire()).allowed)
-        self.assertFalse(await self.redis.exists(self.admission.keys[0]))
+        self.assertEqual((decision.allowed, decision.reason, decision.queue_depth), (True, "ready", 4))
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ from hashlib import sha256
 from functools import lru_cache
 
 from redis import Redis, RedisError
-from config.api_settings import QueueSettings
+from src.tasks.settings import QueueSettings
 from src.news.identity import normalize_url
 
 
@@ -121,7 +121,7 @@ class UserContentCache:
 
 async def cache_bodies(items, owner):
     """入库前仅缓存正文，覆盖不经过网页补取的 Feed / 平台正文。"""
-    from config.crawl_settings import CrawlSettings
+    from src.sources.settings import CrawlSettings
     items = [item for item in items if item.content.strip()]
     if not items:
         return

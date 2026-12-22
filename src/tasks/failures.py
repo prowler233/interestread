@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 from pydantic import BaseModel, Field, computed_field
 from src.contracts.errors import ErrorCode, ErrorInfo, classify_failure, error_info
 from sqlalchemy import func, select
-from sqlalchemy.dialects.postgresql import insert
+from src.db.mysql import insert
 
 from src.db.database import ExecutionLost, fetch_page, guard, now
 from src.db.tables import processing_errors

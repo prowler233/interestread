@@ -12,8 +12,8 @@ from alembic import command
 from alembic.config import Config
 from sqlalchemy import func, select, text, update
 
-from config.crawl_settings import CrawlSettings, NewsNowSettings, PlatformSettings, PlatformSource, RAJSettings, RAJSource
-from config.agent_settings import AgentSettings
+from src.sources.settings import CrawlSettings, NewsNowSettings, PlatformSettings, PlatformSource, RAJSettings, RAJSource
+from src.analysis.settings import AgentSettings
 from src.analysis.agent.models import AgentAction
 from src.analysis.agent.hooks import HookRegistry
 from src.llm.client import AISettings
@@ -29,7 +29,7 @@ from src.sources.collection import SupplementaryCollection
 from src.news.library import NewsNotFound
 from src.tasks.runs import begin_run, get_run_execution, require_run, submit_run
 from src.analysis.tools.news_tools import HistoryArgs, NewsArgs, NewsTools, ReadArgs, SearchArgs, SourcesArgs
-from src.runtime.worker import execute_run
+from src.tasks.worker import execute_run
 from tests.accounts.test_accounts import AccountDatabaseFixture
 from tests.analysis.test_agent_loop import ScriptedModel
 
@@ -131,7 +131,7 @@ class MultiUserTests(AccountDatabaseFixture):
         # Workflow 的个人选择不缩小 Agent 的调查目录，也不能授权服务器私有平台。
         await self.client.put("/api/me/preferences", json={**body, "default_task_type": "agent"}, headers=self.ah)
         analysis = {"question": "Nova?", "collection": self.crawl.model_dump(mode="json")}
-        with patch("config.agent_settings.load_agent_snapshot", return_value=analysis):
+        with patch("src.analysis.settings.load_agent_snapshot", return_value=analysis):
             agent = await self.new_run(question="Nova?")
         agent_snapshot = (await get_run_execution(self.sessions, agent))["config_snapshot"]
         self.assertEqual(agent_snapshot["execution"]["resolved_mode"], "agent")
@@ -140,8 +140,8 @@ class MultiUserTests(AccountDatabaseFixture):
         self.assertEqual((await self.client.post("/api/runs", json={}, headers=self.ah)).status_code, 422)
 
     async def investigation(self,owner,news_id):
-        from tests.analysis.test_agent_loop import AgentPostgresTests
-        snapshot = AgentPostgresTests().snapshot()
+        from tests.analysis.test_agent_loop import AgentDatabaseTests
+        snapshot = AgentDatabaseTests().snapshot()
         run = await submit_run(self.sessions,snapshot,owner_id=owner)
         model = ScriptedModel(AgentAction(tool_calls=[{"name":"read_news","arguments":{"news_item_id":str(news_id)}}]),
             AgentAction(final={"summary":"Nova","findings":[{"text":"Recall",
@@ -274,5 +274,5 @@ class MultiUserTests(AccountDatabaseFixture):
                 sync.exec_driver_sql("UPDATE users SET recovery_email=NULL")
                 command.stamp(config, "head")
                 with self.assertRaisesRegex(RuntimeError, "个人业务数据"):
-                    command.downgrade(config, "20261201_13")
+                    command.downgrade(config, "base")
             await connection.run_sync(downgrade)

@@ -140,7 +140,7 @@ class DevicePairingTests(AccountDatabaseFixture):
 
 class LocalCredentialTests(TestCase):
     def test_identity_is_persistent_and_credential_file_is_private(self):
-        from src.runtime import local_worker
+        from src.devices import local_worker
         with TemporaryDirectory() as root:
             path = Path(root) / "config" / "device.json"
             identity = local_worker.load_device_identity(path)

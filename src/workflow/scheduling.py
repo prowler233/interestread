@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from math import ceil
 from typing import Any
 
-from config.filter_settings import FilterSettings
+from src.workflow.settings import FilterSettings
 
 INFLIGHT_STAGES = (
     "waiting_parse", "parsing", "waiting_store", "storing",
@@ -285,18 +285,18 @@ POLLING_CACHE_TTL = 3600
 
 def _cache_key(run_id: str, source_id: str, keyword: str) -> str:
     import hashlib
-    from config.api_settings import QueueSettings
+    from src.tasks.settings import QueueSettings
     digest = hashlib.sha256(f"{source_id}\x1f{keyword}".encode()).hexdigest()
     return f"{QueueSettings().queue_name}:polling:{run_id}:{digest}"
 
 
 async def save_keyword_results(run_id: str | None, source_id: str, keyword: str, items) -> bool:
-    """不支持分页的来源首轮一次性取回的 15 条临时缓存；不落 PostgreSQL。"""
+    """不支持分页的来源首轮一次性取回的 15 条临时缓存；不落 MySQL。"""
     if not run_id:
         return False
     import json
     from redis.asyncio import Redis
-    from config.api_settings import QueueSettings
+    from src.tasks.settings import QueueSettings
     client = Redis.from_url(QueueSettings().redis_url.get_secret_value(), decode_responses=True,
                             socket_timeout=5, socket_connect_timeout=5)
     try:
@@ -314,7 +314,7 @@ async def load_cached_keyword_results(run_id: str | None, source_id: str, keywor
         return None
     import json
     from redis.asyncio import Redis
-    from config.api_settings import QueueSettings
+    from src.tasks.settings import QueueSettings
     client = Redis.from_url(QueueSettings().redis_url.get_secret_value(), decode_responses=True,
                             socket_timeout=5, socket_connect_timeout=5)
     try:
@@ -328,7 +328,7 @@ async def clear_cached_keyword_results(run_id: str | None, source_id: str, keywo
     if not run_id:
         return
     from redis.asyncio import Redis
-    from config.api_settings import QueueSettings
+    from src.tasks.settings import QueueSettings
     client = Redis.from_url(QueueSettings().redis_url.get_secret_value(), decode_responses=True,
                             socket_timeout=5, socket_connect_timeout=5)
     try:

@@ -12,8 +12,8 @@ import httpx
 from pydantic import HttpUrl, SecretStr, ValidationError
 from sqlalchemy import select, update
 
-from config.agent_settings import AgentSettings, load_agent_snapshot
-from config.crawl_settings import CrawlSettings, RAJSettings, RAJSource
+from src.analysis.settings import AgentSettings, load_agent_snapshot
+from src.sources.settings import CrawlSettings, RAJSettings, RAJSource
 from src.analysis.agent.hooks import HookRegistry
 from src.analysis.agent.models import AgentAction, ToolExecutionContext
 from src.llm.client import AISettings, ServerAISettings
@@ -29,7 +29,7 @@ from src.tasks.runs import begin_run, require_run, resume_run, submit_run
 from src.news.web_search import ProviderWebSearch
 from src.news.content import ContentService, ContentFetchArgs
 from src.analysis.tools.web_tools import WebSearchArgs, WebTools
-from src.runtime.worker import execute_run
+from src.tasks.worker import execute_run
 from tests.accounts.test_accounts import AccountDatabaseFixture
 from tests.analysis.test_agent_loop import ScriptedModel
 
@@ -39,7 +39,7 @@ class WebSearchUnitTests(unittest.IsolatedAsyncioTestCase):
     def test_server_snapshot_never_infers_personal_search_from_global_key(self):
         for provider in ("deepseek", "zhipu"):
             settings = AgentSettings(_env_file=None, ai=ServerAISettings(provider=provider, models=["fixture"]))
-            with patch("config.agent_settings.load_agent_settings", return_value=settings), \
+            with patch("src.analysis.settings.load_agent_settings", return_value=settings), \
                  patch.dict(os.environ, {"FILTER_AI__API_KEY": "fixture-web-key"}), \
                  patch.object(AgentSettings, "read_prompts", return_value=("fixture", {})), \
                  patch.object(CrawlSettings, "load", return_value=CrawlSettings(_env_file=None)):
@@ -71,7 +71,7 @@ class WebSearchUnitTests(unittest.IsolatedAsyncioTestCase):
             cache.assert_not_called()
 
 
-class WebSearchPostgresTests(AccountDatabaseFixture):
+class WebSearchDatabaseTests(AccountDatabaseFixture):
     async def asyncSetUp(self):
         await super().asyncSetUp()
         self.owner = UUID((await self.register())["id"])
@@ -203,7 +203,9 @@ class WebSearchPostgresTests(AccountDatabaseFixture):
             await check(full, full.content)
         await check(empty, "Redis body")
         await cache.clear()
-        await check(empty, "Redis body")
+        with self.assertRaisesRegex(ValueError, "公开网页读取能力"):
+            await service.fetch(ContentFetchArgs(news_item_id=item_identity(empty, self.owner)),
+                ToolExecutionContext(idempotency_key=str(uuid4()), tool_call_id=uuid4()))
 
     async def test_content_url_fallback_reuse_and_user_isolation(self):
         store = await self.content_store()
@@ -311,4 +313,5 @@ class WebSearchPostgresTests(AccountDatabaseFixture):
         async with self.sessions() as session:
             blocked = (await session.execute(select(analysis_tool_calls).join(analysis_sessions).where(
                 analysis_sessions.c.run_id == run, analysis_tool_calls.c.name == "web_search"))).mappings().one()
-        self.assertEqual(blocked["error_type"], "ValueError")
+        self.assertEqual(blocked["status"], "failed")
+        self.assertEqual(blocked["result"]["error"], "tool_failed")

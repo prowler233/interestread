@@ -63,7 +63,9 @@ def validate_action(state, action):
         raise CompletionIssue("已交付候选尚未筛完，先提交相关性取舍，不得直接提交分析、复核或跳过筛选。")
     citations = [citation for analysis in analyses for finding in analysis.findings for citation in finding.citations]
     if action.reflection:
-        citations.extend(citation for check in action.reflection.checks for citation in check.citations)
+        # 否决条件可引用已跳过来源解释缺陷；不能据此通过条件或形成最终发现。
+        # 所有复核引文仍由 PlanManager 校验存在性和逐字原文。
+        citations.extend(citation for check in action.reflection.checks if check.satisfied for citation in check.citations)
     if progress(evidence)["defer"] and any(not analysis.limitations for analysis in analyses):
         raise CompletionIssue("仍有待定候选未纳入证据，提交分析时须在 limitations 说明这一范围限制。")
     if any(evidence.get(str(citation.news_item_id), {}).get("screening", {}).get("status") != "keep"

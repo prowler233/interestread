@@ -9,8 +9,8 @@ import hashlib
 from datetime import datetime
 from uuid import UUID
 
-from sqlalchemy import case, cast, func, select, update
-from sqlalchemy.dialects.postgresql import JSONB, insert as pg_insert
+from sqlalchemy import case, cast, func, select, update, literal
+from src.db.mysql import JSONDocument as JSONB, insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db.database import ExecutionLost, guard, now
@@ -41,6 +41,7 @@ def _news_values(item, item_id, owner_id, run_id, stamp, *, status, reason, tags
         "filter_status": status, "filter_reason": reason,
         "tags": tags, "ai_summary": summary, "last_run_id": run_id,
         "first_seen_at": observed, "last_seen_at": observed,
+        "purged_at": None,
     }
 
 
@@ -102,7 +103,7 @@ async def _upsert_news_items(session: AsyncSession, identities) -> None:
             preserved = func.jsonb_strip_nulls(func.jsonb_build_object(*[
                 value for key in PRESERVED_DETAILS for value in
                 (key, func.coalesce(func.nullif(incoming[key].astext, ""), column[key].astext))]))
-            incoming = incoming.op("||")(preserved)
+            incoming = func.json_merge_patch(incoming, preserved)
         if name in _PRESERVE_NONEMPTY:
             incoming = func.coalesce(
                 func.nullif(func.btrim(incoming), "")
@@ -128,7 +129,7 @@ async def _upsert_news_items(session: AsyncSession, identities) -> None:
 
 def _union_tags(existing, incoming):
     values = func.jsonb_array_elements_text(existing.op("||")(incoming)).table_valued("tag").render_derived()
-    return select(func.coalesce(func.jsonb_agg(func.distinct(values.c.tag)), cast("[]", JSONB))).select_from(values).scalar_subquery()
+    return select(func.coalesce(func.jsonb_agg(func.distinct(values.c.tag)), cast(literal("[]"), JSONB))).select_from(values).scalar_subquery()
 
 
 async def _upsert_observations(session: AsyncSession, observations) -> None:
@@ -251,3 +252,5 @@ async def finish_streamed_run(sessions, run_id, version, result):
             raise ExecutionLost("该批次已提交，禁止覆盖原结果")
         await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
             status=result.status, finished_at=now(), summary=business_record(result.summary, trace_id(run_id))))
+        from src.notifications.service import queue_terminal_notification
+        await queue_terminal_notification(session, run_id)

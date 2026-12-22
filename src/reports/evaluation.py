@@ -6,7 +6,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert
+from src.db.mysql import insert
 
 from src.db.database import now
 from src.db.tables import processing_runs, report_reviews

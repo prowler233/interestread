@@ -6,6 +6,11 @@ export const protocolLabel = (protocol: string) => ({
   gemini: "Gemini GenerateContent",
   cohere: "Cohere Chat",
   deepseek_search: "DeepSeek 搜索",
+  tavily_search: "Tavily 搜索",
+  exa_search: "Exa 搜索",
+  brave_search: "Brave Search",
+  serper_search: "Serper（Google）",
+  bocha_search: "博查搜索",
 })[protocol] || protocol;
 
 // Compatibility examples link to official documentation; available choices still come from the server catalog.

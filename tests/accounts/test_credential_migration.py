@@ -10,7 +10,7 @@ from cryptography.fernet import Fernet
 from dotenv import dotenv_values
 from sqlalchemy import select
 
-from config.agent_settings import AgentSettings
+from src.analysis.settings import AgentSettings
 from src.llm.client import ServerAISettings
 from src.db.database import now
 from src.db.tables import user_credentials

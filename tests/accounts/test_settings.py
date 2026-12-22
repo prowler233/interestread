@@ -7,9 +7,9 @@ from uuid import UUID, uuid4
 from pydantic import SecretStr
 from sqlalchemy import func, select
 
-from config.agent_settings import AgentSettings
-from config.crawl_settings import CrawlSettings, NewsNowSettings, PlatformSettings, PlatformSource, RAJSettings, RAJSource
-from config.filter_settings import FilterSystemSettings, KeywordSettings
+from src.analysis.settings import AgentSettings
+from src.sources.settings import CrawlSettings, NewsNowSettings, PlatformSettings, PlatformSource, RAJSettings, RAJSource
+from src.workflow.settings import FilterSystemSettings, KeywordSettings
 from src.llm.client import ServerAISettings
 from src.db.tables import user_preferences, users
 from src.contracts.schemas import AccountCredentials, RunCreate, UserPreferencesBody

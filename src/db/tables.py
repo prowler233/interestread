@@ -4,10 +4,10 @@ from typing import Any
 from uuid import UUID
 
 from sqlalchemy import (
-    Boolean, Table, Column, CheckConstraint, DateTime, ForeignKey, Index, Integer,
-    Text, String, UniqueConstraint, Uuid, text, func,
+    Boolean, Table, Column, CheckConstraint, ForeignKey, Index, Integer,
+    Text, String, UniqueConstraint, text, func,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from src.db.mysql import JSONDocument as JSONB, UTCDateTime as DateTime, UUIDType as Uuid
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -129,10 +129,6 @@ class NewsItem(Base):
         Index('ix_news_items_last_seen_at', 'last_seen_at'),
         Index('ix_news_items_owner_last_seen', 'owner_id', 'last_seen_at'),
         Index('ix_news_items_filter_published', 'filter_status', 'published_at'),
-        Index('uq_news_items_owner_normalized_url', 'owner_id', 'normalized_url', unique=True,
-              postgresql_where=text('owner_id IS NOT NULL')),
-        Index('uq_news_items_system_normalized_url', 'normalized_url', unique=True,
-              postgresql_where=text('owner_id IS NULL')),
     )
 
 
@@ -168,7 +164,7 @@ class CollectionObservation(Base):
 collection_observations = CollectionObservation.__table__
 
 
-# 字段说明同时写入 PostgreSQL，数据库查看工具可直接显示。
+# 字段说明同时写入 MySQL，数据库查看工具可直接显示。
 FIELD_COMMENTS = {'news_items': {'id': '用户范围内按规范化 URL 生成 UUID5；系统范围使用系统命名空间。',
                 'title': '来源提供的标题。',
                 'url': '来源提供的原始资讯链接，保留追踪参数和原始大小写。',
@@ -403,7 +399,6 @@ class AnalysisToolCall(Base):
     __table_args__ = (
         UniqueConstraint('session_id', 'turn_id', 'position', name='uq_analysis_tool_position'),
         Index('ix_analysis_tool_cache', 'session_id', 'idempotency_key', 'status'),
-        Index('uq_analysis_tool_running_key', 'session_id', 'idempotency_key', unique=True, postgresql_where=text("status = 'running'")),
         CheckConstraint("status IN ('pending','running','success','failed')", name='ck_analysis_tool_status'),
     )
 
@@ -461,3 +456,6 @@ device_jobs = Table("device_jobs", metadata,
     Column("item_limit", Integer, nullable=False), Column("expires_at", DateTime(timezone=True), nullable=False),
     Column("cursor", JSONB), Column("claim", Uuid), Column("result", JSONB),
     UniqueConstraint("run_id", "key"))
+
+from src.db.mysql import configure_metadata
+configure_metadata(metadata)

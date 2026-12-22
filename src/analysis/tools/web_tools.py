@@ -4,6 +4,7 @@ from pydantic import Field, field_validator
 from src.analysis.agent.models import StrictModel
 from src.analysis.agent.tools import Tool, ToolRegistry
 from src.news.web_search import ProviderWebSearch
+from src.news.search_adapters import ADAPTERS
 from src.news.content import ContentService, ContentFetchArgs
 
 
@@ -25,7 +26,7 @@ class WebTools(ToolRegistry):
         tools = []
         budget = store.limits.get("max_collection_calls", 3) != 0
         public_budget = budget and store.limits.get("cost_budget_usd") is None
-        if store.snapshot.get("provider_search") == {"provider": "deepseek"} and public_budget:
+        if (store.snapshot.get("provider_search") or {}).get("provider") in ADAPTERS and public_budget:
             tools.append(Tool(name="web_search", arguments=WebSearchArgs, execute=unavailable,
                 execute_with_context=ProviderWebSearch(store).search, timeout_seconds=store.limits.get("collection_timeout", 120),
                 description="按关键词检索全网公开网页。返回资讯 ID、标题、URL 和搜索摘要，可用正文可能缺失；摘要未经原网页独立核验。site: 限定公开网页范围，不具备平台登录态或内部搜索覆盖。共用采集配额，外部按次费用未知。"))

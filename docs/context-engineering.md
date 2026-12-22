@@ -1,6 +1,6 @@
 # Agent 上下文工程
 
-本实现参考 [shareAI-lab/learn-claude-code 的上下文压缩示例](https://github.com/shareAI-lab/learn-claude-code/blob/main/s08_context_compact/code.py)，采用先做低成本缩减、必要时才调用模型摘要的顺序。归档适配为 Redis，执行权和对话账本沿用 PostgreSQL。没有引入示例的本地 transcript 文件或进程内持久化。
+本实现参考 [shareAI-lab/learn-claude-code 的上下文压缩示例](https://github.com/shareAI-lab/learn-claude-code/blob/main/s08_context_compact/code.py)，采用先做低成本缩减、必要时才调用模型摘要的顺序。归档适配为 Redis，执行权和对话账本沿用 MySQL。没有引入示例的本地 transcript 文件或进程内持久化。
 
 ## 调用前的分层处理
 
@@ -22,7 +22,7 @@
 
 `read_context(reference, offset, length)` 以字符为单位分页读取归档，不接受文件路径或 URL。服务端验证引用所属账户、事件和保留期限；同一用户的其他事件也不能读取。归档回读只用于恢复工作上下文，不直接把回读文本登记为新增事实证据。
 
-Redis 使用带 session hash tag 的键和单键 Lua 原子归档，兼容现有 Redis Cluster 客户端；不依赖集群事务管道。归档 TTL 对齐会话保留期。原始交付消息、证据与用量在 PostgreSQL，轻量压缩和摘要不会删除这些记录。当前会话和追问可以从同一账户的 SQL 记录重建；已失效的原始输出缓存会明确返回失效，必要时重新取证。
+Redis 使用带 session hash tag 的键和单键 Lua 原子归档，兼容现有 Redis Cluster 客户端；不依赖集群事务管道。归档 TTL 对齐会话保留期。原始交付消息、证据与用量在 MySQL，轻量压缩和摘要不会删除这些记录。当前会话和追问可以从同一账户的 SQL 记录重建；已失效的原始输出缓存会明确返回失效，必要时重新取证。
 
 消息明细默认保留 30 天，可通过 `trace_retention_days` 调整。长期业务偏好与跨事件记忆不混入本次压缩笔记。
 

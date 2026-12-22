@@ -5,8 +5,8 @@ from uuid import UUID
 
 from sqlalchemy import select
 
-from config.agent_settings import AgentSettings
-from config.crawl_settings import CrawlSettings
+from src.analysis.settings import AgentSettings
+from src.sources.settings import CrawlSettings
 from src.analysis.agent.models import AgentAction
 from src.llm.client import AISettings
 from src.analysis.store import AnalysisStore
@@ -19,7 +19,7 @@ from src.workflow.filter import FilterOutcome
 from src.news.models import NewsItem
 from src.tasks.runs import begin_run, require_run, resume_run, submit_run
 from src.analysis.service import analysis_result
-from src.runtime.worker import execute_run
+from src.tasks.worker import execute_run
 from tests.accounts.test_accounts import AccountDatabaseFixture
 from tests.analysis.test_agent_loop import ScriptedModel
 
@@ -124,7 +124,8 @@ class ScreeningTests(AccountDatabaseFixture):
         self.assertEqual((await require_run(self.sessions, run, owner_id=self.owner))["status"], "success")
         calls = await self.calls(run)
         reads = [row for row in calls if row["name"] == "read_news"]
-        self.assertEqual([row["error_type"] for row in reads], [None, "ValueError", None])
+        self.assertEqual([row["status"] for row in reads], ["success", "failed", "success"])
+        self.assertEqual(reads[1]["result"]["error"], "tool_failed")
         pages = [row["result"]["total"] for row in calls if row["name"] == "list_screening"]
         self.assertEqual(pages, [1, 0, 2])
         state = await self.state(run)

@@ -11,6 +11,10 @@ export type Key = {
 };
 export type Settings = {
   preferences: {
+    search_provider?: string | null;
+    search_enabled?: boolean;
+    analysis_provider?: string | null;
+    analysis_model?: string | null;
     default_task_type: "agent" | "workflow" | null;
     notification_email: string | null;
   };
@@ -19,6 +23,10 @@ export type Settings = {
     notification_email: string | null;
   };
   effective: {
+    search_provider?: string | null;
+    search_enabled?: boolean;
+    analysis_provider?: string | null;
+    analysis_model?: string | null;
     default_task_type: "agent" | "workflow";
     keyword: Workflow;
     source_ids: string[];
@@ -60,7 +68,7 @@ export type Settings = {
     llm: {
       default_provider: string;
       providers: { provider: string; models: string[]; protocol: import("./shared/llmProtocols").ModelProtocol }[];
-      search: { provider: string; enabled: boolean };
+      search: { provider: string; enabled: boolean; protocol?: string; providers?: {provider: string; name: string; protocol: string; documentation?: string}[] };
     };
   };
 };

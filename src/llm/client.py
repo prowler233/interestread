@@ -138,7 +138,7 @@ class AIClient:
     async def call_once(self, payload, output, model=None, *, system_prompt=None):
         """只向模型服务发起一次请求；重试、执行记录和预算由 Agent 循环管理。"""
         if self.settings.interface_protocol == "unified_v1":
-            from config.llm_settings import load_llm_settings
+            from src.llm.settings import load_llm_settings
             from src.llm.adapters import UnifiedLLMClient
             from src.llm.models import LLMMessage, LLMRequest
             selected = model or self.settings.models[0]

@@ -5,9 +5,9 @@ from datetime import timedelta
 
 import httpx
 from sqlalchemy import delete, select, update
-from sqlalchemy.dialects.postgresql import insert
+from src.db.mysql import insert
 
-from config.crawl_settings import CrawlSettings, PlatformSource, RAJSource
+from src.sources.settings import CrawlSettings, PlatformSource, RAJSource
 from src.db.database import now
 from src.db.tables import user_devices, user_feeds, user_preferences, users
 from src.sources.mapping import OPENCLI_MAPPINGS
@@ -55,7 +55,7 @@ def device_source(device, capability):
     site, command = capability.split()
     return PlatformSource(id=f"device-{device['id'].hex}-{site}.{command}",
         name=f"{device['name']} · {capability}", site=site, command=command,
-        args=["{query}"] if command == "search" else [], limit_flag=None,
+        args=["{query}"] if command == "search" else [],
         fields={key: key for key in ("title", "url", "author", "source_excerpt", "content", "published_at")})
 
 

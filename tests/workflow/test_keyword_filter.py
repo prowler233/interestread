@@ -3,9 +3,9 @@ import os
 import unittest
 from unittest.mock import patch
 
-from config.crawl_settings import CrawlSettings, PlatformSource
-from config.filter_settings import FilterSettings, KeywordSettings
-from config.snapshot_settings import restore_settings, snapshot_settings
+from src.sources.settings import CrawlSettings, PlatformSource
+from src.workflow.settings import FilterSettings, KeywordSettings
+from src.tasks.snapshots import restore_settings, snapshot_settings
 from src.workflow.filter import KeywordFilter, build_search_queries, filter_items
 from src.workflow.keywords import score_keyword, tokenize
 from src.news.models import NewsItem
@@ -125,7 +125,7 @@ class KeywordRelevanceTests(unittest.IsolatedAsyncioTestCase):
         no_partial = strict.model_copy(update={"keyword_min_coverage": 0.99, "keyword_min_score": 0.5})
         self.assertEqual(KeywordFilter(no_partial).outcome(item).status, "excluded")
 
-    def test_snapshot_keeps_keyword_thresholds_and_ignores_retired_vector_fields(self):
+    def test_snapshot_keeps_current_thresholds_and_rejects_retired_vector_fields(self):
         crawl = CrawlSettings(_env_file=None, newsnow={"enabled": False}, RAJ={"enabled": False},
                               platforms={"enabled": False})
         settings = FilterSettings(keyword=topic("54bd55fa-6726-4c72-9aaf-90560ebfc063", ["独立游戏新作"]),
@@ -136,11 +136,8 @@ class KeywordRelevanceTests(unittest.IsolatedAsyncioTestCase):
         old["filter"].update({"filter_mode": "hybrid", "hybrid_threshold": 0.6,
                               "embedding_model_path": "/old/model.onnx",
                               "hybrid_dense_weight": 0.6})
-        restored = restore_settings(old, crawl, FilterSettings())[1]
-        self.assertEqual(restored.keyword_min_coverage, 0.7)
-        self.assertEqual(restored.keyword_min_score, 0.8)
-        self.assertFalse(hasattr(restored, "filter_mode"))
-        self.assertFalse(hasattr(restored, "embedding_model_path"))
+        with self.assertRaises(ValueError):
+            restore_settings(old, crawl, FilterSettings())
 
     def test_preference_schema_rejects_removed_vector_fields(self):
         from pydantic import ValidationError

@@ -53,9 +53,9 @@ class InterestReadTests(AccountDatabaseFixture):
         from src.db.tables import analysis_sessions
         from src.analysis.store import AnalysisStore
         from src.tasks.runs import begin_run
-        from tests.analysis.test_agent_loop import AgentPostgresTests
+        from tests.analysis.test_agent_loop import AgentDatabaseTests
 
-        snapshot = AgentPostgresTests().snapshot()
+        snapshot = AgentDatabaseTests().snapshot()
         run = await submit_run(self.sessions, snapshot, owner_id=owner)
         version, _ = await begin_run(self.sessions, run, snapshot)
         store = AnalysisStore(self.sessions, run, version, snapshot["analysis"])

@@ -5,7 +5,7 @@ from src.telemetry.tracing import log_event, span, trace_id
 from contextlib import suppress
 
 from sqlalchemy import column, func, or_, select
-from sqlalchemy.dialects.postgresql import JSONB
+from src.db.mysql import JSONDocument as JSONB
 from src.llm.client import AIClient
 from src.analysis.agent.loop import AgentLoop
 from src.analysis.agent.hooks import HookBlocked, HookError, HookRegistry
@@ -278,8 +278,9 @@ async def analysis_progress(sessions, run_id, *, owner_id, limit, offset):
             tool.position, tool.id).offset(offset).limit(limit))).mappings().all()
         result["tools"] = {"items": [dict(item) for item in items], "total": total}
         # 只提取已交付候选的筛选状态与来源，避免把缓存快照随轮询传回。
-        entry = func.jsonb_each(state.evidence).table_valued("key", column("value", JSONB))
-        value = entry.c.value
+        from sqlalchemy import type_coerce
+        entry = func.jsonb_array_elements_text(func.json_keys(state.evidence)).table_valued("key").render_derived()
+        value = type_coerce(func.json_extract(state.evidence, func.concat('$."', entry.c.key, '"')), JSONB)
         candidates = (await session.execute(select(entry.c.key, value["screening"]["status"].astext,
             value["title"].astext, value["url"].astext).select_from(analysis_sessions.join(
                 entry, state.id == session_id)).where(value["screening"]["status"].astext.is_not(None)))).all()

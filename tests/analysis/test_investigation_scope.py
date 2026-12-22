@@ -20,7 +20,7 @@ def snapshot():
 
 class ScopeSnapshotTests(TestCase):
     def test_scopes_share_protocol_and_library_exposes_no_external_tools(self):
-        with patch("config.agent_settings.load_agent_snapshot", side_effect=lambda q: {**deepcopy(snapshot()), "question": q}):
+        with patch("src.analysis.settings.load_agent_snapshot", side_effect=lambda q: {**deepcopy(snapshot()), "question": q}):
             library = prepare_run(RunCreate(task_type="agent", question="核实电池召回", investigation_scope="library"))
             comprehensive = prepare_run(RunCreate(task_type="agent", question="核实电池召回"))
         self.assertEqual(library["execution"]["resolved_mode"], "agent")

@@ -1,4 +1,4 @@
-"""使用隔离 PostgreSQL 模式验证账户、会话和个人配置边界。"""
+"""使用隔离 MySQL 模式验证账户、会话和个人配置边界。"""
 import asyncio
 import os
 from tempfile import TemporaryDirectory
@@ -13,10 +13,10 @@ from alembic import command
 from alembic.config import Config
 from pydantic import SecretStr
 from sqlalchemy import func, select, text, update
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from src.db.mysql import async_sessionmaker, create_async_engine
 
-from config.api_settings import APISettings
-from config.connect_settings import DatabaseSettings
+from src.api.settings import APISettings
+from src.db.settings import DatabaseSettings
 from src.db.database import now
 from src.db.tables import metadata, user_preferences, user_sessions, users
 from src.api.app import create_app
@@ -50,8 +50,8 @@ class AccountDatabaseFixture(unittest.IsolatedAsyncioTestCase):
         url = DatabaseSettings().sqlalchemy_url()
         self.admin = create_async_engine(url)
         async with self.admin.begin() as connection:
-            await connection.execute(text(f'CREATE SCHEMA "{self.schema}"'))
-        self.engine = create_async_engine(url, connect_args={"options": f"-csearch_path={self.schema}"})
+            await connection.execute(text(f'CREATE DATABASE `{self.schema}` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs'))
+        self.engine = create_async_engine(url.set(database=self.schema))
         self.sessions = async_sessionmaker(self.engine)
         async with self.engine.begin() as connection:
             await connection.run_sync(metadata.create_all)
@@ -66,7 +66,7 @@ class AccountDatabaseFixture(unittest.IsolatedAsyncioTestCase):
         await self.client.aclose()
         await self.engine.dispose()
         async with self.admin.begin() as connection:
-            await connection.execute(text(f'DROP SCHEMA "{self.schema}" CASCADE'))
+            await connection.execute(text(f'DROP DATABASE `{self.schema}`'))
         await self.admin.dispose()
 
     def credentials(self, username="alice"):
@@ -94,7 +94,7 @@ class AccountDatabaseFixture(unittest.IsolatedAsyncioTestCase):
         return {"Authorization": "Bearer " + token}
 
 
-class AccountPostgresTests(AccountDatabaseFixture):
+class AccountDatabaseTests(AccountDatabaseFixture):
     async def test_operator_reset_preserves_account_and_revokes_only_its_sessions(self):
         from src.contracts.schemas import AccountCredentials
         from src.accounts.auth import InvalidSession, reset_password
@@ -196,7 +196,11 @@ class AccountPostgresTests(AccountDatabaseFixture):
         for body in ({**self.credentials(), "password": "incorrect password"}, self.credentials("unknown")):
             response = await self.client.post("/api/auth/login", json=body)
             self.assertEqual(response.status_code, 401)
-            responses.append(response.json())
+            payload = response.json()
+            # 每次请求都有独立的关联 ID，业务错误内容应保持一致。
+            payload.pop("request_id")
+            payload.pop("trace_id")
+            responses.append(payload)
         self.assertEqual(*responses)
         for token in ("", "unknown", "shared-business-key"):
             self.assertEqual((await self.client.get("/api/me", headers=self.headers(token))).status_code, 401)
@@ -265,13 +269,13 @@ class AccountPostgresTests(AccountDatabaseFixture):
             def migrate(sync):
                 config = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
                 config.attributes["connection"] = sync
-                command.upgrade(config, "20261130_12")
                 command.upgrade(config, "head")
                 sync.execute(select(users).limit(0))
                 sync.execute(select(user_sessions).limit(0))
                 sync.execute(select(user_preferences).limit(0))
-                command.downgrade(config, "20261130_12")
-                self.assertIsNone(sync.scalar(text("SELECT to_regclass('users')")))
+                command.downgrade(config, "base")
+                from sqlalchemy import inspect
+                self.assertFalse(inspect(sync).has_table('users'))
                 command.upgrade(config, "head")
 
             await connection.run_sync(migrate)

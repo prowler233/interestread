@@ -1,9 +1,10 @@
+from src.db.mysql import notify_workflow
 """个人 Workflow 的设备交接。设备批次版本跨唤醒稳定，执行权每次交接失效。"""
 from contextvars import ContextVar
 from uuid import UUID
 
 from sqlalchemy import delete, select, update, text
-from sqlalchemy.dialects.postgresql import insert
+from src.db.mysql import insert
 
 from src.db.database import guard, now
 from src.db.tables import device_jobs, processing_runs, task_outbox
@@ -103,7 +104,7 @@ class WorkflowStage:
                     workflow=business_record(state, trace_id(run_id)), dispatch_attempts=0, pending_since=deadline,
                     available_at=deadline, delivery_failed=False))
                 if not waiting:
-                    await session.execute(text("NOTIFY interestread_workflow"))
+                    await notify_workflow(session)
 
 
 async def wake_workflow(session, run_id):
@@ -119,4 +120,4 @@ async def wake_workflow(session, run_id):
     if woke:
         await session.execute(update(task_outbox).where(task_outbox.c.run_id == run_id).values(
             available_at=stamp, pending_since=stamp))
-        await session.execute(text("NOTIFY interestread_workflow"))
+        await notify_workflow(session)

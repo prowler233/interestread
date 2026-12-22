@@ -2,8 +2,9 @@
 # models: [] 表示尚未开放；按所选具体模型核对 output_mode，不能静默降级。
 # 同平台模型能力不同时新增部署 ID，分别保存协议与凭据。
 search:
-  provider: deepseek
+  provider: tavily  # 未指定个人默认服务时优先使用；API Key 在个人账户保存。
   enabled: true
+  providers: [tavily, exa, brave, serper, bocha]  # 开放的搜索服务；也可加入 deepseek。
 providers:
   deepseek:
     protocol: openai_chat

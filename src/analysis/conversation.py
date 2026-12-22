@@ -46,10 +46,7 @@ async def ask_followup(sessions, parent_id, body, *, owner_id=None, limits=None)
         if not analysis or parent["status"] not in ("success", "partial"):
             raise FollowupConflict("请等待本轮调查结束后再追问。")
         if analysis.get("context_protocol") != "threshold_v2":
-            # 旧实现把 64k 当成整段对话的消耗上限；后续追问迁移为上下文阈值策略。
-            analysis["limits"].update(token_budget=None, trim_threshold_tokens=64000,
-                                      max_context_chars=max(320000, analysis["limits"]["max_context_chars"]))
-            analysis["context_protocol"] = "threshold_v2"
+            raise FollowupConflict("该调查使用已淘汰的上下文配置，请按当前配置新建调查。")
         state = (await session.execute(select(analysis_sessions).where(
             analysis_sessions.c.run_id == parent_id))).mappings().one_or_none()
         if state and "model_calls" not in state["usage"]:

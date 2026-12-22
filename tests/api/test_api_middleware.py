@@ -10,7 +10,7 @@ from fastapi import Request, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy.exc import SQLAlchemyError
 
-from config.api_settings import APISettings
+from src.api.settings import APISettings
 from src.api.app import create_app
 from src.contracts.errors import AppError, ErrorCode
 from src.telemetry.tracing import _request_id, log_event

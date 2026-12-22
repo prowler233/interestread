@@ -3,7 +3,7 @@ import asyncio
 import unittest
 from uuid import uuid4
 
-from config.filter_settings import FilterSettings
+from src.workflow.settings import FilterSettings
 from src.sources.collect import CollectionCoordinator
 from src.workflow.scheduling import (
     InflightTracker, PollingController, distribute_quotas, keyword_paging, polling_limits,
@@ -156,7 +156,7 @@ def sequence_count(sequence, keyword):
 
 class PollingSourceIntegrationTests(unittest.IsolatedAsyncioTestCase):
     def _source(self):
-        from config.crawl_settings import PlatformSource
+        from src.sources.settings import PlatformSource
         return PlatformSource(id="src", name="Src", site="example", command="search",
                               args=["{query}"], fields={"title": "title", "url": "url"},
                               limit=15, max_limit=100)

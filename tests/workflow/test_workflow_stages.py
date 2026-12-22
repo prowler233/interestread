@@ -5,11 +5,11 @@ from unittest.mock import patch
 
 from sqlalchemy import select, update
 
-from config.api_settings import QueueSettings
+from src.tasks.settings import QueueSettings
 from src.db.database import ExecutionLost, guard, now
 from src.db.tables import task_outbox, device_jobs, processing_runs
 from src.tasks.runs import cancel_run, get_run_record, reconcile_runs, workflow_progress
-from src.runtime.worker import execute_run, dispatch_one
+from src.tasks.worker import execute_run, dispatch_one
 from tests.workflow.test_local_collection_streaming import LocalStreamingFixture
 
 

@@ -1,4 +1,4 @@
-"""Agent 持久化验收测试：使用隔离的 PostgreSQL 和真实业务服务，不调用外部模型。"""
+"""Agent 持久化验收测试：使用隔离的 MySQL 和真实业务服务，不调用外部模型。"""
 import asyncio
 import json
 import unittest
@@ -13,11 +13,11 @@ from alembic.config import Config
 from alembic.script import ScriptDirectory
 from pydantic import Field, SecretStr
 from sqlalchemy import func, select, text, update
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from src.db.mysql import async_sessionmaker, create_async_engine
 
-from config.agent_settings import AgentSettings
-from config.api_settings import APISettings
-from config.connect_settings import DatabaseSettings
+from src.analysis.settings import AgentSettings
+from src.api.settings import APISettings
+from src.db.settings import DatabaseSettings
 from src.llm.client import AIClient, AISettings, ModelReply, strict_schema
 from src.analysis.agent.loop import AgentLoop
 from src.analysis.agent.context import compact_context
@@ -44,7 +44,7 @@ from src.news.models import NewsItem
 from src.analysis.service import analysis_result, build_analysis_tools, execute_analysis
 from src.tasks.runs import (begin_run, cancel_run, heartbeat, mark_terminated,
                                     require_run, resume_run, submit_run)
-from src.runtime.worker import execute_run
+from src.tasks.worker import execute_run
 
 
 def action(*calls):
@@ -109,14 +109,14 @@ class AgentUnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("validation_errors", json.loads(requests[1]["messages"][1]["content"]))
 
 
-class AgentPostgresTests(unittest.IsolatedAsyncioTestCase):
+class AgentDatabaseTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.schema = "test_agent_" + uuid4().hex
         url = DatabaseSettings().sqlalchemy_url()
         self.admin = create_async_engine(url)
         async with self.admin.begin() as connection:
-            await connection.execute(text(f'CREATE SCHEMA "{self.schema}"'))
-        self.engine = create_async_engine(url, connect_args={"options": f"-csearch_path={self.schema}"})
+            await connection.execute(text(f'CREATE DATABASE `{self.schema}` CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_as_cs'))
+        self.engine = create_async_engine(url.set(database=self.schema))
         self.sessions = async_sessionmaker(self.engine)
         async with self.engine.begin() as connection:
             await connection.run_sync(metadata.create_all)
@@ -134,7 +134,7 @@ class AgentPostgresTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.engine.dispose()
         async with self.admin.begin() as connection:
-            await connection.execute(text(f'DROP SCHEMA "{self.schema}" CASCADE'))
+            await connection.execute(text(f'DROP DATABASE `{self.schema}`'))
         await self.admin.dispose()
 
     async def test_new_agent_with_selected_news_and_missing_reference(self):
@@ -153,7 +153,7 @@ class AgentPostgresTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(missing.status_code, 422, missing.text)
 
     def snapshot(self, **limits):
-        from config.agent_settings import ContextSettings
+        from src.analysis.settings import ContextSettings
         settings = AgentSettings(_env_file=None,
             context={key: value for key, value in limits.items() if key in ContextSettings.model_fields},
             runtime={key: value for key, value in limits.items() if key not in ContextSettings.model_fields}).effective_limits()
@@ -182,6 +182,12 @@ class AgentPostgresTests(unittest.IsolatedAsyncioTestCase):
             if run_id is not None:
                 ids = select(analysis_sessions.c.id).where(analysis_sessions.c.run_id == run_id)
                 query = query.where(table.c.session_id.in_(ids))
+            if table.name == "analysis_messages":
+                query = query.order_by(table.c.sequence)
+            elif table.name == "analysis_tool_calls":
+                query = query.order_by(table.c.started_at, table.c.position)
+            elif table.name == "analysis_model_calls":
+                query = query.order_by(table.c.started_at)
             return [dict(r) for r in (await session.execute(query)).mappings()]
 
     async def prepare_tool_turn(self, decision, *, tools=None, **limits):
@@ -415,9 +421,9 @@ class AgentPostgresTests(unittest.IsolatedAsyncioTestCase):
         # 把同步补丁包装成异步上下文管理器，方便与异步 HTTP 客户端一起使用。
         class Loader:
             async def __aenter__(self):
-                self.patch = patch("config.agent_settings.load_agent_snapshot", return_value=snapshot["analysis"])
+                self.patch = patch("src.analysis.settings.load_agent_snapshot", return_value=snapshot["analysis"])
                 self.patch.start()
-                from config.llm_settings import LLMSettings, ProviderSettings
+                from src.llm.settings import LLMSettings, ProviderSettings
                 catalog = LLMSettings(providers={"zhipu": ProviderSettings(
                     endpoint="https://model.example/api", models=["fixture"], output_mode="json_schema")})
                 self.catalog_patch = patch("src.analysis.providers.load_llm_settings", return_value=catalog)
@@ -719,9 +725,14 @@ class AgentPostgresTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved["arguments"], received[0])
 
     async def test_compacted_evidence_remains_visible_and_citable_in_model_payload(self):
-        async with self.sessions.begin() as session:
-            await session.execute(update(news_items).where(news_items.c.id == self.news_id).values(
-                content=self.news.content + " long source text" * 1000))
+        from src.news.content_cache import UserContentCache
+        from src.news.identity import normalize_url
+        cache = UserContentCache()
+        try:
+            self.assertTrue(await cache.set(None, normalize_url(str(self.news.url)), {
+                "title": self.news.title, "content": self.news.content + " long source text" * 1000}, 86400))
+        finally:
+            await cache.close()
         snapshot = self.snapshot(max_context_chars=12000)
         run_id = await submit_run(self.sessions, snapshot)
         model = ScriptedModel(action(("read_news", {"news_item_id": str(self.news_id), "length": 5000})), self.final())
@@ -817,7 +828,8 @@ class AgentPostgresTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("HTTP 402", report.json()["detail"])
             self.assertNotIn("fixture-private-detail", report.text)
             errors = await client.get(f"/api/runs/{run_id}/errors")
-            self.assertEqual(set(errors.json()["items"][0]), {"id", "run_id", "stage", "source_id", "attempts", "error_count", "trace_id", "occurred_at"})
+            self.assertEqual(set(errors.json()["items"][0]), {"id", "run_id", "stage", "source_id", "attempts",
+                                                              "error_count", "trace_id", "occurred_at", "error_code", "error"})
             self.assertTrue(errors.json()["items"][0]["trace_id"])
             self.assertNotIn("fixture-private-detail", errors.text)
             async with self.sessions.begin() as session:
@@ -895,7 +907,7 @@ class AgentPostgresTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_migrations_upgrade_downgrade_in_isolated_schema(self):
         async with self.engine.begin() as connection:
-            # 此连接的 search_path 只指向本测试创建的隔离数据库模式。
+            # 此连接只指向本测试创建的隔离 MySQL 数据库。
             await connection.run_sync(metadata.drop_all)
             def migrate(sync):
                 config = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
@@ -903,10 +915,11 @@ class AgentPostgresTests(unittest.IsolatedAsyncioTestCase):
                 command.upgrade(config, "head")
                 self.assertEqual(sync.scalar(text("SELECT version_num FROM alembic_version")),
                                  ScriptDirectory.from_config(config).get_current_head())
-                command.downgrade(config, "20261122_08")
+                command.downgrade(config, "base")
                 command.upgrade(config, "head")
-                self.assertIsNotNone(sync.scalar(text("SELECT to_regclass('analysis_sessions')")))
-                self.assertIsNotNone(sync.scalar(text("SELECT to_regclass('uq_analysis_tool_running_key')")))
+                from sqlalchemy import inspect
+                self.assertTrue(inspect(sync).has_table('analysis_sessions'))
+                self.assertIn('uq_analysis_tool_running_key', {item['name'] for item in inspect(sync).get_indexes('analysis_tool_calls')})
                 sync.execute(select(analysis_tool_calls).limit(0))
             await connection.run_sync(migrate)
 
@@ -1043,7 +1056,7 @@ class AgentPostgresTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await require_run(self.sessions, run_id))["status"], "cancelled")
 
     async def test_supplementary_collection_rejects_unknown_source_and_zero_budget(self):
-        from config.crawl_settings import CrawlSettings
+        from src.sources.settings import CrawlSettings
         from src.sources.collection import SupplementaryCollection
         from src.analysis.tools.collection_tools import CollectArgs
         from src.analysis.agent.models import ToolExecutionContext

@@ -1,4 +1,4 @@
-"""真实 PostgreSQL/Redis 验证事件连续追问、预算继承与并发提交。"""
+"""真实 MySQL/Redis 验证事件连续追问、预算继承与并发提交。"""
 import asyncio
 import json
 import unittest
@@ -24,19 +24,19 @@ import tests.analysis.test_agent_loop as fixtures
 
 
 class ConversationTests(unittest.IsolatedAsyncioTestCase):
-    asyncSetUp = fixtures.AgentPostgresTests.asyncSetUp
-    snapshot = fixtures.AgentPostgresTests.snapshot
-    final = fixtures.AgentPostgresTests.final
-    read = fixtures.AgentPostgresTests.read
-    rows = fixtures.AgentPostgresTests.rows
-    http = fixtures.AgentPostgresTests.http
+    asyncSetUp = fixtures.AgentDatabaseTests.asyncSetUp
+    snapshot = fixtures.AgentDatabaseTests.snapshot
+    final = fixtures.AgentDatabaseTests.final
+    read = fixtures.AgentDatabaseTests.read
+    rows = fixtures.AgentDatabaseTests.rows
+    http = fixtures.AgentDatabaseTests.http
 
     async def asyncTearDown(self):
         async with self.sessions() as session:
             ids = (await session.execute(select(processing_runs.c.id))).scalars().all()
         for run_id in ids:
             await AgentCheckpoint(uuid5(NAMESPACE_URL, f"{run_id}:analysis")).clear()
-        await fixtures.AgentPostgresTests.asyncTearDown(self)
+        await fixtures.AgentDatabaseTests.asyncTearDown(self)
 
     async def parent(self, **limits):
         from src.tasks.runs import submit_run
@@ -74,19 +74,19 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(AgentCheckpoint(child_state["id"]).clear)
 
     async def test_phased_agent_continues_through_planning_review_and_synthesis(self):
-        from config.agent_settings import AgentSettings
+        from src.analysis.settings import AgentSettings
         import tests.analysis.test_agent_planning as planning
         snapshot = self.snapshot(token_budget=1000000, trim_threshold_tokens=100000)
         common, prompts = AgentSettings(_env_file=None).read_prompts()
         snapshot["analysis"].update(architecture="plan_execute", phase_protocol="bounded_v1",
             checkpoint_protocol="redis_v1", context_protocol="threshold_v2", prompt=common, phase_prompts=prompts)
         def responses():
-            review = planning.PlanningPostgresTests.review(self).model_dump(exclude_defaults=True, mode="json")
+            review = planning.PlanningDatabaseTests.review(self).model_dump(exclude_defaults=True, mode="json")
             review["assessments"] = [{"finding_index": 0, "supported": True, "explanation": "原文支持该发现"}]
             final = {"final": {"summary": "Nova recalled model X.", "finding_indices": [0],
                               "limitations": [], "visualizations": []}}
             actions = [planning.proposal(planning.spec("a")), self.read(),
-                       planning.PlanningPostgresTests.result(self)]
+                       planning.PlanningDatabaseTests.result(self)]
             return [*(a.model_dump_json(exclude_defaults=True) for a in actions), json.dumps(review), json.dumps(final)]
         parent = await submit_run(self.sessions, snapshot)
         parent_model = fixtures.ScriptedModel(*responses())
@@ -265,17 +265,15 @@ class ConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(checkpoint["state"]["status"], "partial")
         self.assertLess(checkpoint["context_stats"]["tokens_upper_bound"], 64000)
 
-    async def test_old_64k_budget_snapshot_migrates_when_user_follows_up(self):
+    async def test_old_64k_budget_snapshot_is_rejected_when_user_follows_up(self):
         parent, _ = await self.parent(token_budget=64000)
         async with self.sessions.begin() as session:
             row = (await session.execute(select(processing_runs).where(processing_runs.c.id == parent))).mappings().one()
             snapshot = row["config_snapshot"]
             snapshot["analysis"].pop("context_protocol", None)
             await session.execute(update(processing_runs).where(processing_runs.c.id == parent).values(config_snapshot=snapshot))
-        child = await ask_followup(self.sessions, parent, FollowupCreate(question="Continue", request_id=uuid4()))
-        row = await require_run(self.sessions, child)
-        self.assertIsNone(row["config_snapshot"]["analysis"]["limits"]["token_budget"])
-        self.assertEqual(row["config_snapshot"]["analysis"]["limits"]["trim_threshold_tokens"], 64000)
+        with self.assertRaises(FollowupConflict):
+            await ask_followup(self.sessions, parent, FollowupCreate(question="Continue", request_id=uuid4()))
 
     async def test_compaction_is_bounded_metered_and_keeps_evidence_verbatim(self):
         snapshot = self.snapshot(token_budget=1000000, trim_threshold_tokens=12000)

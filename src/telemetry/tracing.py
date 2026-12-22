@@ -173,7 +173,7 @@ for _name in ("uvicorn.access", "httpx", "celery.worker.strategy", "celery.app.t
 
 _COMPONENT_MAP = {
     "src.api.app": "api", "src.api": "api", "uvicorn": "api", "uvicorn.error": "api",
-    "uvicorn.access": "api", "src.runtime.worker": "worker", "src.runtime.local_worker": "local_worker",
+    "uvicorn.access": "api", "src.tasks.worker": "worker", "src.devices.local_worker": "local_worker",
     "src.sources.collect": "collector", "src.news.content_cache": "collector", "src.sources.parse": "collector",
     "src.workflow.pipeline": "workflow", "src.analysis.service": "analysis",
     "src.devices.service": "device", "src.news.batch_writer": "store",
