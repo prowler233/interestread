@@ -14,7 +14,8 @@ from src.db.settings import DatabaseSettings
 from src.db.database import ExecutionLost, now
 from src.workflow.pipeline import run_pipeline
 from src.tasks.runs import (RunInProgress, fail_unclaimed, get_run_execution,
-    finish_pending_pause, next_dispatch, record_dispatch, reconcile_runs, lock_dispatcher)
+    finish_pending_pause, next_dispatch, record_dispatch, reconcile_runs, lock_dispatcher,
+    schedule_worker_retry)
 from src.tasks.dispatch import DispatchAdmission
 from src.telemetry.tracing import current_span_id, log_event, log_exception_once, span, trace, trace_headers
 from src.telemetry.logging import configure_logging
@@ -37,7 +38,7 @@ celery_app.conf.update(
 async def execute_run(run_id, *, session_factory=None, ai_client=None, hooks=None, headers=None):
     with span("worker.execute", run_id=run_id, headers=headers, kind=trace.SpanKind.CONSUMER) as current:
         log_event(logger, logging.DEBUG, "worker_received", run_id=run_id)
-        await _execute_run(run_id, session_factory, ai_client, hooks, current)
+        return await _execute_run(run_id, session_factory, ai_client, hooks, current)
 
 
 async def _execute_run(run_id, session_factory, ai_client, hooks, current):
@@ -89,13 +90,35 @@ async def _execute_run(run_id, session_factory, ai_client, hooks, current):
             ):
                 log_event(logger, logging.ERROR, "worker_run_failed", run_id=run_id,
                           error_type=type(exc).__name__, duration_ms=elapsed)
+            return exc
     finally:
         if engine is not None:
             await engine.dispose()
 
-@celery_app.task(name="interetread.execute_run", bind=True)
+@celery_app.task(name="interetread.execute_run", bind=True, max_retries=3)
 def process_run(self, run_id):
-    asyncio.run(execute_run(UUID(run_id), headers=self.request.headers))
+    failure = asyncio.run(execute_run(UUID(run_id), headers=self.request.headers))
+    if failure is None:
+        return
+    from src.workflow.pipeline import InvalidRunSettings
+    if isinstance(failure, (InvalidRunSettings, ValueError, TypeError, PermissionError, ExecutionLost)):
+        return
+    engine = create_async_engine(DatabaseSettings().sqlalchemy_url(), hide_parameters=True)
+    try:
+        sessions = async_sessionmaker(engine)
+        row = asyncio.run(get_run_execution(sessions, UUID(run_id)))
+        if row is None or row["status"] != "failed":
+            return
+        delay = asyncio.run(schedule_worker_retry(
+            sessions, UUID(run_id), expected_version=row["execution_version"],
+            max_retries=self.max_retries))
+    finally:
+        asyncio.run(engine.dispose())
+    if delay is not None:
+        log_event(logger, logging.WARNING, "worker_retry_scheduled", run_id=run_id,
+                  attempt=self.request.retries + 1, delay_seconds=delay,
+                  error_type=type(failure).__name__)
+        raise self.retry(countdown=delay, exc=RuntimeError(type(failure).__name__))
 
 
 async def dispatch_one(sessions, publish, redispatch_seconds=None, *, settings=None, admission=None):

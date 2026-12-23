@@ -322,9 +322,8 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
                                   owner_id, snapshot, failures, check_active, max_items,
                                   cleanup):
     """用户 Workflow：采集→URL 处理→筛选→仅入选项进入 BatchWriter 的流式流水线。"""
-    from src.db.tables import (collection_category_relations,
-                               collection_observations,
-                               collection_source_observations, news_items)
+    from src.db.tables import (collection_observations, news_items,
+                               workflow_candidate_receipts)
     from src.workflow.filter import FilterOutcome, build_search_queries, filter_items
     from src.news.models import NewsItem
     from src.news.identity import normalize_url
@@ -392,6 +391,29 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
     title_quotas = polling.tag_limits if polling is not None and polling.enabled else {}
     await streams.initialize(max_items, title_quotas,
                              resuming=version > 1 or bool(turn and saved))
+    if streams.recovery_class == "critical_loss":
+        # No previous page cursor or local dedupe/outcome snapshot is trustworthy after
+        # losing Redis business state. Re-read from the first page; retain only the
+        # device handoff IDs already held by WorkflowStage.prior.
+        if turn:
+            turn.state = {}
+            turn.collection = {}
+            turn.search = {}
+        saved = {}
+        outcomes.clear()
+        seen_urls.clear()
+        candidate_signatures.clear()
+        next_index = 0
+        enrich_failed = 0
+        progress.update(collected=0, resolved=0, missing=0, duplicate_urls=0,
+                        queued_candidates=0, pending_filter=0, pending_store=0,
+                        failed_sources=0, sources_done=0, phase="collect")
+        failures.started_at = datetime.now().astimezone()
+        if topics_mode and max_items is not None:
+            polling = PollingController(settings, max_items, None,
+                page_size=getattr(crawl, "keyword_page_size", None), run_id=str(run_id))
+        await failures.report(ProcessingError(stage="recovery", error_type="RedisCriticalStateLoss",
+            reason="Redis 关键业务状态丢失；已从数据库已提交数据重建配额并从首个分页重新采集，未提交候选可能无法无损恢复"))
     if polling is not None and polling.enabled:
         polling_checkpoint = await streams.polling_state()
         if polling_checkpoint and isinstance(polling_checkpoint.get("sources"), dict):
@@ -407,19 +429,18 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
     progress["duplicate_urls"] = int(redis_meta.get("duplicate_urls", progress["duplicate_urls"]))
     progress["resolved"] = int(redis_meta.get("filtered", progress["resolved"]))
     durable_candidates = await streams.all_candidates()
-    existing_rows_by_identity = {}
-    for row in existing:
-        existing_rows_by_identity.setdefault(str(row.id), []).append(row)
     async with session_factory() as session:
-        persisted_sources = {(str(identity), source_id) for identity, source_id in (await session.execute(select(
-            collection_source_observations.c.news_item_id,
-            collection_source_observations.c.source_id,
-        ).where(collection_source_observations.c.run_id == run_id))).all()}
-        persisted_categories = {(str(identity), tag) for identity, tag in (await session.execute(select(
-            collection_category_relations.c.news_item_id,
-            collection_category_relations.c.tag,
-        ).where(collection_category_relations.c.run_id == run_id))).all()}
+        committed_signatures = set((await session.execute(select(
+            workflow_candidate_receipts.c.candidate_signature,
+        ).where(workflow_candidate_receipts.c.run_id == run_id))).scalars().all())
+    unproven_replays = 0
     for record in durable_candidates:
+        if record.get("state") == "stored" and record["signature"] not in committed_signatures:
+            message_id = await streams.demote_unproven_stored(record["signature"])
+            if message_id is not None:
+                record["state"] = "pending_store"
+                record["stream2_id"] = message_id
+                unproven_replays += 1
         candidate_signatures.add(record["signature"])
         raw_item = record.get("item") or {}
         if raw_item.get("url"):
@@ -433,17 +454,7 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
             waiting_for_screen[record["signature"]] = asyncio.Event()
             waiting_for_screen[record["signature"]].set()
             inflight.set_stage(record.get("index", record["signature"]), "waiting_store")
-            identity = record.get("article_identity")
-            outcome_data = json.loads(record.get("filter_result") or "{}")
-            rows = existing_rows_by_identity.get(identity, [])
-            item_source = (record.get("item") or {}).get("source")
-            required_tags = set(outcome_data.get("tags") or [])
-            has_observation = any(
-                row.source_id == item_source and required_tags.issubset(set(row.tags or []))
-                for row in rows)
-            has_source = (identity, item_source) in persisted_sources
-            has_categories = all((identity, tag) in persisted_categories for tag in required_tags)
-            if has_observation and has_source and has_categories and record.get("stream2_id"):
+            if record["signature"] in committed_signatures and record.get("stream2_id"):
                 await streams.finish_store(record["signature"], record["stream2_id"])
                 inflight.finish(record.get("index", record["signature"]))
         if record.get("state") in ("pending_store", "excluded", "stored"):
@@ -456,6 +467,9 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
                         restored.identity = str(item_identity(
                             NewsItem.model_validate(record["item"]), owner_id))
                 outcomes.append(restored)
+    if unproven_replays:
+        log_event(logger, logging.WARNING, "workflow_unproven_stored_candidates_replayed",
+                  run_id=run_id, count=unproven_replays)
     counts_at_start = await streams.pending_counts()
     progress["pending_filter"] = counts_at_start["pending_filter"]
     progress["pending_store"] = counts_at_start["pending_store"]
@@ -527,7 +541,10 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
         pending = []
         for item in items:
             async with candidate_admission_lock:
-                await inflight.wait_allowed()
+                # A request already in flight may finish while pausing; persist its
+                # returned candidates without waiting on a high-watermark that can
+                # no longer drain through new store transactions.
+                await inflight.wait_allowed(check_active)
                 if ready := await submit_candidate(item):
                     pending.append(ready)
         if max_items and getattr(source, "needs_query", False):
@@ -542,6 +559,12 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
             for index, raw, _ in saved.get("bodies", []):
                 await submit_candidate(NewsItem.model_validate(raw), index)
         queries = await build_search_queries(crawl, settings, on_error=failures.report)
+
+        async def source_gate():
+            if not await check_active():
+                return False
+            return await inflight.wait_allowed(check_active)
+
         with span("workflow.sources"):
             result = await collect_result(
                 crawl, on_error=failures.report,
@@ -550,7 +573,7 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
                 kept_rows=[(row.normalized_url, row.source_id, row.tags) for row in existing],
                 initial_qualified={row.normalized_url for row in existing},
                 polling=polling, page_store=streams,
-                inflight_gate=inflight.wait_allowed,
+                inflight_gate=source_gate,
             )
         progress["failed_sources"] = sum(
             1 for row in result.source_results if row.status == "failed")
@@ -590,7 +613,12 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
                 return
             current = current_progress()
             if previous != current and (not turn or perf_counter() - started >= 1):
-                await save_workflow_progress(session_factory, run_id, version, current_progress)
+                try:
+                    await save_workflow_progress(session_factory, run_id, version, current_progress)
+                except ExecutionLost:
+                    if not await check_active(force=True):
+                        return
+                    raise
                 previous = current
             if reporting_done.is_set():
                 return
@@ -662,8 +690,8 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
     async def filter_ready():
         consumer = f"filter-{version}-{uuid4().hex[:8]}"
         while True:
-            if check_active:
-                await check_active()
+            if not await check_active():
+                return
             entries = await streams.read_filter(consumer, count=8)
             if entries:
                 messages = []
@@ -684,7 +712,7 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
     stored_messages = {}
 
     async def stored_batch(batch):
-        for _, _, outcome in batch:
+        for _, _, outcome, _signature in batch:
             if outcome is not None:
                 message = stored_messages.pop(id(outcome), None)
                 if message is None:
@@ -700,6 +728,8 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
     async def store_ready():
         consumer = f"store-{version}-{uuid4().hex[:8]}"
         while True:
+            if not await check_active():
+                return
             entries = await streams.read_store(consumer, count=100)
             if entries:
                 for message_id, fields in entries:
@@ -716,12 +746,39 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
                     outcome.identity = record.get("article_identity")
                     stored_messages[id(outcome)] = (signature, message_id)
                     inflight.set_stage(outcome.index, "storing")
-                    await writer.submit(outcome.index + 1, item, outcome)
+                    await writer.submit(outcome.index + 1, item, outcome, signature)
                 continue
             counts = await streams.pending_counts()
             progress["pending_store"] = counts["pending_store"]
             if filter_done.is_set() and counts["pending_store"] == 0:
                 return
+
+    async def repair_stalled_messages():
+        """Bounded runtime compensation only after pending work stops progressing."""
+        next_check = perf_counter() + 10
+        while not reporting_done.is_set():
+            try:
+                await asyncio.wait_for(reporting_done.wait(), timeout=5)
+                return
+            except TimeoutError:
+                pass
+            if not await check_active():
+                return
+            if perf_counter() < next_check:
+                continue
+            counts = await streams.pending_counts()
+            if counts["pending_filter"] or counts["pending_store"]:
+                meta = await streams.redis.hgetall(streams.meta)
+                last_progress = int(meta.get("last_progress_ms", "0") or 0)
+                wall_ms = int(datetime.now().timestamp() * 1000)
+                if wall_ms - last_progress >= 15000:
+                    repaired = await streams.repair_missing_messages(limit=256)
+                    if repaired:
+                        log_event(logger, logging.WARNING, "workflow_runtime_messages_repaired",
+                                  run_id=run_id, repaired=repaired,
+                                  pending_filter=counts["pending_filter"],
+                                  pending_store=counts["pending_store"])
+            next_check = perf_counter() + 10
 
     try:
         async with asyncio.TaskGroup() as group:
@@ -729,12 +786,15 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
             filtering = group.create_task(filter_ready())
             storing = group.create_task(store_ready())
             group.create_task(report_progress())
+            group.create_task(repair_stalled_messages())
             await producer_task
             await filtering
             filter_done.set()
             phase("store")
             await storing
             await writer.close()
+            if not await check_active():
+                raise ExecutionLost("Workflow pause requested after current operations drained")
             reporting_done.set()
         collected = producer_task.result()
     except BaseException:

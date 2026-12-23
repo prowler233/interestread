@@ -18,6 +18,7 @@ from src.news.storage import SOURCE_FIELDS, OBSERVATION_FIELDS, PRESERVED_DETAIL
 from src.db.tables import (
     collection_category_relations, collection_observations,
     collection_source_observations, news_items, processing_runs, task_outbox,
+    workflow_candidate_receipts,
 )
 from src.news.identity import item_identity
 from src.news.identity import normalize_url
@@ -187,6 +188,24 @@ async def _upsert_category_relations(session: AsyncSession, relations) -> None:
     ]), relations)
 
 
+async def _upsert_candidate_receipts(session: AsyncSession, receipts) -> None:
+    """Commit candidate-level proof alongside every business row in this transaction."""
+    if not receipts:
+        return
+    statement = pg_insert(workflow_candidate_receipts)
+    updates = {
+        "news_item_id": statement.excluded.news_item_id,
+        "source_id": statement.excluded.source_id,
+        "content_hash": statement.excluded.content_hash,
+        "committed_at": statement.excluded.committed_at,
+    }
+    await session.execute(statement.on_conflict_do_update(
+        index_elements=[workflow_candidate_receipts.c.run_id,
+                        workflow_candidate_receipts.c.candidate_signature],
+        set_=updates,
+    ), receipts)
+
+
 async def save_kept_batch(session: AsyncSession, run_id: UUID, entries, *,
                           owner_id: UUID | None = None) -> None:
     """只写入通过筛选的资讯；观察以 run_id + news_item_id 幂等更新。
@@ -199,9 +218,13 @@ async def save_kept_batch(session: AsyncSession, run_id: UUID, entries, *,
         if len(entry) == 2:
             position, item = entry
             outcome = None
-        else:
+            signature = None
+        elif len(entry) == 3:
             position, item, outcome = entry
-        normalized.append((int(position), item, outcome))
+            signature = None
+        else:
+            position, item, outcome, signature = entry
+        normalized.append((int(position), item, outcome, signature))
     if not normalized:
         return
     if owner_id is None:
@@ -219,7 +242,8 @@ async def save_kept_batch(session: AsyncSession, run_id: UUID, entries, *,
     observations = {}
     source_observations = {}
     category_relations = set()
-    for _hint, item, outcome in normalized:
+    receipts = {}
+    for _hint, item, outcome, signature in normalized:
         item_id = item_identity(item, owner_id)
         reason = getattr(outcome, "reason", "符合筛选规则") or "符合筛选规则"
         tags = list(getattr(outcome, "tags", []) or [])
@@ -247,6 +271,15 @@ async def save_kept_batch(session: AsyncSession, run_id: UUID, entries, *,
         }
         for tag in tags:
             category_relations.add((run_id, item_id, tag))
+        if signature:
+            receipts[signature] = {
+                "run_id": run_id,
+                "candidate_signature": signature,
+                "news_item_id": item_id,
+                "source_id": item.source,
+                "content_hash": _content_hash(item.content),
+                "committed_at": now(),
+            }
     from src.news.content_cache import cache_bodies
     await cache_bodies([entry[1] for entry in normalized], owner_id)
     await _upsert_news_items(session, identities)
@@ -256,6 +289,7 @@ async def save_kept_batch(session: AsyncSession, run_id: UUID, entries, *,
         {"run_id": run_id, "news_item_id": item_id, "tag": tag}
         for run_id, item_id, tag in sorted(category_relations, key=lambda row: (str(row[1]), row[2]))
     ])
+    await _upsert_candidate_receipts(session, list(receipts.values()))
 
 
 async def save_collected_news(session: AsyncSession, run_id: UUID, collected_at: datetime,

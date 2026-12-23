@@ -192,6 +192,20 @@ class CollectionSourceObservation(Base):
 collection_source_observations = CollectionSourceObservation.__table__
 
 
+class WorkflowCandidateReceipt(Base):
+    """Commit proof for one Workflow candidate signature in a task run."""
+    __tablename__ = 'workflow_candidate_receipts'
+    run_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('processing_runs.id', ondelete='CASCADE'), primary_key=True)
+    candidate_signature: Mapped[str] = mapped_column(String(64), primary_key=True)
+    news_item_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('news_items.id', ondelete='CASCADE'), nullable=False)
+    source_id: Mapped[str] = mapped_column(String(191), nullable=False)
+    content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    committed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+workflow_candidate_receipts = WorkflowCandidateReceipt.__table__
+
+
 # 字段说明同时写入 MySQL，数据库查看工具可直接显示。
 FIELD_COMMENTS = {'news_items': {'id': '用户范围内按规范化 URL 生成 UUID5；系统范围使用系统命名空间。',
                 'title': '来源提供的标题。',

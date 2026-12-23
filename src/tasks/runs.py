@@ -55,6 +55,8 @@ async def begin_run(sessions, run_id, snapshot):
             raise RunInProgress("该批次仍在执行，请稍后查询或使用新批次 ID")
         version = row["execution_version"] + 1
         summary = row["summary"]
+        if not paused:
+            summary = dict(summary, worker_retry_count=0)
         progress = summary.get("progress", {})
         if progress.get("phase") in ("waiting_device", "processing", "paused"):
             summary = dict(summary, progress=dict(progress, version=version, phase="processing"))
@@ -126,23 +128,37 @@ async def workflow_progress(sessions, owner_id):
 
 async def heartbeat(sessions, run_id, version):
     async with sessions.begin() as session:
-        await guard(session, run_id, version)
+        row = (await session.execute(select(processing_runs).where(
+            processing_runs.c.id == run_id).with_for_update())).mappings().one_or_none()
+        if (row is None or row["status"] != "running" or row["execution_version"] != version
+                or row["lease_expires_at"] <= now()):
+            raise ExecutionLost("批次已取消或执行权已失效")
+        if row["summary"].get("progress", {}).get("phase") == "pausing":
+            return False
         await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
             lease_expires_at=now() + timedelta(seconds=LEASE_SECONDS)))
+        return True
 
 
 @asynccontextmanager
 async def maintain_run_lease(sessions, run_id, version):
     owner = asyncio.current_task()
+    pause_requested = asyncio.Event()
 
-    async def check_active():
-        await heartbeat(sessions, run_id, version)
+    async def check_active(force=False):
+        if force:
+            active = await heartbeat(sessions, run_id, version)
+            if not active:
+                pause_requested.set()
+        return not pause_requested.is_set()
 
     async def pulse():
         while True:
-            await asyncio.sleep(HEARTBEAT_SECONDS)
+            await asyncio.sleep(5)
             try:
-                await check_active()
+                if not await heartbeat(sessions, run_id, version):
+                    pause_requested.set()
+                    return
             except Exception:
                 # 执行者失去租约后，先取消当前执行，防止继续处理任务。
                 owner.cancel(ExecutionLost("任务心跳未能确认执行权"))
@@ -195,6 +211,10 @@ async def pause_run(sessions, run_id, *, owner_id=None):
                                  row["summary"].get("progress", {}).get("phase") == "waiting_device")
             workflow_pause = workflow_run and status == "running" and not parked_for_device
             summary = row["summary"]
+            if workflow_pause:
+                # Existing DB transactions hold this same row lock, so they commit
+                # before pausing becomes visible. New guards reject pausing immediately.
+                version = row["execution_version"]
             progress = dict(summary.get("progress") or {}, version=version,
                             phase="pausing" if workflow_pause else "paused")
             summary = dict(summary, progress=progress)
@@ -206,15 +226,11 @@ async def pause_run(sessions, run_id, *, owner_id=None):
             if not workflow_run:
                 await session.execute(update(analysis_sessions).where(analysis_sessions.c.run_id == run_id)
                     .values(status="paused", finished_at=None, termination_reason=None))
-            # Device claims tied to the old version are revoked; the Workflow checkpoint
-            # retains the logical request so resume can create a fresh claim.
-            revoked = {str(uid) for uid in await session.scalars(delete(device_jobs).where(
-                device_jobs.c.run_id == run_id, device_jobs.c.result.is_(None)).returning(device_jobs.c.id))}
-            workflow = await session.scalar(select(task_outbox.c.workflow).where(task_outbox.c.run_id == run_id))
-            if revoked and workflow and workflow.get("jobs"):
-                workflow["jobs"] = {key: uid for key, uid in workflow["jobs"].items() if uid not in revoked}
-                await session.execute(update(task_outbox).where(task_outbox.c.run_id == run_id)
-                    .values(workflow=workflow))
+            # Preserve Workflow device job IDs and results for resume. The paused run
+            # cannot issue new claims, while already claimed requests may return.
+            if not workflow_run:
+                await session.execute(delete(device_jobs).where(
+                    device_jobs.c.run_id == run_id, device_jobs.c.result.is_(None)))
             redis_fence = version if workflow_run else None
         elif row["config_snapshot"].get("execution", {}).get("resolved_mode") == "workflow":
             redis_fence = row["execution_version"]
@@ -240,12 +256,20 @@ async def finish_pending_pause(sessions, run_id):
                 row["summary"].get("progress", {}).get("phase") != "pausing"):
             return False
         summary = row["summary"]
-        progress = dict(summary.get("progress") or {}, phase="paused")
+        version = row["execution_version"] + 1
+        progress = dict(summary.get("progress") or {}, version=version, phase="paused")
         summary = dict(summary, progress=progress)
         await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
-            status="paused", lease_expires_at=now(), summary=summary))
+            status="paused", execution_version=version, lease_expires_at=now(), summary=summary))
         await session.execute(update(analysis_sessions).where(analysis_sessions.c.run_id == run_id)
             .values(status="paused", finished_at=None, termination_reason=None))
+    if row is not None and row["status"] == "running":
+        from src.workflow.redis_streams import fence_workflow_run
+        try:
+            await fence_workflow_run(run_id, version, status="paused")
+        except Exception as exc:
+            log_event(logger, logging.ERROR, "workflow_pause_redis_fence_failed",
+                      run_id=run_id, error_type=type(exc).__name__)
     return True
 
 
@@ -375,6 +399,12 @@ async def resume_run(sessions, run_id, *, owner_id=None, limits=None):
         await session.execute(pg_insert(task_outbox).values(
             run_id=run_id, available_at=timestamp, pending_since=timestamp, dispatch_count=0
         ).on_conflict_do_update(index_elements=[task_outbox.c.run_id], set_=outbox_update))
+        if paused and row["config_snapshot"].get("execution", {}).get("resolved_mode") == "workflow":
+            # Reuse the durable device request identity but clear stale claims and
+            # extend its claim window after a potentially long user pause.
+            await session.execute(update(device_jobs).where(
+                device_jobs.c.run_id == run_id, device_jobs.c.result.is_(None)).values(
+                    claim=None, expires_at=timestamp + timedelta(days=1)))
         await notify_workflow(session)
     with span("api.resume", run_id=run_id, start_time=started, kind=trace.SpanKind.SERVER):
         return "queued"
@@ -393,6 +423,51 @@ async def fail_unclaimed(sessions, run_id, error_type, *, expected_version):
         await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
             status="failed", finished_at=now(), execution_version=row["execution_version"] + 1))
         await queue_terminal_notification(session, run_id)
+
+
+async def schedule_worker_retry(sessions, run_id, *, expected_version, max_retries=3):
+    """Move a failed execution to a bounded retry while retaining durable Workflow state."""
+    retry_delay = None
+    new_version = None
+    async with sessions.begin() as session:
+        row = (await session.execute(select(processing_runs).where(
+            processing_runs.c.id == run_id).with_for_update())).mappings().one_or_none()
+        if (row is None or row["status"] != "failed" or
+                row["execution_version"] != expected_version):
+            return None
+        retries = int(row["summary"].get("worker_retry_count", 0))
+        if retries >= max_retries:
+            return None
+        retry_delay = min(5 * (2 ** retries), 60)
+        timestamp = now()
+        new_version = row["execution_version"] + 1
+        progress = dict(row["summary"].get("progress") or {},
+                        version=new_version, phase="processing")
+        summary = dict(row["summary"], worker_retry_count=retries + 1, progress=progress)
+        await session.execute(update(processing_runs).where(
+            processing_runs.c.id == run_id).values(
+                status="queued", execution_version=new_version, finished_at=None,
+                lease_expires_at=timestamp, summary=summary))
+        existing_outbox = await session.scalar(select(task_outbox.c.run_id).where(
+            task_outbox.c.run_id == run_id))
+        if existing_outbox:
+            await session.execute(update(task_outbox).where(task_outbox.c.run_id == run_id).values(
+                available_at=timestamp + timedelta(seconds=retry_delay), pending_since=timestamp,
+                dispatch_attempts=0, delivery_failed=False))
+        else:
+            await session.execute(pg_insert(task_outbox).values(
+                run_id=run_id, available_at=timestamp + timedelta(seconds=retry_delay),
+                pending_since=timestamp, dispatch_count=0))
+        from src.db.mysql import notify_workflow
+        await notify_workflow(session)
+    if new_version is not None and row["config_snapshot"].get("execution", {}).get("resolved_mode") == "workflow":
+        from src.workflow.redis_streams import fence_workflow_run
+        try:
+            await fence_workflow_run(run_id, new_version, status="queued")
+        except Exception as exc:
+            log_event(logger, logging.ERROR, "workflow_retry_redis_fence_failed",
+                      run_id=run_id, version=new_version, error_type=type(exc).__name__)
+    return retry_delay
 
 
 def _run_query():
@@ -488,6 +563,7 @@ class ReconcileResult(BaseModel):
 async def reconcile_runs(sessions, settings):
     """分批修复待处理任务；只回收过期执行权，不干预持有有效租约的 worker。"""
     result = ReconcileResult()
+    redis_fences = []
     async with sessions.begin() as session:
         if not await lock_dispatcher(session):
             return result
@@ -512,11 +588,14 @@ async def reconcile_runs(sessions, settings):
             if (row["status"] == "running" and
                     row["summary"].get("progress", {}).get("phase") == "pausing"):
                 summary = row["summary"]
-                progress = dict(summary.get("progress") or {}, phase="paused")
+                version = row["execution_version"] + 1
+                progress = dict(summary.get("progress") or {}, version=version, phase="paused")
                 await session.execute(update(processing_runs).where(
                     processing_runs.c.id == row["id"]).values(
-                        status="paused", lease_expires_at=timestamp,
+                        status="paused", execution_version=version, lease_expires_at=timestamp,
                         summary=dict(summary, progress=progress)))
+                if row["config_snapshot"].get("execution", {}).get("resolved_mode") == "workflow":
+                    redis_fences.append((row["id"], version, "paused"))
                 result.recovered += 1
                 continue
             pending_since = row["pending_since"] or row["started_at"]
@@ -546,11 +625,22 @@ async def reconcile_runs(sessions, settings):
                 ).values(status="pending"))
                 result.failed += 1
             elif row["status"] == "running":
+                version = row["execution_version"] + 1
                 await session.execute(update(processing_runs).where(processing_runs.c.id == row["id"]).values(
-                    status="queued", lease_expires_at=timestamp, execution_version=row["execution_version"] + 1))
+                    status="queued", lease_expires_at=timestamp, execution_version=version))
                 await session.execute(update(task_outbox).where(task_outbox.c.run_id == row["id"]).values(
                     pending_since=timestamp))
+                if row["config_snapshot"].get("execution", {}).get("resolved_mode") == "workflow":
+                    redis_fences.append((row["id"], version, "queued"))
                 result.recovered += 1
+    if redis_fences:
+        from src.workflow.redis_streams import fence_workflow_run
+        for run_id, version, status in redis_fences:
+            try:
+                await fence_workflow_run(run_id, version, status=status)
+            except Exception as exc:
+                log_event(logger, logging.ERROR, "workflow_recovery_redis_fence_failed",
+                          run_id=run_id, version=version, error_type=type(exc).__name__)
     return result
 
 

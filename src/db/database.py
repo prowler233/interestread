@@ -21,6 +21,7 @@ async def guard(session, run_id, version):
     if row is None:
         raise ExecutionLost("批次已删除或执行权已失效")
     if (row["status"] != "running" or row["execution_version"] != version
+            or row["summary"].get("progress", {}).get("phase") == "pausing"
             or row["lease_expires_at"] <= now()):
         raise ExecutionLost("批次已取消或执行权已失效")
     return row

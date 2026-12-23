@@ -13,7 +13,8 @@ from sqlalchemy import func, select, update
 from src.sources.settings import CrawlSettings, NewsNowSettings, PlatformSettings, RAJSettings, RAJSource
 from src.db.database import now
 from src.news.persistence import save_kept_batch
-from src.db.tables import collection_observations, news_items, user_devices
+from src.db.tables import (collection_observations, news_items, user_devices,
+                           workflow_candidate_receipts)
 from src.workflow.filter import FilterOutcome
 from src.news.models import NewsItem
 from src.tasks.runs import begin_run, get_run_record, submit_run
@@ -328,6 +329,33 @@ class KeptBatchWriterTests(AccountDatabaseFixture):
         self.assertEqual(len(news), 2)
         self.assertEqual({row["filter_status"] for row in second}, {"kept"})
         self.assertNotIn("pending", {row["filter_status"] for row in news})
+
+    async def test_candidate_receipts_commit_distinct_content_with_business_rows(self):
+        from src.workflow.redis_streams import candidate_signature
+        user = await self.register("alice")
+        owner = UUID(user["id"])
+        run = uuid4()
+        snapshot = {"fixture": "candidate-receipt"}
+        await submit_run(self.sessions, snapshot, run, owner_id=owner)
+        await begin_run(self.sessions, run, snapshot)
+        first = NewsItem(channel="feed", source="wire", title="同一篇文章",
+            url="https://batch.example/revised", content="原始正文", observed_at=now())
+        second = first.model_copy(update={"content": "修订后的完整正文", "observed_at": now() + timedelta(seconds=1)})
+        first_signature, second_signature = candidate_signature(first), candidate_signature(second)
+        self.assertNotEqual(first_signature, second_signature)
+        first_outcome = FilterOutcome(index=0, status="kept", reason="命中", tags=["主题 / 节"])
+        second_outcome = FilterOutcome(index=1, status="kept", reason="命中", tags=["主题 / 节"])
+        async with self.sessions.begin() as session:
+            await save_kept_batch(session, run,
+                [(1, first, first_outcome, first_signature),
+                 (2, second, second_outcome, second_signature)], owner_id=owner)
+        async with self.sessions() as session:
+            receipts = (await session.execute(select(workflow_candidate_receipts).where(
+                workflow_candidate_receipts.c.run_id == run).order_by(
+                    workflow_candidate_receipts.c.candidate_signature))).mappings().all()
+        self.assertEqual({row["candidate_signature"] for row in receipts},
+                         {first_signature, second_signature})
+        self.assertEqual(len({row["content_hash"] for row in receipts}), 2)
 
 
 class LocalHttpCollectionUnitTests(unittest.IsolatedAsyncioTestCase):

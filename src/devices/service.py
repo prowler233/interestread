@@ -324,8 +324,10 @@ async def exchange(sessions, token, body):
         if device["seen_at"] is None or device["seen_at"] < now() - timedelta(seconds=20):
             await session.execute(update(devices).where(devices.c.id == uid).values(seen_at=now()))
         if body.capabilities is not None:
+            retained_run = select(runs.c.id).where(runs.c.id == jobs.c.run_id,
+                runs.c.status.in_(("queued", "running", "paused"))).exists()
             await session.execute(delete(jobs).where(jobs.c.device_id == uid,
-                jobs.c.expires_at < now() - timedelta(days=1)))
+                jobs.c.expires_at < now() - timedelta(days=1), ~retained_run))
             found = list(body.capabilities)
             if body.bridge in ("missing", "error") and not any(is_platform_capability(k) for k in found):
                 # 临时诊断失败不能清空已保存授权；旧平台等待重新发现。
@@ -360,7 +362,8 @@ async def exchange(sessions, token, body):
         valid = select(jobs).join(runs).where(jobs.c.device_id == uid,
             runs.c.owner_id == device["user_id"],
             or_(and_(runs.c.status == "running", jobs.c.version == runs.c.execution_version,
-                     runs.c.lease_expires_at > now()),
+                     runs.c.lease_expires_at > now(),
+                     func.coalesce(runs.c.summary["progress"]["phase"].astext, "") != "pausing"),
                 and_(runs.c.status.in_(("queued", "running")), jobs.c.version == generation)),
             jobs.c.expires_at > now(), jobs.c.result.is_(None),
             jobs.c.capability.in_(available)).with_for_update(skip_locked=not body.job_id)
@@ -373,7 +376,10 @@ async def exchange(sessions, token, body):
                 return reply({})
             valid = valid.where(jobs.c.id == body.job_id, jobs.c.claim == body.claim)
         else:
-            valid = valid.where(jobs.c.claim.is_(None)).order_by(jobs.c.expires_at)
+            valid = valid.where(jobs.c.claim.is_(None), or_(
+                runs.c.status != "running",
+                func.coalesce(runs.c.summary["progress"]["phase"].astext, "") != "pausing",
+            )).order_by(jobs.c.expires_at)
             # 同一设备的同站点只能有一个在途 OpenCLI 请求；跨站点继续领取。
             # 设备行锁把检查与领取放在同一事务，多个 Worker 共用 token 时也不会抢同一会话。
             active = jobs.alias("active_site_jobs")
@@ -384,7 +390,8 @@ async def exchange(sessions, token, body):
                 active.c.device_id == uid, active.c.claim.is_not(None),
                 active.c.result.is_(None), active.c.expires_at > now(),
                 or_(and_(active_runs.c.status == "running", active.c.version == active_runs.c.execution_version,
-                         active_runs.c.lease_expires_at > now()),
+                         active_runs.c.lease_expires_at > now(),
+                         func.coalesce(active_runs.c.summary["progress"]["phase"].astext, "") != "pausing"),
                     and_(active_runs.c.status.in_(("queued", "running")), active.c.version == active_generation)),
                 func.split_part(active.c.capability, " ", 1) == func.split_part(jobs.c.capability, " ", 1),
             ).correlate(jobs).exists()

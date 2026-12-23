@@ -1,5 +1,6 @@
 """Redis-backed idempotency and recovery tests for the Workflow stage boundary."""
 import unittest
+import asyncio
 from uuid import uuid4
 
 from src.news.models import NewsItem
@@ -15,7 +16,7 @@ class WorkflowStreamsTests(unittest.IsolatedAsyncioTestCase):
         await self.streams.initialize(3, {"主题 / 甲": 2, "主题 / 乙": 2}, resuming=False)
 
     async def asyncTearDown(self):
-        await self.streams.clear_after_completion()
+        await self.streams.redis.delete(*await self.streams.redis.keys(self.streams.base + "*"))
         await self.streams.close()
 
     @staticmethod
@@ -43,6 +44,12 @@ class WorkflowStreamsTests(unittest.IsolatedAsyncioTestCase):
         meta = await self.streams.redis.hgetall(self.streams.meta)
         self.assertEqual((int(meta["collected"]), int(meta["duplicate_urls"])), (2, 1))
         self.assertEqual((await self.streams.pending_counts())["pending_filter"], 2)
+
+    async def test_candidate_signature_changes_when_same_article_has_new_body(self):
+        first = self.item()
+        changed = first.model_copy(update={"content": "同一篇文章更新后的正文"})
+        self.assertEqual(first.url, changed.url)
+        self.assertNotEqual(candidate_signature(first), candidate_signature(changed))
 
     async def test_candidate_offer_reports_failed_without_partial_hash_write(self):
         item = self.item()
@@ -126,6 +133,108 @@ class WorkflowStreamsTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(repaired["stream2_id"], store_stream_id)
         entries = await self.streams.read_store("store-repair", count=1)
         self.assertEqual(entries[0][1]["candidate"], signature)
+
+    async def test_runtime_compensation_requeues_acked_pending_but_not_valid_pel(self):
+        lost = self.item(title="已误确认但未完成")
+        lost_signature = candidate_signature(lost)
+        await self.streams.offer(lost_signature, lost, index=0)
+        first = await self.streams.read_filter("runtime-repair", count=1)
+        self.assertEqual(len(first), 1)
+        await self.streams.redis.xack(self.streams.filter_stream, "interestread_filter_v1", first[0][0])
+        self.assertEqual(await self.streams.repair_missing_messages(limit=256), 1)
+        requeued = await self.streams.read_filter("runtime-repair", count=1)
+        self.assertEqual(requeued[0][1]["candidate"], lost_signature)
+
+        active = self.item(title="仍在 PEL 中")
+        active_signature = candidate_signature(active)
+        await self.streams.offer(active_signature, active, index=1)
+        active_entries = await self.streams.read_filter("runtime-repair", count=1)
+        self.assertEqual(active_entries[0][1]["candidate"], active_signature)
+        before = await self.streams.redis.xlen(self.streams.filter_stream)
+        self.assertEqual(await self.streams.repair_missing_messages(limit=256), 0)
+        self.assertEqual(await self.streams.redis.xlen(self.streams.filter_stream), before)
+
+    async def test_unproven_stored_candidate_is_replayed_without_quota_or_stat_increment(self):
+        item = self.item()
+        signature = candidate_signature(item)
+        await self.streams.offer(signature, item, index=0)
+        entries = await self.streams.read_filter("unproven", count=1)
+        await self.streams.finish_filter(signature, entries[0][0],
+            FilterOutcome(index=0, status="kept", reason="命中", tags=["主题 / 甲"]), uuid4())
+        store = await self.streams.read_store("unproven", count=1)
+        await self.streams.finish_store(signature, store[0][0])
+        before = await self.streams.redis.hgetall(self.streams.quotas)
+        self.assertEqual((await self.streams.pending_counts())["pending_store"], 0)
+
+        await self.streams.demote_unproven_stored(signature)
+        after = await self.streams.redis.hgetall(self.streams.quotas)
+        self.assertEqual((await self.streams.pending_counts())["pending_store"], 1)
+        self.assertEqual((after["task"], after["tag:主题 / 甲"]),
+                         (before["task"], before["tag:主题 / 甲"]))
+        self.assertEqual(int((await self.streams.redis.hgetall(self.streams.meta))["collected"]), 1)
+
+    async def test_stream_only_loss_rebuilds_both_streams_from_candidate_hash(self):
+        first = self.item(title="待筛选")
+        first_signature = candidate_signature(first)
+        await self.streams.offer(first_signature, first, index=0)
+        second = self.item(title="待入库", source="wire-2")
+        second_signature = candidate_signature(second)
+        await self.streams.offer(second_signature, second, index=1)
+        entries = await self.streams.read_filter("stream-loss", count=2)
+        store_message = await self.streams.finish_filter(second_signature, entries[1][0],
+            FilterOutcome(index=1, status="kept", reason="命中", tags=["主题 / 甲"]), uuid4())
+        self.assertEqual(store_message[0], "pending_store")
+        await self.streams.redis.delete(self.streams.filter_stream, self.streams.store_stream)
+
+        await self.streams.initialize(3, {"主题 / 甲": 2}, resuming=True)
+        self.assertEqual(self.streams.recovery_class, "stream_only_loss")
+        repaired_filter = await self.streams.read_filter("stream-loss-new", count=10)
+        repaired_store = await self.streams.read_store("stream-loss-new", count=10)
+        self.assertEqual({row[1]["candidate"] for row in repaired_filter}, {first_signature})
+        self.assertEqual({row[1]["candidate"] for row in repaired_store}, {second_signature})
+
+    async def test_critical_hash_loss_discards_stale_cursor_and_rebuilds_quota_from_rows(self):
+        item = self.item()
+        await self.streams.offer(candidate_signature(item), item, index=0)
+        await self.streams.redis.hset(self.streams.polling, "state", '{"sources":{"wire":{"rounds":{"old":9}}}}')
+        await self.streams.redis.delete(self.streams.candidates)
+
+        await self.streams.initialize(3, {"主题 / 甲": 2}, resuming=True)
+        self.assertEqual(self.streams.recovery_class, "critical_loss")
+        self.assertIsNone(await self.streams.redis.hget(self.streams.polling, "state"))
+        self.assertEqual(await self.streams.redis.hlen(self.streams.urls), 0)
+        meta = await self.streams.redis.hgetall(self.streams.meta)
+        self.assertEqual(meta["data_loss_risk"], "1")
+        identity = str(uuid4())
+        await self.streams.seed_committed({identity: ["主题 / 甲"]})
+        quota = await self.streams.redis.hgetall(self.streams.quotas)
+        self.assertEqual((quota["task"], quota["tag:主题 / 甲"]), ("1", "1"))
+
+    async def test_concurrent_platform_page_updates_merge_source_snapshots(self):
+        second = WorkflowStreams(self.streams.redis, self.run_id, self.version)
+        setup = []
+        for source, title in (("wire", "平台甲"), ("other", "平台乙")):
+            item = self.item(source=source, title=title)
+            signature = candidate_signature(item)
+            page_key = self.streams.page_key(source, "section", title, 0)
+            state_key = f"{source}\x1fsection\x1f{title}"
+            await self.streams.store_page(page_key, {"items": [item.model_dump(mode="json")]},
+                                          state_key=state_key)
+            await self.streams.offer(signature, item, index=len(setup), page_id=page_key)
+            setup.append((source, signature, page_key, state_key))
+        snapshots = [
+            {"sources": {source: {"cursor": {"section": index}, "rounds": {}}}}
+            for index, (source, *_rest) in enumerate(setup)
+        ]
+        async def advance(owner, row, snapshot):
+            source, signature, page_key, state_key = row
+            await owner.advance_page(page_key, state_key=state_key, expected_page=0,
+                keyword_index=0, keyword_count=1, cursor_key=f"{source}\x1fsection",
+                exhausted=False, signatures=[signature], polling_snapshot=snapshot, source_id=source)
+        await asyncio.gather(advance(self.streams, setup[0], snapshots[0]),
+                             advance(second, setup[1], snapshots[1]))
+        state = await self.streams.polling_state()
+        self.assertEqual(set(state["sources"]), {"wire", "other"})
 
     async def test_old_execution_version_cannot_write_after_pause_fence(self):
         await fence_workflow_run(self.run_id, 2, status="paused")

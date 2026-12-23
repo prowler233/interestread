@@ -90,7 +90,8 @@ class WorkflowStages(LocalStreamingFixture):
         await self.step(run)
         new_job = await self.claim()
         self.assertEqual(new_job["query"], pending["query"])
-        self.assertNotEqual(new_job["job_id"], pending["job_id"])
+        self.assertEqual(new_job["job_id"], pending["job_id"])
+        self.assertNotEqual(new_job["claim"], pending["claim"])
         self.assertTrue((await self.reply(new_job, [
             {"title": "芯片发布", "url": "https://news.example/chip"}]))["accepted"])
         result = await self.step(run)

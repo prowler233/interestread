@@ -68,6 +68,10 @@ class CollectionFailure(BaseModel):
     http_status: int | None = Field(default=None, exclude=True)
     trace_id: str | None = None
     stop_source: bool = False
+
+
+class CollectionPaused(Exception):
+    """The workflow requested a pause before another source request was started."""
     error_code: ErrorCode | None = None
 
     @computed_field
@@ -487,7 +491,7 @@ async def _collect_source(settings, source, on_error=None, *,
 
 async def _collect_search_source(settings, source, queries, on_error, *,
                                  coordinator=None, emit=None, query_tags=None,
-                                 query_labels=None):
+                                 query_labels=None, inflight_gate=None):
     if not queries:
         summary = CollectionSourceResult(source_id=source.id, channel="opencli", status="failed",
             raw_count=None, valid_count=0, skipped_count=0, skip_reasons={}, raw_unknown_count=1)
@@ -506,6 +510,8 @@ async def _collect_search_source(settings, source, queries, on_error, *,
     duplicates, limited, capped, previous = (saved.get(k, 0) for k in ("duplicates", "limited", "capped", "count"))
     accepted_urls = set(saved.get("accepted_urls", ()))
     for number, query in enumerate(queries):
+        if inflight_gate is not None and not await inflight_gate():
+            raise CollectionPaused
         if results and results[-1].failure and results[-1].failure.stop_source:
             break
         if number < len(results):
@@ -656,7 +662,8 @@ async def _collect_polling_source(settings, source, controller, coordinator, *,
                     source_id, section, keyword, coordinator):
                 continue
             if inflight_gate is not None:
-                await inflight_gate()
+                if not await inflight_gate():
+                    raise CollectionPaused
                 if coordinator.reached():
                     break
             rounds_used = job["round"]
@@ -672,7 +679,7 @@ async def _collect_polling_source(settings, source, controller, coordinator, *,
                 first_page = await page_store.page(first_key)
                 if first_page and first_page.get("non_paginated"):
                     cached = first_page.get("items", [])
-            if stored_page is None and cached is None and controller.run_id:
+            if stored_page is None and cached is None and controller.run_id and page_store is None:
                 try:
                     cached = await load_cached_keyword_results(controller.run_id, source_id, keyword)
                 except Exception:
@@ -706,7 +713,7 @@ async def _collect_polling_source(settings, source, controller, coordinator, *,
                         expected_page=rounds_used, keyword_index=job["keyword_index"],
                         keyword_count=len(section.keywords), cursor_key=f"{source_id}\x1f{section.key}",
                         exhausted=exhausted, signatures=signatures,
-                        polling_snapshot=controller.export_state())
+                        polling_snapshot=controller.export_state(), source_id=source_id)
                 continue
             if cached is not None:
                 start = rounds_used * page_size
@@ -736,7 +743,7 @@ async def _collect_polling_source(settings, source, controller, coordinator, *,
                 exhausted = start + page_size >= len(cached) or len(page_raw) < page_size
                 if exhausted:
                     controller.exhaust_keyword(source_id, section, keyword)
-                    if controller.run_id:
+                    if controller.run_id and page_store is None:
                         try:
                             await clear_cached_keyword_results(controller.run_id, source_id, keyword)
                         except Exception:
@@ -746,7 +753,7 @@ async def _collect_polling_source(settings, source, controller, coordinator, *,
                         expected_page=rounds_used, keyword_index=job["keyword_index"],
                         keyword_count=len(section.keywords), cursor_key=f"{source_id}\x1f{section.key}",
                         exhausted=exhausted, signatures=signatures,
-                        polling_snapshot=controller.export_state())
+                        polling_snapshot=controller.export_state(), source_id=source_id)
                 continue
             fallback_limit = max(1, min(int(getattr(source, "max_limit", 100) or 100), 100))
             cursor = controller.page_cursor(section.key, rounds_used,
@@ -800,7 +807,8 @@ async def _collect_polling_source(settings, source, controller, coordinator, *,
                     expected_page=rounds_used, keyword_index=job["keyword_index"],
                     keyword_count=len(section.keywords),
                     cursor_key=f"{source_id}\x1f{section.key}", exhausted=exhausted,
-                    signatures=signatures, polling_snapshot=controller.export_state())
+                    signatures=signatures, polling_snapshot=controller.export_state(),
+                    source_id=source_id)
                 continue
             # Preserve the legacy test adapter when no durable stream owner was supplied.
             controller.commit_query(source_id, job)
@@ -822,7 +830,7 @@ async def _collect_polling_source(settings, source, controller, coordinator, *,
                     controller.add_result(source_id, result.summary, len(accepted), dropped)
                     if len(raw_items) <= page_size:
                         controller.exhaust_keyword(source_id, section, keyword)
-                        if controller.run_id:
+                        if controller.run_id and page_store is None:
                             try:
                                 await clear_cached_keyword_results(
                                     controller.run_id, source_id, keyword)
@@ -917,7 +925,8 @@ async def collect_result(settings: CrawlSettings | None = None, *, on_error=None
             if coordinator.reached():
                 return
             if inflight_gate is not None:
-                await inflight_gate()
+                if not await inflight_gate():
+                    return
             if coordinator.reached():
                 return
             if not stage and position > 0 and settings.interval:
@@ -944,13 +953,18 @@ async def collect_result(settings: CrawlSettings | None = None, *, on_error=None
                     results[index] = await _collect_search_source(
                         settings, source, source_queries, on_error,
                         coordinator=coordinator, emit=emit,
-                        query_tags=query_tags, query_labels=query_labels)
+                        query_tags=query_tags, query_labels=query_labels,
+                        inflight_gate=inflight_gate)
                 else:
                     results[index] = await _collect_source(
                         settings, source, on_error, coordinator=coordinator, emit=emit,
                         query_tags=(query_tags or {}).get(getattr(source, "query", None), ()))
             except DevicePending:
                 # 一个未回传来源占一个设备并发名额，其他来源继续消费。
+                return
+            except CollectionPaused:
+                # Do not mark a partially polled source as complete; Redis owns its
+                # raw page and candidate state for the next execution.
                 return
             if on_source is not None:
                 await on_source(index, source, results[index].items)

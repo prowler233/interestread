@@ -19,7 +19,8 @@ from src.db.database import ExecutionLost, guard, now
 from src.analysis.store import AnalysisStore
 from src.db.tables import metadata, processing_runs, processing_errors, task_outbox
 from src.tasks.dispatch import DispatchAdmission, DispatchDecision
-from src.tasks.runs import begin_run, cancel_run, heartbeat, pause_run, reconcile_runs, resume_run, submit_run
+from src.tasks.runs import (begin_run, cancel_run, finish_pending_pause, heartbeat, mark_terminated,
+    pause_run, reconcile_runs, resume_run, schedule_worker_retry, submit_run)
 from src.tasks.worker import dispatch_one, execute_run
 
 
@@ -128,6 +129,105 @@ class DispatchDatabaseTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["resume_count"], 0)
         self.assertGreater(state["deadline_at"], now() + timedelta(seconds=85))
         self.assertEqual(state["status"], "running")
+
+    async def test_workflow_pause_drains_before_version_fence_and_survives_repeated_resume(self):
+        from unittest.mock import AsyncMock
+        snapshot = {"execution": {"resolved_mode": "workflow"}}
+        run_id = await submit_run(self.sessions, snapshot)
+        version, _ = await begin_run(self.sessions, run_id, snapshot)
+        async with self.sessions.begin() as session:
+            row = (await session.execute(select(processing_runs).where(
+                processing_runs.c.id == run_id))).mappings().one()
+            await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
+                summary={**row["summary"], "progress": {"phase": "processing", "version": version}}))
+        with patch("src.workflow.redis_streams.fence_workflow_run", new=AsyncMock()) as fence:
+            first = await pause_run(self.sessions, run_id)
+            self.assertEqual(first["status"], "running")
+            self.assertEqual(first["summary"]["progress"]["phase"], "pausing")
+            self.assertEqual(first["execution_version"], version)
+            again = await pause_run(self.sessions, run_id)
+            self.assertEqual(again["execution_version"], version)
+            self.assertFalse(await heartbeat(self.sessions, run_id, version))
+            with self.assertRaises(ExecutionLost):
+                async with self.sessions.begin() as session:
+                    await guard(session, run_id, version)
+            self.assertTrue(await finish_pending_pause(self.sessions, run_id))
+            paused = await self.run_row(run_id)
+            self.assertEqual((paused["status"], paused["execution_version"],
+                              paused["summary"]["progress"]["phase"]),
+                             ("paused", version + 1, "paused"))
+            fence.assert_awaited()
+
+            with patch("src.db.mysql.notify_workflow", new=AsyncMock()):
+                self.assertEqual(await resume_run(self.sessions, run_id), "queued")
+                resumed, _ = await begin_run(self.sessions, run_id, snapshot)
+                async with self.sessions.begin() as session:
+                    row = (await session.execute(select(processing_runs).where(
+                        processing_runs.c.id == run_id))).mappings().one()
+                    await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
+                        summary={**row["summary"], "progress": {"phase": "processing", "version": resumed}}))
+                second_pause = await pause_run(self.sessions, run_id)
+                self.assertEqual(second_pause["summary"]["progress"]["phase"], "pausing")
+                self.assertTrue(await finish_pending_pause(self.sessions, run_id))
+                final = await self.run_row(run_id)
+                self.assertEqual((final["status"], final["execution_version"]), ("paused", resumed + 1))
+
+    async def test_server_death_during_pausing_reconciles_to_fenced_paused(self):
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        snapshot = {"execution": {"resolved_mode": "workflow"}}
+        run_id = await submit_run(self.sessions, snapshot)
+        version, _ = await begin_run(self.sessions, run_id, snapshot)
+        async with self.sessions.begin() as session:
+            row = (await session.execute(select(processing_runs).where(
+                processing_runs.c.id == run_id))).mappings().one()
+            await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
+                summary={**row["summary"], "progress": {"phase": "processing", "version": version}}))
+        with patch("src.workflow.redis_streams.fence_workflow_run", new=AsyncMock()):
+            await pause_run(self.sessions, run_id)
+            async with self.sessions.begin() as session:
+                await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
+                    lease_expires_at=now() - timedelta(seconds=1)))
+            result = await reconcile_runs(self.sessions, SimpleNamespace(
+                pending_timeout_seconds=60, max_dispatch_attempts=5,
+                reconcile_batch_size=100))
+        paused = await self.run_row(run_id)
+        self.assertEqual(result.recovered, 1)
+        self.assertEqual((paused["status"], paused["execution_version"],
+                          paused["summary"]["progress"]["phase"]),
+                         ("paused", version + 1, "paused"))
+
+    async def test_worker_retry_budget_is_finite_and_preserves_workflow_checkpoint(self):
+        from unittest.mock import AsyncMock
+        snapshot = {"execution": {"resolved_mode": "workflow"}}
+        run_id = await submit_run(self.sessions, snapshot)
+        version, _ = await begin_run(self.sessions, run_id, snapshot)
+        checkpoint = {"generation": version, "jobs": {"feed": str(uuid4())}}
+        async with self.sessions.begin() as session:
+            await session.execute(update(task_outbox).where(task_outbox.c.run_id == run_id).values(
+                workflow=checkpoint))
+        with patch("src.workflow.redis_streams.fence_workflow_run", new=AsyncMock()), \
+             patch("src.db.mysql.notify_workflow", new=AsyncMock()):
+            await mark_terminated(self.sessions, run_id, version, "failed")
+            first = await schedule_worker_retry(self.sessions, run_id,
+                expected_version=version, max_retries=2)
+            queued = await self.run_row(run_id)
+            self.assertEqual((first, queued["status"], queued["summary"]["worker_retry_count"]),
+                             (5, "queued", 1))
+            self.assertEqual((await self.outbox(run_id))["workflow"], checkpoint)
+            retry_version, _ = await begin_run(self.sessions, run_id, snapshot)
+            await mark_terminated(self.sessions, run_id, retry_version, "failed")
+            second = await schedule_worker_retry(self.sessions, run_id,
+                expected_version=retry_version, max_retries=2)
+            final_version = (await self.run_row(run_id))["execution_version"]
+            self.assertEqual(second, 10)
+            await begin_run(self.sessions, run_id, snapshot)
+            row = await self.run_row(run_id)
+            self.assertEqual(row["execution_version"], final_version + 1)
+            # The budget is exhausted; another failed execution receives no automatic retry.
+            await mark_terminated(self.sessions, run_id, row["execution_version"], "failed")
+            self.assertIsNone(await schedule_worker_retry(self.sessions, run_id,
+                expected_version=row["execution_version"], max_retries=2))
 
     async def test_analysis_renews_during_setup_and_failure_write(self):
         from src.analysis.service import execute_analysis

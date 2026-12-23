@@ -78,7 +78,7 @@ class NewsBatchWriter:
         else:
             await self.abort()
 
-    async def submit(self, position: int, item, outcome=None) -> None:
+    async def submit(self, position: int, item, outcome=None, signature: str | None = None) -> None:
         if self.error is not None:
             raise self.error
         while True:
@@ -89,13 +89,13 @@ class NewsBatchWriter:
                 self.error = exception or PendingWriteError("入选资讯写入任务已停止")
                 raise self.error
             try:
-                await asyncio.wait_for(self.queue.put((int(position), item, outcome)), timeout=0.05)
+                await asyncio.wait_for(self.queue.put((int(position), item, outcome, signature)), timeout=0.05)
                 return
             except asyncio.TimeoutError:
                 continue
 
-    async def put(self, position: int, item, outcome=None) -> None:
-        await self.submit(position, item, outcome)
+    async def put(self, position: int, item, outcome=None, signature: str | None = None) -> None:
+        await self.submit(position, item, outcome, signature)
 
     push = submit
 

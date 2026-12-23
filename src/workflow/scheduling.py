@@ -1,6 +1,7 @@
 """Workflow 管道在途水位与按小标题/关键词轮询的采集状态。"""
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
 from math import ceil
 from typing import Any
@@ -25,7 +26,6 @@ class InflightTracker:
         self.paused = False
         self._stages: dict[Any, str] = {}
         self._counts: dict[str, int] = {stage: 0 for stage in INFLIGHT_STAGES}
-        import asyncio
         self._resume = asyncio.Event()
         self._resume.set()
 
@@ -61,10 +61,16 @@ class InflightTracker:
             self._counts[old] -= 1
         self._refresh_pause()
 
-    async def wait_allowed(self) -> None:
+    async def wait_allowed(self, active=None) -> bool:
         """采集侧调用：高水位暂停等待，直到在途总量降到低水位。"""
         while self.paused:
-            await self._resume.wait()
+            if active is not None and not await active():
+                return False
+            try:
+                await asyncio.wait_for(self._resume.wait(), timeout=0.1 if active else None)
+            except asyncio.TimeoutError:
+                pass
+        return True
 
     def snapshot(self) -> dict:
         return {

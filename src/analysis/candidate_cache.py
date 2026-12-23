@@ -67,10 +67,20 @@ class CandidateCache:
 class PayloadCache(CandidateCache):
     """设备原始回传只存 Redis，数据库仅存完成状态和缓存引用。"""
 
+    def __init__(self, session_id):
+        # Device results are referenced by durable DB jobs and may outlive a long
+        # user pause. Redis uses AOF + noeviction for these run payloads.
+        super().__init__(session_id, ttl=0)
+
     async def save(self, key, payload):
         import json
         cache_key = f"{self.prefix}:payload:{key}"
-        await self._call(lambda client: client.set(cache_key, json.dumps(payload, ensure_ascii=False), ex=self.ttl))
+        async def write(client):
+            value = json.dumps(payload, ensure_ascii=False)
+            if self.ttl:
+                return await client.set(cache_key, value, ex=self.ttl)
+            return await client.set(cache_key, value)
+        await self._call(write)
         return {"ok": payload.get("ok", False), "cache_key": cache_key,
                 **({"trace_id": payload["trace_id"]} if payload.get("trace_id") else {}),
                 **({"error_code": payload["error_code"]} if payload.get("error_code") else {}),
