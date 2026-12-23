@@ -261,6 +261,7 @@ def configure_metadata(metadata):
             feeds.constraints.remove(constraint)
     statements = {
         'news_items': "ADD COLUMN _owner_scope CHAR(32) GENERATED ALWAYS AS (COALESCE(owner_id, '')) STORED, ADD COLUMN _url_hash BINARY(32) GENERATED ALWAYS AS (UNHEX(SHA2(normalized_url, 256))) STORED, ADD UNIQUE INDEX uq_news_owner_url (_owner_scope, _url_hash)",
+        'collection_observations': "ADD COLUMN _kept_news_item_id CHAR(32) GENERATED ALWAYS AS (CASE WHEN filter_status = 'kept' THEN news_item_id ELSE NULL END) STORED, ADD UNIQUE INDEX uq_kept_observation_run_news (run_id, _kept_news_item_id)",
         'user_feeds': "ADD COLUMN _url_hash BINARY(32) GENERATED ALWAYS AS (UNHEX(SHA2(url, 256))) STORED, ADD UNIQUE INDEX uq_feed_owner_url (user_id, _url_hash)",
         'analysis_tool_calls': "ADD COLUMN _running_key VARCHAR(191) GENERATED ALWAYS AS (CASE WHEN status = 'running' THEN idempotency_key ELSE NULL END) STORED, ADD UNIQUE INDEX uq_analysis_tool_running_key (session_id, _running_key)",
     }

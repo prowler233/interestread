@@ -3,7 +3,6 @@
 负责领取和续期执行权，遇到中断整轮的异常时标注阶段并上报。"""
 import asyncio
 import json
-from hashlib import sha256
 from src.telemetry.tracing import log_event, log_exception_once, span
 import logging
 from collections import Counter
@@ -63,44 +62,13 @@ def require_workflow_mode(snapshot):
 
 
 def collection_limits(crawl, settings, max_items):
-    """为有目标条数的 Workflow 生成公平采集配额。
-
-    单来源收录配额限制通过数，候选扫描配额略宽以容忍排除项；来源很少时允许
-    单个来源补足目标。分类配额按小标题/类别均分目标。
-    """
+    """按小标题和任务总量分配收录配额，不限制来源或关键词收录数。"""
     if not max_items:
         return {}
-    enabled = [source for source in crawl.iter_sources() if source.enabled]
-    sources = len(enabled)
-    source_quota = max(
-        crawl.min_source_quota,
-        ceil(max_items * crawl.per_source_share),
-        ceil(max_items / max(1, sources)),
-    )
     groups = len(settings.keyword.groups())
-    # 小标题配额至少按均分目标，也可随单来源占比放宽；否则少数高命中分类会被硬截断。
     tag_limit = (max(1, ceil(max_items / groups), ceil(max_items * crawl.per_source_share))
                  if groups else None)
-    if tag_limit is not None:
-        # 单来源配额不高于单分类配额（除非来源很少，必须允许一个来源跨分类补足目标），
-        # 避免单个来源靠连续换查询占满多个小标题。
-        source_quota = max(ceil(max_items / max(1, sources)),
-                           min(source_quota, tag_limit))
-    # 热点/订阅来源通常按热榜排序，与垂类关键词命中率低；给它们每来源更小的探索份额，
-    # 把预算留给能按关键词检索的来源，同时仍让它们参与轮转而不是完全跳过。
-    fair_share = ceil(max_items / max(1, sources))
-    source_scan = max(source_quota * 2, 3)
-    fixed_cap = min(source_scan, max(3, 2 * fair_share))
-    source_scan_limits = {
-        source.id: (source_scan
-                    if source.adapter == "platforms" and (
-                        getattr(source, "needs_query", False) or getattr(source, "query", None))
-                    else fixed_cap)
-        for source in enabled
-    }
-    return {"source_limit": source_quota, "source_scan_limit": source_scan,
-            "source_scan_limits": source_scan_limits,
-            "tag_limit": tag_limit}
+    return {"tag_limit": tag_limit}
 
 
 class InvalidRunSettings(ValueError):
@@ -299,6 +267,7 @@ async def run_pipeline(crawl_settings=None, filter_settings=None, *, run_id=None
                     session_factory=session_factory, run_id=run_id, version=version,
                     crawl=crawl, settings=settings, owner_id=owner_id, snapshot=snapshot,
                     failures=failures, check_active=check_active, max_items=max_items,
+                    cleanup=cleanup,
                 )
         except PendingWriteError:
             stage = "store"
@@ -350,21 +319,26 @@ async def run_pipeline(crawl_settings=None, filter_settings=None, *, run_id=None
 
 
 async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, settings,
-                                  owner_id, snapshot, failures, check_active, max_items):
+                                  owner_id, snapshot, failures, check_active, max_items,
+                                  cleanup):
     """用户 Workflow：采集→URL 处理→筛选→仅入选项进入 BatchWriter 的流式流水线。"""
-    from src.db.tables import collection_observations, news_items
+    from src.db.tables import (collection_category_relations,
+                               collection_observations,
+                               collection_source_observations, news_items)
     from src.workflow.filter import FilterOutcome, build_search_queries, filter_items
+    from src.news.models import NewsItem
     from src.news.identity import normalize_url
     from src.sources.page_fetch import validate_public_url
     from src.news.identity import item_identity
     from src.news.persistence import finish_streamed_run
     from src.news.library import load_kept_news
+    from src.workflow.redis_streams import WorkflowStreams, candidate_signature
 
     started = perf_counter()
     topics_mode = bool(settings.keyword.topics)
-    queue: asyncio.Queue = asyncio.Queue()
     waiting_for_screen = {}
     screen_lock = asyncio.Lock()
+    candidate_admission_lock = asyncio.Lock()
     candidate_signatures = set()
     outcomes = []
     next_index = 0
@@ -382,7 +356,6 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
     inflight = InflightTracker(max_items)
     polling = (PollingController(
         settings, max_items, (saved or {}).get("polling"),
-        per_keyword_limit=getattr(crawl, "keyword_source_limit", None),
         page_size=getattr(crawl, "keyword_page_size", None), run_id=str(run_id),
     ) if topics_mode and max_items is not None else None)
     if polling is not None and polling.enabled:
@@ -414,6 +387,78 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
             collection_observations.c.tags).join(collection_observations, collection_observations.c.news_item_id == news_items.c.id)
             .where(collection_observations.c.run_id == run_id, collection_observations.c.filter_status == "kept",
                    news_items.c.owner_id == owner_id))).all()
+    streams = await WorkflowStreams.connect(run_id, version)
+    cleanup.push_async_callback(streams.close)
+    title_quotas = polling.tag_limits if polling is not None and polling.enabled else {}
+    await streams.initialize(max_items, title_quotas,
+                             resuming=version > 1 or bool(turn and saved))
+    if polling is not None and polling.enabled:
+        polling_checkpoint = await streams.polling_state()
+        if polling_checkpoint and isinstance(polling_checkpoint.get("sources"), dict):
+            polling.state = polling_checkpoint
+    committed_relations = {}
+    for row in existing:
+        committed_relations.setdefault(str(row.id), set()).update(row.tags or [])
+    await streams.seed_committed({identity: sorted(tags)
+                                  for identity, tags in committed_relations.items()})
+    redis_meta = await streams.redis.hgetall(streams.meta)
+    progress["collected"] = int(redis_meta.get("collected", progress["collected"]))
+    progress["queued_candidates"] = await streams.redis.hlen(streams.urls)
+    progress["duplicate_urls"] = int(redis_meta.get("duplicate_urls", progress["duplicate_urls"]))
+    progress["resolved"] = int(redis_meta.get("filtered", progress["resolved"]))
+    durable_candidates = await streams.all_candidates()
+    existing_rows_by_identity = {}
+    for row in existing:
+        existing_rows_by_identity.setdefault(str(row.id), []).append(row)
+    async with session_factory() as session:
+        persisted_sources = {(str(identity), source_id) for identity, source_id in (await session.execute(select(
+            collection_source_observations.c.news_item_id,
+            collection_source_observations.c.source_id,
+        ).where(collection_source_observations.c.run_id == run_id))).all()}
+        persisted_categories = {(str(identity), tag) for identity, tag in (await session.execute(select(
+            collection_category_relations.c.news_item_id,
+            collection_category_relations.c.tag,
+        ).where(collection_category_relations.c.run_id == run_id))).all()}
+    for record in durable_candidates:
+        candidate_signatures.add(record["signature"])
+        raw_item = record.get("item") or {}
+        if raw_item.get("url"):
+            seen_urls.add(normalize_url(raw_item["url"]))
+        if record.get("index") is not None:
+            next_index = max(next_index, int(record["index"]) + 1)
+        if record.get("state") == "pending_filter":
+            waiting_for_screen[record["signature"]] = asyncio.Event()
+            inflight.set_stage(record.get("index", record["signature"]), "waiting_parse")
+        elif record.get("state") == "pending_store":
+            waiting_for_screen[record["signature"]] = asyncio.Event()
+            waiting_for_screen[record["signature"]].set()
+            inflight.set_stage(record.get("index", record["signature"]), "waiting_store")
+            identity = record.get("article_identity")
+            outcome_data = json.loads(record.get("filter_result") or "{}")
+            rows = existing_rows_by_identity.get(identity, [])
+            item_source = (record.get("item") or {}).get("source")
+            required_tags = set(outcome_data.get("tags") or [])
+            has_observation = any(
+                row.source_id == item_source and required_tags.issubset(set(row.tags or []))
+                for row in rows)
+            has_source = (identity, item_source) in persisted_sources
+            has_categories = all((identity, tag) in persisted_categories for tag in required_tags)
+            if has_observation and has_source and has_categories and record.get("stream2_id"):
+                await streams.finish_store(record["signature"], record["stream2_id"])
+                inflight.finish(record.get("index", record["signature"]))
+        if record.get("state") in ("pending_store", "excluded", "stored"):
+            outcome_data = json.loads(record.get("filter_result") or "{}")
+            if outcome_data and not any(o.index == int(record.get("index", -1)) for o in outcomes):
+                restored = FilterOutcome.model_validate(outcome_data)
+                if restored.status == "kept":
+                    restored.identity = record.get("article_identity")
+                    if restored.identity is None:
+                        restored.identity = str(item_identity(
+                            NewsItem.model_validate(record["item"]), owner_id))
+                outcomes.append(restored)
+    counts_at_start = await streams.pending_counts()
+    progress["pending_filter"] = counts_at_start["pending_filter"]
+    progress["pending_store"] = counts_at_start["pending_store"]
     existing_ids = {str(row.id) for row in existing}
     kept_by_id = {o.identity: o for o in outcomes if o.status == "kept" and o.identity}
     qualified_ids = existing_ids | kept_by_id.keys()
@@ -422,11 +467,27 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
                                 if outcome.status in ("excluded", "insufficient"))
     matcher = KeywordFilter(settings)
 
+    recorded_indices = {outcome.index for outcome in outcomes}
+
     def record_outcome(outcome):
+        old = next((candidate for candidate in outcomes if candidate.index == outcome.index), None)
+        if old is not None:
+            outcomes[:] = [old for old in outcomes if old.index != outcome.index]
+            outcome_counts[old.status] -= 1
+            if old.status in ("excluded", "insufficient"):
+                exclusion_reasons[old.reason] -= 1
+            if old.status == "kept" and old.identity:
+                still_qualified = any(candidate.identity == old.identity and candidate.status == "kept"
+                                      for candidate in outcomes)
+                if not still_qualified and old.identity not in existing_ids:
+                    qualified_ids.discard(old.identity)
+        recorded_indices.add(outcome.index)
         outcomes.append(outcome)
         outcome_counts[outcome.status] += 1
         if outcome.status in ("excluded", "insufficient"):
             exclusion_reasons[outcome.reason] += 1
+        if outcome.status == "kept" and outcome.identity:
+            qualified_ids.add(outcome.identity)
 
     async def source_done(source_index, source, items):
         progress["sources_done"] += 1
@@ -438,56 +499,37 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
 
     async def submit_candidate(item, index=None):
         nonlocal next_index
-        try:
-            validate_public_url(str(item.url))
-        except ValueError:
-            if index is None:
-                index = next_index
-                next_index += 1
-            progress["collected"] += 1
-            record_outcome(FilterOutcome(index=index, status="excluded", reason="URL 安全校验未通过"))
-            return
-
         url = normalize_url(str(item.url))
-        duplicate = url in seen_urls
-        progress["duplicate_urls"] += int(duplicate)
-        signature = sha256(json.dumps((
-            url, item.source, item.title, item.source_excerpt, bool(item.search_query),
-            sorted(set(item.search_tags)), str(item.published_at or ""), str(item.source_updated_at or ""),
-            bool(item.content),
-        ), ensure_ascii=False).encode()).hexdigest()
-        if signature in candidate_signatures:
-            return
-        candidate_signatures.add(signature)
+        signature = candidate_signature(item)
         if index is None:
             index = next_index
             next_index += 1
-
-        if duplicate:
-            # 新标题、摘要或搜索分类可以补充同一资讯；更新不再占一个队列位置。
-            inflight.set_stage(index, "waiting_parse")
-            if ready := waiting_for_screen.get(url):
-                await ready.wait()
-            if check_active:
-                await check_active()
-            async with screen_lock:
-                progress["collected"] += 1
-                await screen_batch([(index, url, item)])
-            return
-
+        candidate_signatures.add(signature)
+        ready = waiting_for_screen.setdefault(signature, asyncio.Event())
         seen_urls.add(url)
-        ready = waiting_for_screen[url] = asyncio.Event()
-        progress["collected"] += 1
-        progress["queued_candidates"] += 1
-        inflight.set_stage(index, "waiting_parse")
-        queue.put_nowait((index, url, item))
+        status, record = await streams.offer(signature, item, index=index)
+        if status == "failed":
+            raise RunStorageError(f"Redis 候选投递失败: {record.get('error_type', 'unknown')}")
+        if status == "inserted":
+            progress["collected"] += 1
+            progress["queued_candidates"] += int(not record.get("duplicate_url", False))
+            inflight.set_stage(index, "waiting_parse")
+        else:
+            record = record or await streams.candidate(signature)
+            if record and record.get("state") == "pending_filter":
+                inflight.set_stage(record.get("index", index), "waiting_parse")
+            else:
+                ready.set()
+                return None
         return ready
 
     async def on_items(source_index, source, items):
         pending = []
         for item in items:
-            if ready := await submit_candidate(item):
-                pending.append(ready)
+            async with candidate_admission_lock:
+                await inflight.wait_allowed()
+                if ready := await submit_candidate(item):
+                    pending.append(ready)
         if max_items and getattr(source, "needs_query", False):
             # 各来源可并发，单个来源的下一条查询先等这一批的最终筛选结论。
             await asyncio.gather(*(ready.wait() for ready in pending))
@@ -507,7 +549,8 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
                 coordinator=coordinator, query_labels=matcher.labels,
                 kept_rows=[(row.normalized_url, row.source_id, row.tags) for row in existing],
                 initial_qualified={row.normalized_url for row in existing},
-                polling=polling, inflight_gate=inflight.wait_allowed,
+                polling=polling, page_store=streams,
+                inflight_gate=inflight.wait_allowed,
             )
         progress["failed_sources"] = sum(
             1 for row in result.source_results if row.status == "failed")
@@ -516,10 +559,12 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
             progress.update(sources_done=len(result.source_results),
                             sources_total=sum(s.enabled for s in crawl.iter_sources()))
         phase("filter")
-        queue.put_nowait(None)
+        producer_done.set()
         return result
 
     reporting_done = asyncio.Event()
+    producer_done = asyncio.Event()
+    filter_done = asyncio.Event()
 
     def current_progress():
         filter_failed = outcome_counts["failed"]
@@ -554,105 +599,141 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
             except TimeoutError:
                 pass
 
-    async def screen_batch(batch):
-        nonlocal next_index
+    async def screen_batch(messages):
         timing.setdefault("first_filter_started_after_seconds", round(perf_counter() - started, 6))
 
         fresh = []
-        for index, url, item in batch:
-            if index is None:
-                index = next_index
-                next_index += 1
+        invalid = {}
+        for message_id, signature, record in messages:
+            index = int(record["index"])
+            item = NewsItem.model_validate(record["item"])
+            url = normalize_url(str(item.url))
             progress["resolved"] += 1
             progress["missing"] += int(not item.content.strip())
-            fresh.append((index, url, item))
+            try:
+                validate_public_url(str(item.url))
+            except ValueError:
+                invalid[index] = FilterOutcome(index=index, status="excluded",
+                                               reason="URL 安全校验未通过")
+            else:
+                fresh.append((message_id, signature, index, url, item, record))
             inflight.set_stage(index, "parsing")
+        batch_outcomes = []
         if fresh:
             timing["filter_batches"] += 1
-            items = [item for _, _, item in fresh]
+            items = [entry[4] for entry in fresh]
             filter_started = perf_counter()
             with span("workflow.keyword_filter") as filter_span:
                 filter_span.set_attribute("workflow.items", len(items))
-                batch_outcomes = await filter_items(items, settings, on_error=failures.report,
-                                                   matcher=matcher)
+                filtered = await filter_items(items, settings, on_error=failures.report,
+                                              matcher=matcher)
             timing["keyword_filter_seconds"] = timing.get("keyword_filter_seconds", 0) + perf_counter() - filter_started
-            for (index, _, _), outcome in zip(fresh, batch_outcomes, strict=True):
+            batch_outcomes.extend(zip(fresh, filtered, strict=True))
+        by_index = {entry[2]: (entry, outcome) for entry, outcome in batch_outcomes}
+        for message_id, signature, record in messages:
+            index = int(record["index"])
+            item = NewsItem.model_validate(record["item"])
+            url = normalize_url(str(item.url))
+            if index in invalid:
+                selected = (message_id, signature, index, url, item, record), invalid[index]
+            else:
+                selected = by_index[index]
+            entry, outcome = selected
+            item = entry[4]
+            outcome.index = index
+            identity = item_identity(item, owner_id)
+            state, result = await streams.finish_filter(signature, message_id, outcome, identity)
+            if result:
+                outcome = FilterOutcome.model_validate(result)
                 outcome.index = index
-            for outcome in batch_outcomes:
-                if outcome.status == "kept":
-                    inflight.set_stage(outcome.index, "waiting_store")
-                else:
-                    inflight.finish(outcome.index)
-            for (index, url, item), outcome in zip(fresh, batch_outcomes, strict=True):
-                outcome.index = index
-                if outcome.status == "kept":
-                    await keep_item(outcome, item)
-                if outcome.status != "kept":
-                    inflight.finish(index)
-                record_outcome(outcome)
+            if state == "pending_store" and outcome.status == "kept":
+                outcome.identity = str(identity)
+                outcome.tags = coordinator.record_kept(url, item.source, outcome.tags)
+                qualified_ids.add(str(identity))
+                inflight.set_stage(index, "waiting_store")
+            else:
+                inflight.finish(index)
+            progress["pending_filter"] = max(0, progress.get("pending_filter", 0) - 1)
+            progress["pending_store"] = progress.get("pending_store", 0) + int(state == "pending_store")
+            record_outcome(outcome)
+            if ready := waiting_for_screen.get(signature):
+                ready.set()
 
     async def filter_ready():
+        consumer = f"filter-{version}-{uuid4().hex[:8]}"
         while True:
-            first = await queue.get()
-            if first is None:
-                return
-            batch = [first]
-            done = False
-            while len(batch) < 8 and not queue.empty():
-                entry = queue.get_nowait()
-                if entry is None:
-                    done = True
-                    break
-                batch.append(entry)
             if check_active:
                 await check_active()
-            async with screen_lock:
-                await screen_batch(batch)
-                for _, url, _ in batch:
-                    waiting_for_screen.pop(url).set()
-            if done:
+            entries = await streams.read_filter(consumer, count=8)
+            if entries:
+                messages = []
+                for message_id, fields in entries:
+                    signature = fields.get("candidate")
+                    record = await streams.candidate(signature) if signature else None
+                    if record is None:
+                        raise RunStorageError("待筛选消息缺少候选 Hash 数据")
+                    messages.append((message_id, signature, record))
+                async with screen_lock:
+                    await screen_batch(messages)
+                continue
+            counts = await streams.pending_counts()
+            progress["pending_filter"] = counts["pending_filter"]
+            if producer_done.is_set() and counts["pending_filter"] == 0:
                 return
 
-    async def keep_item(outcome, item):
-        # NewsItem 已在来源解析边界校验；此处直接收录，不再序列化后重复校验。
-        outcome.identity = str(item_identity(item, owner_id))
-        outcome.tags = coordinator.keep(
-            normalize_url(str(item.url)), item.source, outcome.tags,
-            keyword=item.search_query,
-            keyword_limit=polling.keyword_limit(item) if polling is not None else None,
-        )
-        if not outcome.tags:
-            outcome.status, outcome.reason, outcome.identity = "excluded", "收录配额已满", None
-            return
-        previous = kept_by_id.get(outcome.identity)
-        if previous is not None:
-            previous.tags = list(dict.fromkeys([*previous.tags, *outcome.tags]))
-            outcome.status, outcome.reason, outcome.tags = "excluded", "URL 重复，命中分类已合并", []
-            outcome.identity = None
-            inflight.set_stage(previous.index, "storing")
-            await writer.submit(previous.index + 1, item, previous)
-        else:
-            kept_by_id[outcome.identity] = outcome
-            qualified_ids.add(outcome.identity)
-            inflight.set_stage(outcome.index, "storing")
-            await writer.submit(outcome.index + 1, item, outcome)
+    stored_messages = {}
 
-    def stored_batch(batch):
+    async def stored_batch(batch):
         for _, _, outcome in batch:
             if outcome is not None:
+                message = stored_messages.pop(id(outcome), None)
+                if message is None:
+                    raise RunStorageError("数据库批次缺少 Redis Stream 消息映射")
+                signature, message_id = message
+                await streams.finish_store(signature, message_id)
+                progress["pending_store"] = max(0, progress.get("pending_store", 0) - 1)
                 inflight.finish(outcome.index)
 
     writer = await NewsBatchWriter(session_factory, run_id, version, progress=current_progress,
                                    on_stored=stored_batch).start()
+
+    async def store_ready():
+        consumer = f"store-{version}-{uuid4().hex[:8]}"
+        while True:
+            entries = await streams.read_store(consumer, count=100)
+            if entries:
+                for message_id, fields in entries:
+                    signature = fields.get("candidate")
+                    record = await streams.candidate(signature) if signature else None
+                    if record is None:
+                        raise RunStorageError("待入库消息缺少候选 Hash 数据")
+                    if record.get("state") != "pending_store":
+                        await streams.finish_store(signature, message_id)
+                        continue
+                    item = NewsItem.model_validate(record["item"])
+                    outcome = FilterOutcome.model_validate(json.loads(record["filter_result"]))
+                    outcome.index = int(record["index"])
+                    outcome.identity = record.get("article_identity")
+                    stored_messages[id(outcome)] = (signature, message_id)
+                    inflight.set_stage(outcome.index, "storing")
+                    await writer.submit(outcome.index + 1, item, outcome)
+                continue
+            counts = await streams.pending_counts()
+            progress["pending_store"] = counts["pending_store"]
+            if filter_done.is_set() and counts["pending_store"] == 0:
+                return
+
     try:
         async with asyncio.TaskGroup() as group:
             producer_task = group.create_task(producer())
             filtering = group.create_task(filter_ready())
+            storing = group.create_task(store_ready())
             group.create_task(report_progress())
             await producer_task
-            # 由筛选协程消费结束标志后再关闭写入器。
             await filtering
+            filter_done.set()
             phase("store")
+            await storing
             await writer.close()
             reporting_done.set()
         collected = producer_task.result()
@@ -686,6 +767,8 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
         ).where(collection_observations.c.run_id == run_id,
                 collection_observations.c.filter_status == "kept")
             .order_by(collection_observations.c.position))).mappings().all()
+    redis_meta = await streams.redis.hgetall(streams.meta)
+    progress["duplicate_urls"] = int(redis_meta.get("duplicate_urls", progress["duplicate_urls"]))
     summary = statistics(collected, outcomes)
     summary["parse_valid_count"] = progress["collected"]
     summary["duplicate_urls_before_queue"] = progress["duplicate_urls"]
@@ -698,7 +781,6 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
             "section_quotas": polling.quotas,
             "section_limits": {section.label: polling.limits[section.key]
                                for section in polling.sections},
-            "keyword_kept": dict(coordinator.keyword_kept),
         }
     summary["execution"] = timing
     identities = sorted({str(row["news_item_id"]) for row in kept_rows})
@@ -734,7 +816,13 @@ async def _run_streaming_workflow(*, session_factory, run_id, version, crawl, se
     if topics_mode:
         result.summary["report_topics"] = summary["report_topics"]
     try:
+        await streams.begin_finalize()
         await finish_streamed_run(session_factory, run_id, version, result)
+        try:
+            await streams.clear_after_completion()
+        except Exception as exc:
+            log_event(logger, logging.WARNING, "workflow_redis_cleanup_failed", run_id=run_id,
+                      error_type=type(exc).__name__)
     except ExecutionLost:
         raise
     except Exception as exc:

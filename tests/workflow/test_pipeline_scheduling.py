@@ -102,15 +102,15 @@ class SchedulingUnitTests(unittest.IsolatedAsyncioTestCase):
             controller.exhaust_keyword("src", sections[1], keyword)
         self.assertEqual(controller.plan_source("src", coordinator), [])
 
-    def test_section_quota_and_keyword_kept_cap_stop_collection(self):
+    def test_section_quota_stops_collection_without_keyword_kept_cap(self):
         settings = topic_settings([3, 2])
         controller = PollingController(settings, target=4, per_keyword_limit=1, page_size=1)
         s0, s1 = controller.sections
         self.assertEqual(controller.limits[s0.key]["m"], 1)
         coordinator = CollectionCoordinator(4, final_filter=True, tag_limits=controller.tag_limits)
-        coordinator.keyword_kept[coordinator.keyword_key("src", s0.keywords[0])] = 1
         jobs = controller.plan_source("src", coordinator)
-        self.assertEqual(jobs[0]["keyword"], s0.keywords[1])
+        self.assertEqual(jobs[0]["keyword"], s0.keywords[0])
+        self.assertIsNone(controller.keyword_limit(jobs[0]))
         coordinator.tag_kept[s0.label] = controller.tag_limits[s0.label]
         jobs = controller.plan_source("src", coordinator)
         self.assertEqual([job["section"].label for job in jobs], [s1.label])
@@ -119,7 +119,7 @@ class SchedulingUnitTests(unittest.IsolatedAsyncioTestCase):
         coordinator.tag_kept[s1.label] = controller.tag_limits[s1.label]
         self.assertEqual(coordinator.keep("https://example.org/two", "src", [s1.label]), [])
 
-    def test_page_cursor_and_keyword_source_limit(self):
+    def test_page_cursor_and_legacy_keyword_limit_is_ignored(self):
         settings = topic_settings([3])
         controller = PollingController(settings, target=20)
         coordinator = CollectionCoordinator(20, final_filter=True, tag_limits=controller.tag_limits)
@@ -133,9 +133,10 @@ class SchedulingUnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(coordinator.keep("https://example.org/a", "src", [section.label],
                                           keyword=keyword, keyword_limit=1), [section.label])
         self.assertEqual(coordinator.keep("https://example.org/b", "src", [section.label],
-                                          keyword=keyword, keyword_limit=1), [])
+                                          keyword=keyword, keyword_limit=1), [section.label])
         self.assertEqual(coordinator.keep("https://example.org/c", "src", [section.label],
                                           keyword=section.keywords[1], keyword_limit=1), [section.label])
+        self.assertEqual(coordinator.tag_kept[section.label], 3)
 
     def test_polling_state_survives_export_import(self):
         settings = topic_settings([2, 2])
@@ -344,8 +345,8 @@ class PollingSourceIntegrationTests(unittest.IsolatedAsyncioTestCase):
         with patch("src.sources.collect._collect_source", side_effect=fake_collect):
             await _collect_polling_source(None, self._source(), controller, coordinator, emit=emit)
         self.assertEqual(pages, [0, 1])
-        self.assertEqual(coordinator.keyword_kept[coordinator.keyword_key("src", section.keywords[0])], 2)
-        self.assertFalse(controller.keyword_available("src", section, section.keywords[0], coordinator))
+        self.assertEqual(coordinator.tag_kept[section.label], 2)
+        self.assertTrue(controller.keyword_available("src", section, section.keywords[0], coordinator))
 
     async def test_non_paginated_cache_continues_to_next_cached_chunk_until_valid_quota(self):
         from unittest.mock import patch
@@ -392,4 +393,4 @@ class PollingSourceIntegrationTests(unittest.IsolatedAsyncioTestCase):
             await _collect_polling_source(None, self._source(), controller, coordinator, emit=emit)
         self.assertEqual(len(calls), 1)  # 只搜索一次，第二页来自 Redis 缓存
         self.assertEqual(cache, {})  # 第二块缓存消费完，达到有效配额并清理
-        self.assertEqual(coordinator.keyword_kept[coordinator.keyword_key("src", section.keywords[0])], 2)
+        self.assertEqual(coordinator.tag_kept[section.label], 2)

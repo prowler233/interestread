@@ -14,7 +14,7 @@ from src.db.settings import DatabaseSettings
 from src.db.database import ExecutionLost, now
 from src.workflow.pipeline import run_pipeline
 from src.tasks.runs import (RunInProgress, fail_unclaimed, get_run_execution,
-    next_dispatch, record_dispatch, reconcile_runs, lock_dispatcher)
+    finish_pending_pause, next_dispatch, record_dispatch, reconcile_runs, lock_dispatcher)
 from src.tasks.dispatch import DispatchAdmission
 from src.telemetry.tracing import current_span_id, log_event, log_exception_once, span, trace, trace_headers
 from src.telemetry.logging import configure_logging
@@ -63,7 +63,16 @@ async def _execute_run(run_id, session_factory, ai_client, hooks, current):
                 if result is not None and result.status == "failed":
                     current.set_attribute("error.type", "WorkflowFailed")
                     current.set_status(trace.StatusCode.ERROR)
-        except (RunInProgress, ExecutionLost) as exc:
+        except ExecutionLost as exc:
+            try:
+                await finish_pending_pause(session_factory, run_id)
+            except Exception as pause_error:
+                log_event(logger, logging.ERROR, "workflow_pause_finalize_failed", run_id=run_id,
+                          error_type=type(pause_error).__name__)
+            log_event(logger, logging.DEBUG, "worker_skipped", run_id=run_id,
+                      error_type=type(exc).__name__)
+            return
+        except RunInProgress as exc:
             log_event(logger, logging.DEBUG, "worker_skipped", run_id=run_id, error_type=type(exc).__name__)
             # 重复投递或任务已取消，由数据库状态决定结果。
             return

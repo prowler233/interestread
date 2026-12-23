@@ -10,6 +10,7 @@ const inflightStages: Record<string, string> = {
   storing: "正在入库",
 };
 const phases: Record<string, string> = {
+  pausing: "正在暂停，等待当前写入结束",
   waiting_device: "等待本机设备回传",
   processing: "处理已返回结果",
   collect: "正在采集",

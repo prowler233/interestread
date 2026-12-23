@@ -21,6 +21,9 @@ x-app: &app
     INTERESTREAD_PUBLIC_URL: http://127.0.0.1:${INTERESTREAD_PORT:-8000}
   volumes:
     - ./config:/app/config
+    - ./src:/app/src:ro
+    - ./migrations:/app/migrations:ro
+    - ./frontend/dist:/app/frontend/dist:ro
     - state:/app/.state
     - secrets:/data/secrets
 
@@ -54,7 +57,7 @@ services:
   redis:
     image: redis:7.4-bookworm
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec"]
+    command: ["redis-server", "--appendonly", "yes", "--appendfsync", "everysec", "--maxmemory-policy", "noeviction"]
     volumes:
       - redis:/data
     healthcheck:

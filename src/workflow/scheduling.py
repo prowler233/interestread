@@ -109,15 +109,14 @@ def distribute_quotas(total: int, sections: list[PollSection]) -> dict[str, int]
 
 def keyword_paging(quota: int, keyword_count: int, *, per_keyword_limit: int | None = None,
                    page_size: int | None = None) -> tuple[int, int, int]:
-    """由最终目标计算最终有效入库上限 m；每页 p 是采集页大小，不按 m 限流。
+    """估算关键词应查页数；m/n 仅供进度展示，绝不限制关键词收录或分页。
 
-    m = ceil(Q / K)，只用于 coordinator.keep 的真实有效入库计数（过滤/去重后才计入）。
-    每页 p 默认 5 条；n = ceil(m / p) 只是理想情况下的预计页数，用于展示，
-    不能作为停止翻页的依据——翻页一直持续到真正有效入库达到 m 或来源耗尽。
+    每页 p 默认 5 条。翻页只在小标题/任务配额已满或平台明确耗尽时停止。
+    per_keyword_limit 是旧配置兼容参数，忽略。
     """
     q = max(0, int(quota))
     k = max(1, int(keyword_count))
-    m = max(1, int(per_keyword_limit)) if per_keyword_limit is not None else max(1, ceil(q / k))
+    m = max(1, ceil(q / k))
     p = max(1, int(page_size)) if page_size is not None else 5
     return m, max(1, ceil(m / p)), p
 
@@ -149,7 +148,11 @@ class PollingController:
             quota = self.quotas[section.label]
             m, n, page = keyword_paging(quota, len(section.keywords),
                                         per_keyword_limit=per_keyword_limit, page_size=page_size)
-            self.limits[section.key] = {"m": m, "n": n, "page_size": page, "quota": quota}
+            self.limits[section.key] = {
+                "m": m, "n": n,
+                "estimated_per_keyword": m, "estimated_pages": n,
+                "page_size": page, "quota": quota,
+            }
         self.state = state or {"sources": {}}
         self.state.setdefault("sources", {})
 
@@ -183,8 +186,8 @@ class PollingController:
         key = self._round_key(section.key, keyword)
         if key in state.get("exhausted", []):
             return False
-        # m 只统计真正去重、语义通过并成功入库的有效资讯；未达标则继续翻页。
-        return coordinator.keyword_kept.get(coordinator.keyword_key(source_id, keyword), 0) < limit["m"]
+        # 关键词没有收录上限；m 只用于预计页数，不能用于停止轮询。
+        return True
 
     def plan_source(self, source_id: str, coordinator) -> list[dict]:
         """一次轮询：每个未满小标题只选当前一个可用关键词。"""
@@ -272,15 +275,11 @@ class PollingController:
         return self._source(source_id)["stats"]
 
     def keyword_limit(self, item) -> int | None:
-        """最终有效资讯计入的（来源, 关键词）m 上限。"""
-        if not self.enabled or not getattr(item, "search_query", None):
-            return None
-        limits = [self.limits[key]["m"] for key in (item.search_tags or ())
-                  if key in self.limits]
-        return min(limits) if limits else None
+        """兼容旧调用方；关键词不再有独立收录配额。"""
+        return None
 
 
-POLLING_CACHE_TTL = 3600
+POLLING_CACHE_TTL = None  # Incomplete page results are recovery data and have no TTL.
 
 
 def _cache_key(run_id: str, source_id: str, keyword: str) -> str:
@@ -301,8 +300,7 @@ async def save_keyword_results(run_id: str | None, source_id: str, keyword: str,
                             socket_timeout=5, socket_connect_timeout=5)
     try:
         await client.set(_cache_key(run_id, source_id, keyword),
-                         json.dumps([item.model_dump(mode="json") for item in items], ensure_ascii=False),
-                         ex=POLLING_CACHE_TTL)
+                         json.dumps([item.model_dump(mode="json") for item in items], ensure_ascii=False))
         return True
     finally:
         await client.aclose()

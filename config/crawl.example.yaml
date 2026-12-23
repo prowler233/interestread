@@ -4,9 +4,8 @@
 enabled: true                 # 采集总开关，false 时所有来源均跳过。
 concurrency: 4                # 服务端同时推进的来源采集并发上限；Local Worker 另有 8 个内置 HTTP 槽位和 2 个 OpenCLI 搜索槽位。
 interval: 1                   # 有来源排队时，同一采集协程切换来源前的等待时间（秒）。
-per_source_share: 0.2         # 单个来源/小标题最多贡献的收录目标比例；小目标至少 min_source_quota 条。
-min_source_quota: 3
-# keyword_source_limit / keyword_page_size 默认留空：最终有效入库上限 m 按目标动态算，每页默认 5 条。
+per_source_share: 0.2         # 小标题收录目标的最低占比；不限制单个来源或关键词。
+# keyword_page_size 默认留空，每页 5 条；关键词会轮询分页直到小标题或任务配额满。
 timeout: 20                   # 单次 HTTP 请求超时（秒）。
 retries: 2                    # HTTP 可重试错误的额外重试次数，0 表示只请求一次。
 max_response_bytes: 5000000   # 单次响应体大小上限（字节）。

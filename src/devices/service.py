@@ -530,8 +530,13 @@ async def request_local(settings, source, *, cursor=None):
     while True:
         await asyncio.sleep(1)
         async with sessions() as session:
-            result = (await session.execute(select(jobs.c.result).where(jobs.c.id == job_id,
-                jobs.c.expires_at > now()))).one_or_none()
+            run = (await session.execute(select(runs.c.status, runs.c.execution_version,
+                runs.c.lease_expires_at).where(runs.c.id == run_id))).mappings().one_or_none()
+            if (not run or run["status"] != "running" or run["execution_version"] != version
+                    or run["lease_expires_at"] <= now()):
+                raise ExecutionLost("任务已取消或执行权已失效")
+            result = (await session.execute(select(jobs.c.result).where(
+                jobs.c.id == job_id, jobs.c.expires_at > now()))).one_or_none()
             if result is None:
                 raise ValueError("设备未及时返回或授权已撤回")
             if result.result is not None:

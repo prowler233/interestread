@@ -4,6 +4,7 @@
 数据会丢失并由任务重投重新采集；已提交批次按 run_id + news_item_id 幂等更新。
 """
 import asyncio
+import inspect
 import logging
 from dataclasses import dataclass, field
 
@@ -168,7 +169,9 @@ class NewsBatchWriter:
                 self.written_batches += 1
                 self.written_items += len(batch)
                 if self.on_stored is not None:
-                    self.on_stored(batch)
+                    result = self.on_stored(batch)
+                    if inspect.isawaitable(result):
+                        await result
                 return
             except ExecutionLost:
                 raise

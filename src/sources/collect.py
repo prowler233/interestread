@@ -156,7 +156,6 @@ class CollectionCoordinator:
         self.source_kept: Counter = Counter()
         self.source_scanned: Counter = Counter()
         self.tag_kept: Counter = Counter()
-        self.keyword_kept: Counter = Counter()
         self.stop_reason: str | None = None
         self._lock = asyncio.Lock()
 
@@ -205,16 +204,12 @@ class CollectionCoordinator:
 
     def keep(self, url, source_id, tags, *, keyword: str | None = None,
              keyword_limit: int | None = None):
-        """将最终通过关键词相关性筛选、去重的结果计入配额；满额的小标题不影响其他小标题。"""
+        """只按小标题和任务总量计入收录配额；关键词不设收录上限。"""
         if not self.final_filter:
             return tags
         existing = url in self.qualified
         if not existing and (self.reached() or (
                 self.source_limit is not None and self.source_kept[source_id] >= self.source_limit)):
-            return []
-        keyword_key = self.keyword_key(source_id, keyword) if keyword else None
-        if (not existing and keyword_key is not None and keyword_limit is not None
-                and self.keyword_kept[keyword_key] >= keyword_limit):
             return []
         previous = self.tags_by_url.get(url, set())
         allowed = [tag for tag in dict.fromkeys(tags) if self._tag_allowed(tag, previous)]
@@ -225,8 +220,21 @@ class CollectionCoordinator:
             if not existing:
                 self.qualified.add(url)
                 self.source_kept[source_id] += 1
-                if keyword_key is not None:
-                    self.keyword_kept[keyword_key] += 1
+        return allowed
+
+    def record_kept(self, url, source_id, tags):
+        """Mirror an already atomically quota-approved Redis filter decision locally."""
+        if not self.final_filter:
+            return list(tags)
+        key = normalize_url(str(url))
+        previous = self.tags_by_url.get(key, set())
+        allowed = list(dict.fromkeys(tags))
+        added = set(allowed) - previous
+        self.tags_by_url[key] = previous | set(allowed)
+        self.tag_kept.update(added)
+        if key not in self.qualified:
+            self.qualified.add(key)
+            self.source_kept[source_id] += 1
         return allowed
 
     def tags_full(self, tags):
@@ -248,7 +256,7 @@ class CollectionCoordinator:
             "seen": list(self.seen), "qualified": list(self.qualified),
             "limited": self.limited_count, "balance_limited": self.balance_limited_count,
             "source_kept": dict(self.source_kept), "source_scanned": dict(self.source_scanned),
-            "tag_kept": dict(self.tag_kept), "keyword_kept": dict(self.keyword_kept),
+            "tag_kept": dict(self.tag_kept),
             "stop_reason": self.stop_reason,
         }
 
@@ -261,7 +269,6 @@ class CollectionCoordinator:
         self.source_kept.update(saved.get("source_kept", {}))
         self.source_scanned.update(saved.get("source_scanned", {}))
         self.tag_kept.update(saved.get("tag_kept", {}))
-        self.keyword_kept.update(saved.get("keyword_kept", {}))
         self.stop_reason = saved.get("stop_reason")
 
     async def admit(self, items, source_id: str | None = None):
@@ -620,29 +627,19 @@ def _rotate_queries(queries, query_tags, position):
 
 
 async def _collect_polling_source(settings, source, controller, coordinator, *,
-                                  inflight_gate=None, on_error=None, emit=None):
-    """小标题/关键词轮询：分页源每轮取 5 条；不支持分页的源首轮取 15 条并缓存 Redis。"""
+                                  inflight_gate=None, on_error=None, emit=None,
+                                  page_store=None):
+    """小标题/关键词轮询；原始页面先持久化，再投递候选并用 CAS 前进游标。"""
     from src.workflow.scheduling import (
         clear_cached_keyword_results, load_cached_keyword_results, save_keyword_results,
     )
+    from src.workflow.redis_streams import candidate_signature
     source_id = source.id
-    local_seen = controller.seen_urls(source_id)
-
     async def emit_items(raw_items):
-        fresh = []
-        for item in raw_items:
-            url = normalize_url(str(item.url))
-            if url in local_seen:
-                continue
-            local_seen.add(url)
-            fresh.append(item)
-        if not fresh:
-            return [], 0
-        accepted, dropped = await coordinator.admit(fresh, source_id)
-        controller.remember_urls(source_id, [normalize_url(str(i.url)) for i in fresh])
-        if accepted and emit is not None:
-            await emit(accepted)
-        return accepted, dropped
+        if raw_items and emit is not None:
+            await emit(raw_items)
+        # Same-URL candidates with changed metadata remain independently eligible.
+        return list(raw_items), 0
 
     stopped = False
     while not coordinator.reached() and not stopped:
@@ -665,12 +662,52 @@ async def _collect_polling_source(settings, source, controller, coordinator, *,
             rounds_used = job["round"]
             section_limit = controller.limits[section.key]
             page_size = section_limit["page_size"]
+            state_key = f"{source_id}\x1f{section.key}\x1f{keyword}"
+            page_key = (page_store.page_key(source_id, section.key, keyword, rounds_used)
+                        if page_store is not None else None)
             cached = None
-            if controller.run_id:
+            stored_page = await page_store.page(page_key) if page_store is not None else None
+            if stored_page is None and rounds_used > 0 and page_store is not None:
+                first_key = page_store.page_key(source_id, section.key, keyword, 0)
+                first_page = await page_store.page(first_key)
+                if first_page and first_page.get("non_paginated"):
+                    cached = first_page.get("items", [])
+            if stored_page is None and cached is None and controller.run_id:
                 try:
                     cached = await load_cached_keyword_results(controller.run_id, source_id, keyword)
                 except Exception:
                     cached = None
+            if stored_page is not None:
+                raw_page = stored_page.get("items", [])
+                items = []
+                for raw in raw_page:
+                    try:
+                        items.append(NewsItem.model_validate(raw))
+                    except ValueError:
+                        continue
+                if stored_page.get("non_paginated") and not stored_page.get("chunk"):
+                    items = items[:page_size]
+                accepted, dropped = await emit_items(items)
+                signatures = [candidate_signature(item) for item in items]
+                if stored_page.get("stats_pending") and stored_page.get("summary"):
+                    summary = CollectionSourceResult.model_validate(stored_page["summary"])
+                    controller.add_result(source_id, summary, len(accepted), dropped)
+                else:
+                    controller.add_emitted(source_id, len(accepted), dropped)
+                controller.commit_query(source_id, job)
+                progressed = True
+                exhausted = bool(stored_page.get("exhausted"))
+                if stored_page.get("non_paginated") and not stored_page.get("chunk"):
+                    exhausted = len(raw_page) <= page_size
+                if exhausted:
+                    controller.exhaust_keyword(source_id, section, keyword)
+                if page_store is not None:
+                    await page_store.advance_page(page_key, state_key=state_key,
+                        expected_page=rounds_used, keyword_index=job["keyword_index"],
+                        keyword_count=len(section.keywords), cursor_key=f"{source_id}\x1f{section.key}",
+                        exhausted=exhausted, signatures=signatures,
+                        polling_snapshot=controller.export_state())
+                continue
             if cached is not None:
                 start = rounds_used * page_size
                 page_raw = cached[start:start + page_size]
@@ -683,17 +720,33 @@ async def _collect_polling_source(settings, source, controller, coordinator, *,
                         items.append(NewsItem.model_validate(raw))
                     except ValueError:
                         continue
+                signatures = [candidate_signature(item) for item in items]
+                current_key = (page_key or f"{source_id}:{section.key}:{keyword}:{rounds_used}")
+                if page_store is not None:
+                    await page_store.store_page(current_key,
+                        {"items": [item.model_dump(mode="json") for item in items],
+                         "chunk": True, "non_paginated": True,
+                         "stats_pending": False,
+                         "exhausted": start + page_size >= len(cached) or len(page_raw) < page_size},
+                        state_key=state_key)
                 accepted, dropped = await emit_items(items)
                 controller.commit_query(source_id, job)
                 progressed = True
                 controller.add_emitted(source_id, len(accepted), dropped)
-                if start + page_size >= len(cached) or len(page_raw) < page_size:
+                exhausted = start + page_size >= len(cached) or len(page_raw) < page_size
+                if exhausted:
                     controller.exhaust_keyword(source_id, section, keyword)
                     if controller.run_id:
                         try:
                             await clear_cached_keyword_results(controller.run_id, source_id, keyword)
                         except Exception:
                             pass
+                if page_store is not None:
+                    await page_store.advance_page(current_key, state_key=state_key,
+                        expected_page=rounds_used, keyword_index=job["keyword_index"],
+                        keyword_count=len(section.keywords), cursor_key=f"{source_id}\x1f{section.key}",
+                        exhausted=exhausted, signatures=signatures,
+                        polling_snapshot=controller.export_state())
                 continue
             fallback_limit = max(1, min(int(getattr(source, "max_limit", 100) or 100), 100))
             cursor = controller.page_cursor(section.key, rounds_used,
@@ -702,10 +755,56 @@ async def _collect_polling_source(settings, source, controller, coordinator, *,
                 "query": keyword, "limit": fallback_limit})
             result = await _collect_source(
                 settings, query_source, on_error, query_tags=[section.key], cursor=cursor)
-            # 只有拿到回传后才推进游标/轮次；DevicePending 时保留原状态等待下阶段重放。
+            raw_items = list(result.items)
+            if result.failure is not None:
+                # Timeout, device loss, and temporary network failures leave the
+                # same page active for the next unified recovery attempt.
+                controller.record_failure(source_id, result.failure)
+                stopped = True
+                break
+            if page_store is not None:
+                non_paginated = (result.pagination is False or
+                                 (result.pagination is None and len(raw_items) > page_size))
+                if non_paginated and raw_items:
+                    await page_store.store_page(page_key, {
+                        "items": [item.model_dump(mode="json") for item in raw_items],
+                        "non_paginated": True, "chunk": False,
+                        "pagination": False,
+                        "summary": result.summary.model_dump(mode="json"),
+                        "stats_pending": True,
+                        "exhausted": len(raw_items) <= page_size,
+                    }, state_key=state_key)
+                    items = raw_items[:page_size]
+                    exhausted = len(raw_items) <= page_size
+                else:
+                    await page_store.store_page(page_key, {
+                        "items": [item.model_dump(mode="json") for item in raw_items],
+                        "non_paginated": False, "chunk": True,
+                        "pagination": result.pagination,
+                        "summary": result.summary.model_dump(mode="json"),
+                        "stats_pending": True,
+                        "exhausted": not raw_items,
+                    }, state_key=state_key)
+                    items = raw_items
+                    exhausted = not raw_items
+                accepted, dropped = await emit_items(items)
+                signatures = [candidate_signature(item) for item in items]
+                controller.add_result(source_id, result.summary, len(accepted), dropped)
+                if not items and not raw_items:
+                    exhausted = True
+                controller.commit_query(source_id, job)
+                progressed = True
+                if exhausted:
+                    controller.exhaust_keyword(source_id, section, keyword)
+                await page_store.advance_page(page_key, state_key=state_key,
+                    expected_page=rounds_used, keyword_index=job["keyword_index"],
+                    keyword_count=len(section.keywords),
+                    cursor_key=f"{source_id}\x1f{section.key}", exhausted=exhausted,
+                    signatures=signatures, polling_snapshot=controller.export_state())
+                continue
+            # Preserve the legacy test adapter when no durable stream owner was supplied.
             controller.commit_query(source_id, job)
             progressed = True
-            raw_items = list(result.items)
             # 新 Local Worker 会回传是否支持原生分页；旧版本按条数是否超过一页回退判断。
             non_paginated = (result.pagination is False or
                              (result.pagination is None and len(raw_items) > page_size))
@@ -740,11 +839,6 @@ async def _collect_polling_source(settings, source, controller, coordinator, *,
                 # 空页/全重复页为耗尽信号。有效入库没到 m 就继续取下一页。
                 if not raw_items or (raw_items and not accepted):
                     controller.exhaust_keyword(source_id, section, keyword)
-            if result.failure is not None:
-                controller.record_failure(source_id, result.failure)
-                if result.failure.stop_source:
-                    stopped = True
-                    break
             if not raw_items:
                 controller.exhaust_keyword(source_id, section, keyword)
         if not progressed:
@@ -773,6 +867,7 @@ async def collect_result(settings: CrawlSettings | None = None, *, on_error=None
                          source_scan_limits: dict[str, int] | None = None,
                          tag_limit: int | None = None, tag_limits: dict[str, int] | None = None,
                          coordinator=None, kept_rows=(), query_labels=None, polling=None,
+                         page_store=None,
                          inflight_gate=None) -> CollectionResult:
     """返回本轮可用资讯、最终失败及无可用条目的来源。"""
     settings = settings or CrawlSettings.load()
@@ -841,7 +936,8 @@ async def collect_result(settings: CrawlSettings | None = None, *, on_error=None
                         and queries is not None and source.id in queries):
                     results[index] = await _collect_polling_source(
                         settings, source, polling, coordinator,
-                        inflight_gate=inflight_gate, on_error=on_error, emit=emit)
+                        inflight_gate=inflight_gate, on_error=on_error, emit=emit,
+                        page_store=page_store)
                 elif queries is not None and source.id in queries:
                     source_queries = _rotate_queries(
                         queries[source.id], query_tags, query_positions.get(index, 0))

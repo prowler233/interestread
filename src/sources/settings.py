@@ -112,13 +112,9 @@ class CrawlSettings(BaseSettings):
     concurrency: int = Field(default=4, ge=1, le=32)
     interval: float = Field(default=1, ge=0)
     per_source_share: float = Field(default=0.2, gt=0, le=1,
-                                    description="单个来源最多贡献的收录目标比例，避免少数来源独占名额。")
-    min_source_quota: int = Field(default=3, ge=1, le=100,
-                                  description="单个来源至少可贡献的收录条数，避免小目标被过度拆碎。")
-    keyword_source_limit: int | None = Field(default=None, ge=1, le=1000,
-                                             description="可选覆盖；默认按最终目标的小标题配额和关键词数动态计算 m。")
+                                    description="小标题收录目标的最低占比；不限制单个来源或关键词。")
     keyword_page_size: int | None = Field(default=None, ge=1, le=100,
-                                          description="可选覆盖；默认每页 5 条，不按最终有效上限截断原始翻页。")
+                                          description="可选覆盖；默认每页 5 条，分页轮次仍持续到标题或任务配额满。")
     max_response_bytes: int = Field(default=5_000_000, ge=1024, le=20_000_000)
     user_agent: str = "InteretRead/0.1"
     user_content_cache_ttl: int = Field(default=3600, ge=0, le=604800,

@@ -564,9 +564,9 @@ onUnmounted(() => clearInterval(timer));
           <button
             v-if="['queued', 'running', 'paused'].includes(run.status)"
             class="link"
-            :disabled="changingRuns.has(run.run_id)"
+            :disabled="changingRuns.has(run.run_id) || run.summary?.progress?.phase === 'pausing'"
             @click="change(run, run.status === 'paused' ? 'resume' : 'pause')"
-          >{{ run.status === 'paused' ? "继续" : "暂停" }}</button>
+          >{{ run.status === 'paused' ? "继续" : run.summary?.progress?.phase === 'pausing' ? "正在暂停" : "暂停" }}</button>
           <button
             class="link danger"
             :disabled="deleting"

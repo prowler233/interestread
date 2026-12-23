@@ -164,6 +164,34 @@ class CollectionObservation(Base):
 collection_observations = CollectionObservation.__table__
 
 
+class CollectionCategoryRelation(Base):
+    """Idempotent run/article/title relation, independent of JSON display summaries."""
+    __tablename__ = 'collection_category_relations'
+    run_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('processing_runs.id', ondelete='CASCADE'), primary_key=True)
+    news_item_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('news_items.id', ondelete='CASCADE'), primary_key=True)
+    tag: Mapped[str] = mapped_column(String(191), primary_key=True)
+
+
+collection_category_relations = CollectionCategoryRelation.__table__
+
+
+class CollectionSourceObservation(Base):
+    """One source observation per run/article/source, with idempotent upsert identity."""
+    __tablename__ = 'collection_source_observations'
+    run_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('processing_runs.id', ondelete='CASCADE'), primary_key=True)
+    news_item_id: Mapped[UUID] = mapped_column(Uuid, ForeignKey('news_items.id', ondelete='CASCADE'), primary_key=True)
+    source_id: Mapped[str] = mapped_column(String(191), primary_key=True)
+    channel: Mapped[str] = mapped_column(String(32), nullable=False)
+    title: Mapped[str] = mapped_column(Text, nullable=False)
+    source_excerpt: Mapped[str] = mapped_column(Text, nullable=False)
+    observed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    source_details: Mapped[Any] = mapped_column(JSONB, nullable=False, server_default='{}')
+
+
+collection_source_observations = CollectionSourceObservation.__table__
+
+
 # 字段说明同时写入 MySQL，数据库查看工具可直接显示。
 FIELD_COMMENTS = {'news_items': {'id': '用户范围内按规范化 URL 生成 UUID5；系统范围使用系统命名空间。',
                 'title': '来源提供的标题。',

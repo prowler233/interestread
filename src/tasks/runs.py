@@ -171,26 +171,43 @@ async def mark_terminated(sessions, run_id, version, status):
         await queue_terminal_notification(session, run_id)
 
 async def pause_run(sessions, run_id, *, owner_id=None):
-    """撤销当前执行权，保留已提交的资讯与调查检查点。"""
+    """撤销当前执行权；Workflow 先显示 pausing，待旧执行收尾后再标 paused。"""
+    redis_fence = None
+    workflow_pause = False
+    workflow_run = False
     async with sessions.begin() as session:
         row = (await session.execute(select(processing_runs).where(
             processing_runs.c.id == run_id,
             processing_runs.c.owner_id == owner_id).with_for_update())).mappings().one_or_none()
         if row is None:
             raise RunNotFound(run_id)
-        if row["status"] != "paused":
-            if row["status"] not in ("queued", "running"):
+        status = row["status"]
+        workflow_run = row["config_snapshot"].get("execution", {}).get("resolved_mode") == "workflow"
+        if status == "running" and row["summary"].get("progress", {}).get("phase") == "pausing":
+            workflow_pause = workflow_run
+            redis_fence = row["execution_version"] if workflow_pause else None
+        elif status != "paused":
+            if status not in ("queued", "running"):
                 raise RunCannotPause(run_id)
             stamp = now()
             version = row["execution_version"] + 1
+            parked_for_device = (workflow_run and
+                                 row["summary"].get("progress", {}).get("phase") == "waiting_device")
+            workflow_pause = workflow_run and status == "running" and not parked_for_device
             summary = row["summary"]
-            if progress := summary.get("progress"):
-                summary = dict(summary, progress=dict(progress, version=version, phase="paused"))
+            progress = dict(summary.get("progress") or {}, version=version,
+                            phase="pausing" if workflow_pause else "paused")
+            summary = dict(summary, progress=progress)
             await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
-                status="paused", lease_expires_at=stamp, execution_version=version, summary=summary))
-            await session.execute(update(analysis_sessions).where(analysis_sessions.c.run_id == run_id)
-                .values(status="paused", finished_at=None, termination_reason=None))
-            # 设备已经领取的旧请求不能在暂停期间回传，也不能在继续后沿用旧 claim。
+                status="running" if workflow_pause else "paused",
+                lease_expires_at=(stamp + timedelta(seconds=LEASE_SECONDS)
+                                  if workflow_pause else stamp),
+                execution_version=version, summary=summary))
+            if not workflow_run:
+                await session.execute(update(analysis_sessions).where(analysis_sessions.c.run_id == run_id)
+                    .values(status="paused", finished_at=None, termination_reason=None))
+            # Device claims tied to the old version are revoked; the Workflow checkpoint
+            # retains the logical request so resume can create a fresh claim.
             revoked = {str(uid) for uid in await session.scalars(delete(device_jobs).where(
                 device_jobs.c.run_id == run_id, device_jobs.c.result.is_(None)).returning(device_jobs.c.id))}
             workflow = await session.scalar(select(task_outbox.c.workflow).where(task_outbox.c.run_id == run_id))
@@ -198,7 +215,38 @@ async def pause_run(sessions, run_id, *, owner_id=None):
                 workflow["jobs"] = {key: uid for key, uid in workflow["jobs"].items() if uid not in revoked}
                 await session.execute(update(task_outbox).where(task_outbox.c.run_id == run_id)
                     .values(workflow=workflow))
+            redis_fence = version if workflow_run else None
+        elif row["config_snapshot"].get("execution", {}).get("resolved_mode") == "workflow":
+            redis_fence = row["execution_version"]
+    if redis_fence is not None:
+        from src.workflow.redis_streams import fence_workflow_run
+        try:
+            await fence_workflow_run(run_id, redis_fence,
+                                     status="pausing" if workflow_pause else "paused")
+        except Exception as exc:
+            # MySQL already rejects stale DB commits; keep pausing visible until the
+            # old worker unwinds or lease reconciliation completes the pause.
+            log_event(logger, logging.ERROR, "workflow_pause_redis_fence_failed",
+                      run_id=run_id, error_type=type(exc).__name__)
     return await require_run(sessions, run_id, owner_id=owner_id)
+
+
+async def finish_pending_pause(sessions, run_id):
+    """Called after the revoked worker has unwound all Workflow tasks and transactions."""
+    async with sessions.begin() as session:
+        row = (await session.execute(select(processing_runs).where(
+            processing_runs.c.id == run_id).with_for_update())).mappings().one_or_none()
+        if (row is None or row["status"] != "running" or
+                row["summary"].get("progress", {}).get("phase") != "pausing"):
+            return False
+        summary = row["summary"]
+        progress = dict(summary.get("progress") or {}, phase="paused")
+        summary = dict(summary, progress=progress)
+        await session.execute(update(processing_runs).where(processing_runs.c.id == run_id).values(
+            status="paused", lease_expires_at=now(), summary=summary))
+        await session.execute(update(analysis_sessions).where(analysis_sessions.c.run_id == run_id)
+            .values(status="paused", finished_at=None, termination_reason=None))
+    return True
 
 
 async def cancel_run(sessions, run_id, *, owner_id=None):
@@ -397,13 +445,15 @@ async def list_run_records(sessions, *, status, limit, offset, owner_id=None, ac
 
 async def next_dispatch(session, timestamp, settings):
     """在本次投递尝试期间，锁住一条待处理的发件箱记录。"""
+    phase = processing_runs.c.summary["progress"]["phase"].astext
     query = select(task_outbox.c.run_id).join(processing_runs).where(
         task_outbox.c.available_at <= timestamp,
         task_outbox.c.dispatch_attempts < settings.max_dispatch_attempts,
         or_(processing_runs.c.status != "queued",
             task_outbox.c.pending_since > timestamp - timedelta(seconds=settings.pending_timeout_seconds)),
         or_(processing_runs.c.status == "queued",
-            (processing_runs.c.status == "running") & (processing_runs.c.lease_expires_at <= timestamp)),
+            (processing_runs.c.status == "running") & (processing_runs.c.lease_expires_at <= timestamp)
+            & or_(phase.is_(None), phase != "pausing")),
     ).order_by(task_outbox.c.available_at, task_outbox.c.run_id)
     query = query.with_for_update(of=(processing_runs, task_outbox), skip_locked=True).limit(1)
     return (await session.execute(query)).scalar_one_or_none()
@@ -459,6 +509,16 @@ async def reconcile_runs(sessions, settings):
                 await session.execute(pg_insert(task_outbox).values(run_id=row["id"],
                     available_at=timestamp, pending_since=row["started_at"], dispatch_count=0))
                 result.repaired += 1
+            if (row["status"] == "running" and
+                    row["summary"].get("progress", {}).get("phase") == "pausing"):
+                summary = row["summary"]
+                progress = dict(summary.get("progress") or {}, phase="paused")
+                await session.execute(update(processing_runs).where(
+                    processing_runs.c.id == row["id"]).values(
+                        status="paused", lease_expires_at=timestamp,
+                        summary=dict(summary, progress=progress)))
+                result.recovered += 1
+                continue
             pending_since = row["pending_since"] or row["started_at"]
             exhausted = ((row["dispatch_attempts"] or 0) >= settings.max_dispatch_attempts
                          and row["available_at"] <= timestamp)

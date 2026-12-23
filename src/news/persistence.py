@@ -15,7 +15,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db.database import ExecutionLost, guard, now
 from src.news.storage import SOURCE_FIELDS, OBSERVATION_FIELDS, PRESERVED_DETAILS, source_details
-from src.db.tables import collection_observations, news_items, processing_runs, task_outbox
+from src.db.tables import (
+    collection_category_relations, collection_observations,
+    collection_source_observations, news_items, processing_runs, task_outbox,
+)
 from src.news.identity import item_identity
 from src.news.identity import normalize_url
 
@@ -148,6 +151,42 @@ async def _upsert_observations(session: AsyncSession, observations) -> None:
     ), observations)
 
 
+async def _upsert_source_observations(session: AsyncSession, observations) -> None:
+    if not observations:
+        return
+    statement = pg_insert(collection_source_observations)
+    updates = {
+        "channel": statement.excluded.channel,
+        "title": func.coalesce(func.nullif(func.btrim(statement.excluded.title), ""),
+                                collection_source_observations.c.title),
+        "source_excerpt": func.coalesce(func.nullif(func.btrim(statement.excluded.source_excerpt), ""),
+                                        collection_source_observations.c.source_excerpt),
+        "observed_at": func.greatest(collection_source_observations.c.observed_at,
+                                      statement.excluded.observed_at),
+        "content_hash": func.coalesce(statement.excluded.content_hash,
+                                       collection_source_observations.c.content_hash),
+        "source_details": func.json_merge_patch(collection_source_observations.c.source_details,
+                                                  statement.excluded.source_details),
+    }
+    await session.execute(statement.on_conflict_do_update(
+        index_elements=[collection_source_observations.c.run_id,
+                        collection_source_observations.c.news_item_id,
+                        collection_source_observations.c.source_id],
+        set_=updates,
+    ), observations)
+
+
+async def _upsert_category_relations(session: AsyncSession, relations) -> None:
+    if not relations:
+        return
+    statement = pg_insert(collection_category_relations)
+    await session.execute(statement.on_conflict_do_nothing(index_elements=[
+        collection_category_relations.c.run_id,
+        collection_category_relations.c.news_item_id,
+        collection_category_relations.c.tag,
+    ]), relations)
+
+
 async def save_kept_batch(session: AsyncSession, run_id: UUID, entries, *,
                           owner_id: UUID | None = None) -> None:
     """只写入通过筛选的资讯；观察以 run_id + news_item_id 幂等更新。
@@ -178,6 +217,8 @@ async def save_kept_batch(session: AsyncSession, run_id: UUID, entries, *,
         collection_observations.c.run_id == run_id)) or 0)
     identities = {}
     observations = {}
+    source_observations = {}
+    category_relations = set()
     for _hint, item, outcome in normalized:
         item_id = item_identity(item, owner_id)
         reason = getattr(outcome, "reason", "符合筛选规则") or "符合筛选规则"
@@ -196,10 +237,25 @@ async def save_kept_batch(session: AsyncSession, run_id: UUID, entries, *,
         if item_id in observations:
             observation["tags"] = list(dict.fromkeys([*observations[item_id]["tags"], *observation["tags"]]))
         observations[item_id] = observation
+        observation_key = (run_id, item_id, item.source)
+        source_observations[observation_key] = {
+            "run_id": run_id, "news_item_id": item_id, "source_id": item.source,
+            "channel": item.channel, "title": item.title, "source_excerpt": item.source_excerpt,
+            "observed_at": item.observed_at or now(),
+            "content_hash": _content_hash(item.content),
+            "source_details": source_details(item),
+        }
+        for tag in tags:
+            category_relations.add((run_id, item_id, tag))
     from src.news.content_cache import cache_bodies
     await cache_bodies([entry[1] for entry in normalized], owner_id)
     await _upsert_news_items(session, identities)
     await _upsert_observations(session, list(observations.values()))
+    await _upsert_source_observations(session, list(source_observations.values()))
+    await _upsert_category_relations(session, [
+        {"run_id": run_id, "news_item_id": item_id, "tag": tag}
+        for run_id, item_id, tag in sorted(category_relations, key=lambda row: (str(row[1]), row[2]))
+    ])
 
 
 async def save_collected_news(session: AsyncSession, run_id: UUID, collected_at: datetime,
@@ -214,6 +270,8 @@ async def save_collected_news(session: AsyncSession, run_id: UUID, collected_at:
 
     identities = {}
     observations = []
+    source_observations = {}
+    category_relations = set()
     kept = iter(accepted)
     for outcome in sorted(outcomes, key=lambda o: o.index):
         if kept_only and outcome.status != "kept":
@@ -227,12 +285,27 @@ async def save_collected_news(session: AsyncSession, run_id: UUID, collected_at:
         observations.append(_observation_values(item, run_id, outcome.index + 1, item_id, outcome,
                                                 status=outcome.status, reason=outcome.reason,
                                                 tags=outcome.tags, summary=outcome.summary))
+        if outcome.status == "kept":
+            source_observations[(run_id, item_id, item.source)] = {
+                "run_id": run_id, "news_item_id": item_id, "source_id": item.source,
+                "channel": item.channel, "title": item.title,
+                "source_excerpt": item.source_excerpt, "observed_at": item.observed_at or collected_at,
+                "content_hash": _content_hash(item.content),
+                "source_details": source_details(item),
+            }
+            category_relations.update((run_id, item_id, tag) for tag in outcome.tags)
     if next(kept, None) is not None:
         raise ValueError("保留资讯数量与筛选结果不一致")
     from src.news.content_cache import cache_bodies
     await cache_bodies(accepted, owner_id)
     await _upsert_news_items(session, identities)
     await _upsert_observations(session, observations)
+    await _upsert_source_observations(session, list(source_observations.values()))
+    await _upsert_category_relations(session, [
+        {"run_id": relation_run, "news_item_id": item_id, "tag": tag}
+        for relation_run, item_id, tag in sorted(category_relations,
+                                                  key=lambda row: (str(row[1]), row[2]))
+    ])
 
 
 async def finish_streamed_run(sessions, run_id, version, result):
